@@ -13,6 +13,7 @@ mod footer;
 mod links;
 mod mode;
 mod panels;
+mod todo_board;
 mod unsent;
 
 /// What a surface asked the conversation for.
