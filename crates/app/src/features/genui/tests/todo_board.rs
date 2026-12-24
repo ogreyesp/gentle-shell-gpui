@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::super::diagram::DiagramEvent;
 use super::super::panel::{Body, PanelView};
+use super::super::pinned::Place;
 use super::super::store::{self, StoreDir};
 use super::super::{GenUi, Surface, TODO_BOARD, todo_records};
 use super::Seen;
@@ -31,13 +32,16 @@ struct Talk {
 
 impl Render for Talk {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (owner, beside) = (cx.entity_id(), Place::Beside);
         div()
             .w(px(self.width))
             .h_full()
             .flex()
             .children(match self.genui.expanded() {
                 Some(surface) => Some(surface.view().into_any_element()),
-                None => self.genui.render_pinned(cx),
+                None => (self.genui)
+                    .render_pinned(owner, beside, px(16.), cx)
+                    .map(IntoElement::into_any_element),
             })
     }
 }
@@ -266,6 +270,11 @@ fn the_board_is_read_only_by_pointer_and_keyboard(cx: &mut TestAppContext) {
         talk.genui.set_expanded(Some(TODO_BOARD.into()), cx);
         cx.notify();
     });
+    // The frames a board may ask for to fit its place.
+    for _ in 0..4 {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+    }
     let before = board(&talk, cx);
     let view = board_view(&talk, cx);
     // Nothing changed, nothing waits to be sent, no field is open and
