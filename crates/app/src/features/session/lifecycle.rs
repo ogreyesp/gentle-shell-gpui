@@ -848,6 +848,10 @@ impl SessionView {
             };
             let _ = this.update(cx, |this, cx| {
                 this.genui.preload_pins(&file, cx);
+                // The edits not sent in it are there from the first drawing.
+                if this.backend.preload == Preload::Reading {
+                    this.genui.keep_edits_for(Some(&file), &[], cx);
+                }
                 this.show_preloaded(messages, cx);
             });
         });
