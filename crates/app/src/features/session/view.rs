@@ -300,10 +300,8 @@ impl SessionView {
         let items = &self.transcript.items;
         self.genui.keep_edits_for(session.as_deref(), items, cx);
         self.genui.leave_others(cx);
-        let (file, served) = self.conversation_here();
-        let served = served.map(str::to_string);
-        self.genui
-            .name_panes(file.as_deref(), served.as_deref(), cx);
+        let (file, _) = self.conversation_here();
+        self.genui.name_panes(file.as_deref(), cx);
         let dirty = self.transcript.take_dirty();
         if let Some(dirty) = dirty {
             if dirty.reset {

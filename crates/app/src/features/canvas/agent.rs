@@ -211,7 +211,9 @@ impl CanvasView {
         if self.agent_shown() {
             return;
         }
-        self.agent_resume = Some((session, served));
+        if self.agent.is_none() {
+            self.agent_resume = Some((session, served));
+        }
         self.toggle_agent(window, cx);
     }
 

@@ -470,7 +470,7 @@ impl Workspace {
             .flat_map(|space| &space.tabs)
             .filter_map(|tab| tab.state.unbuilt())
             .flat_map(|saved| saved.layout.leaves())
-            .filter_map(|pane| pane.holds().cloned());
+            .filter_map(|pane| pane.served.clone());
         built.chain(unbuilt).collect()
     }
 

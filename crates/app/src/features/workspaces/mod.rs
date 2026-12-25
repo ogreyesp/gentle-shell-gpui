@@ -38,8 +38,8 @@ pub struct SavedPane {
     /// shown on its tab until the pane is built again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// The session of this machine's server an agent pane (or the agent of
-    /// a surface's) ran in: it is followed again when it still runs there.
+    /// The session of this machine's server an agent pane ran in: the
+    /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
     /// The surface a surface pane shows, of the conversation `session`.
@@ -56,12 +56,6 @@ impl SavedPane {
     pub fn conversation(&self) -> Option<&PathBuf> {
         let own = self.kind != PaneKind::Surface;
         self.session.as_ref().filter(|_| own)
-    }
-
-    /// The session of this machine's server it holds: the same.
-    pub fn holds(&self) -> Option<&String> {
-        let own = self.kind != PaneKind::Surface;
-        self.served.as_ref().filter(|_| own)
     }
 }
 

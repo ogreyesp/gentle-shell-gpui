@@ -201,9 +201,9 @@ impl Workspace {
         window.push_notification(note, cx);
     }
 
-    /// `closed` without the conversations something has again since: a second
-    /// agent would write the same file. A canvas comes back for another one;
-    /// `None` when nothing else is left, and the one there is shown.
+    /// `closed` without the conversations a tab has open again since: a second
+    /// agent would write the same file. `None` when nothing else is left, and
+    /// that tab is shown.
     fn without_open_ones(
         &mut self,
         mut closed: Closed,
@@ -212,25 +212,17 @@ impl Workspace {
     ) -> Option<Closed> {
         let mut open = None;
         let layout = closed.layout.filter_map(&mut |slot| {
-            let mut slot = slot.clone();
-            if let Slot::Closed(saved) = &mut slot
-                && let Some(file) = saved.conversation().cloned()
+            if let Slot::Closed(saved) = slot
+                && saved.kind == PaneKind::Agent
+                && let Some(file) = &saved.session
+                && let Some(pane) = self.holder(file, false, window, cx)
             {
-                let agent = saved.kind == PaneKind::Agent;
-                match self.holder(&file, saved.served.as_deref(), window, cx) {
-                    Ok(pane) if agent => {
-                        open = Some((pane, file, saved.served.clone()));
-                        return None;
-                    }
-                    Ok(_) => saved.session = None,
-                    Err(follow) if agent => saved.served = follow,
-                    Err(_) => {}
-                }
+                open = Some((pane, file.clone()));
+                return None;
             }
-            Some(slot)
+            Some(slot.clone())
         });
-        let Some((pane, file, served)) = open else {
-            closed.layout = layout?;
+        let Some((pane, file)) = open else {
             return Some(closed);
         };
         let closes = |slot: &Slot| !matches!(slot, Slot::Open(_));
@@ -238,7 +230,7 @@ impl Workspace {
             closed.layout = layout;
             return Some(closed);
         }
-        self.show_holder(pane, file, served.as_deref(), window, cx);
+        self.show_holder(pane, file, window, cx);
         None
     }
 
