@@ -130,6 +130,9 @@ impl Render for DiagramView {
         }
         tweening |= self.arrival.is_some();
         self.sync_fields(window, cx);
+        if self.moved {
+            super::apart::settle_in(window, cx, Self::enter_window);
+        }
         let shown = self.shown(now);
 
         // Ask for the next frame only while something moves.
@@ -329,7 +332,8 @@ impl DiagramView {
                         DiagramView::source,
                         cx,
                     ))
-                    .child(
+                    .child(super::share::window(&self.env, cx))
+                    .children((!self.env.apart).then(|| {
                         tool(
                             "genui-expand",
                             if self.expanded {
@@ -349,8 +353,8 @@ impl DiagramView {
                             } else {
                                 DiagramEvent::Expand
                             })
-                        })),
-                    ),
+                        }))
+                    })),
             )
     }
 
@@ -1349,6 +1353,26 @@ pub(super) fn expanded_row(surface: super::Surface, title: &str, cx: &App) -> An
             .icon(Icon::new(IconName::Minimize2))
             .label(language::text(cx, "genui.surface.back_here"))
             .on_click(move |_, _, cx| surface.emit(DiagramEvent::Collapse, cx)),
+    )
+    .into_any_element()
+}
+
+/// The surface is in a window of its own.
+pub(super) fn apart_row(surface: super::Surface, title: &str, cx: &App) -> AnyElement {
+    row(
+        IconName::PictureInPicture2,
+        ui::info(),
+        title.to_string(),
+        Some(language::text(cx, "genui.surface.window")),
+    )
+    .child(
+        ActionButton::new("genui-window-here")
+            .debug_selector(|| "genui-window-here".into())
+            .secondary()
+            .xsmall()
+            .icon(Icon::new(IconName::Minimize2))
+            .label(language::text(cx, "genui.surface.back_here"))
+            .on_click(move |_, _, cx| surface.emit(DiagramEvent::Apart(false), cx)),
     )
     .into_any_element()
 }

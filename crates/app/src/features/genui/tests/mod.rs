@@ -25,6 +25,7 @@ enum Seen {
     Collapse,
     OpenWeb(String),
     Pin(bool),
+    Apart(bool),
     Request(String),
     /// The ref as `path:line`.
     OpenRef(String),
@@ -42,6 +43,7 @@ impl From<&DiagramEvent> for Seen {
             DiagramEvent::Collapse => Seen::Collapse,
             DiagramEvent::OpenWeb(url) => Seen::OpenWeb(url.clone()),
             DiagramEvent::Pin(on) => Seen::Pin(*on),
+            DiagramEvent::Apart(on) => Seen::Apart(*on),
             DiagramEvent::Request(command) => Seen::Request(command.clone()),
             DiagramEvent::OpenRef(code_ref) => Seen::OpenRef(code_ref.text()),
             DiagramEvent::Notice(result) => Seen::Notice(result.clone()),

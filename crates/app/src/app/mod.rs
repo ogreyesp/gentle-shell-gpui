@@ -119,7 +119,7 @@ fn pane_mode_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-/// Runs the app until its last window closes. `requests` carries later
+/// Runs the app until its main window closes. `requests` carries later
 /// launches' folders and prompts to this window.
 pub fn run(
     folder: Option<PathBuf>,
@@ -172,13 +172,6 @@ pub fn run(
         // fixes them, so it runs again whenever the language changes.
         cx.observe_global::<language::InterfaceLanguage>(set_menus)
             .detach();
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
             window_min_size: Some(size(px(720.), px(480.))),
@@ -238,6 +231,7 @@ pub fn run(
             let (handle, _) = opening
                 .await
                 .expect("failed to open the Gentle Shell window");
+            cx.update(|cx| quit_with(handle, |cx| cx.quit(), cx));
             // Weak, so quitting releases the workspace (and stops its tabs' backends).
             let workspace = built.take().expect("open_window ran its build closure");
             // ⌘Q / Ctrl+Q and the menu's Quit ask first too. A key's action
@@ -336,6 +330,17 @@ pub fn run(
         .detach();
         cx.activate(true);
     });
+}
+
+/// Run `quit` once `main` is closed: the other windows show something of it,
+/// so they neither keep the app running nor end it.
+fn quit_with(main: AnyWindowHandle, quit: impl Fn(&mut App) + 'static, cx: &mut App) {
+    cx.on_window_closed(move |cx, closed| {
+        if closed == main.window_id() {
+            quit(cx);
+        }
+    })
+    .detach();
 }
 
 /// The interface size one step from the current one, in every window.
@@ -838,6 +843,37 @@ mod tests {
                 assert_eq!(row.keys.iter().map(|k| k.keys.as_str()).collect::<Vec<_>>(), [keys]);
             }
         });
+    }
+
+    /// The app quits with its main window, whatever other windows are open,
+    /// and goes on when one of those closes.
+    #[gpui::test]
+    fn the_app_quits_with_its_main_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let open = || {
+            let opening = cx.update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                    gpui_kit::AppContext::new(cx, |_| gpui_kit::Empty)
+                })
+            });
+            cx.foreground_executor().block_test(opening).unwrap().0
+        };
+        let (main, one, two) = (open(), open(), open());
+        let quits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = quits.clone();
+        cx.update(|cx| super::quit_with(main, move |_| count.set(count.get() + 1), cx));
+        let close = |window: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+        close(one, cx);
+        assert_eq!(quits.get(), 0);
+        close(main, cx);
+        assert_eq!(quits.get(), 1);
+        close(two, cx);
+        assert_eq!(quits.get(), 1);
     }
 
     fn count(cx: &mut TestAppContext) -> usize {

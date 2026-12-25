@@ -182,6 +182,7 @@ impl SessionView {
         self.backend.pending_session = None;
         self.backend.launching_session = None;
         self.restored_title = None;
+        self.genui.close_windows(cx);
         if self.backend.started {
             self.start(window, cx);
         } else {
@@ -922,6 +923,7 @@ impl SessionView {
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
         self.history.clear();
+        self.genui.turn_to(self.conversation);
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
         self.markdown.clear();

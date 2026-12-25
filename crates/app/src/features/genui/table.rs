@@ -238,7 +238,7 @@ impl PanelView {
                     this.finish_cell_edit(true, cx);
                     window.focus(&this.focus, cx);
                 }
-                InputEvent::Blur => this.finish_cell_edit(true, cx),
+                InputEvent::Blur if !this.moved => this.finish_cell_edit(true, cx),
                 _ => {}
             },
         );
@@ -307,7 +307,12 @@ impl PanelView {
             return;
         }
         let placeholder = language::text(cx, "genui.table.filter_placeholder");
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let text = self.table().map(|s| s.filter_text.clone());
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(text.unwrap_or_default())
+        });
         let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let text = input.read(cx).value().to_string();
@@ -376,6 +381,7 @@ impl PanelView {
             .flex_shrink_0()
             .children(s.filter.as_ref().map(|filter| {
                 ui::field()
+                    .debug_selector(|| "genui-table-filter".into())
                     .flex_1()
                     .max_w(rems(280. / 16.))
                     .h(rems(28. / 16.))

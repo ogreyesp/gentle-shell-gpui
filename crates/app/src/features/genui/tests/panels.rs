@@ -1638,6 +1638,59 @@ fn a_command_source_runs_nothing_until_the_user_allows_it(cx: &mut TestAppContex
     );
 }
 
+/// The person can be in either of the app's windows: a surface on screen in
+/// one goes on reading while the other is in use, and not in none.
+#[gpui::test]
+fn live_data_runs_while_any_window_of_the_app_is_in_use(cx: &mut TestAppContext) {
+    let (host, cx) = open(
+        cx,
+        "table",
+        json!({
+            "columns": [{"key": "line", "label": "Output"}],
+            "live": {"command": {"cmd": "echo hi", "parse": "lines"}, "interval": 5, "map": {"columns": {"line": "$"}}}
+        }),
+    );
+    let env: SharedEnv = Rc::new(RefCell::new(LiveEnv {
+        workspace: Some(std::env::temp_dir()),
+        ..LiveEnv::default()
+    }));
+    attach(&host, &env, cx);
+    click(cx, "genui-live-allow-once");
+    // A read is due by the wall clock: take the last one back in time.
+    let ticks = |cx: &mut VisualTestContext| {
+        let before = reads(&host, cx);
+        for _ in 0..2 {
+            let view = view(&host, cx);
+            cx.update(|_, cx| view.update(cx, |view, _| view.live.as_mut().unwrap().make_due()));
+            cx.executor().advance_clock(Duration::from_secs(5));
+            cx.run_until_parked();
+        }
+        reads(&host, cx) > before
+    };
+    let main = cx.update(|window, _| window.window_handle());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(ticks(cx), "its own window in use");
+
+    let opening = cx.update(|_, cx| {
+        gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| gpui_kit::Empty))
+    });
+    let (other, _) = cx.foreground_executor().block_test(opening).unwrap();
+    other
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    assert!(ticks(cx), "the other one in use");
+
+    VisualTestContext::from_window(other, cx).deactivate_window();
+    assert!(!ticks(cx), "none in use");
+    main.update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(ticks(cx), "back");
+}
+
 // ── Change review ───────────────────────────────────────────────────────────
 
 fn review_spec() -> Value {

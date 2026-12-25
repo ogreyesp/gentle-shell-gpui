@@ -231,7 +231,7 @@ impl PanelView {
         cx.notify();
     }
 
-    fn finish_comment(&mut self, keep: bool, cx: &mut Context<Self>) {
+    pub(super) fn finish_comment(&mut self, keep: bool, cx: &mut Context<Self>) {
         let Some(edit) = state(self).and_then(|s| s.commenting.take()) else {
             return;
         };

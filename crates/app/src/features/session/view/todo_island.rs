@@ -186,9 +186,10 @@ impl SessionView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         let session = this.session_file();
-                        this.genui.show_todo_board(session.as_deref(), cx);
-                        // In sight where the side panel folds, too.
-                        this.genui.set_pinned_open(true);
+                        if this.genui.show_todo_board(session.as_deref(), cx) {
+                            // In sight where the side panel folds, too.
+                            this.genui.set_pinned_open(true);
+                        }
                         cx.notify();
                     }))
                     .test_support(),

@@ -14,7 +14,7 @@ use super::state::desktop;
 use super::state::{BackendStatus, Dialog, TurnActivity};
 use super::{SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
-use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
+use crate::features::genui::{self, DiagramEvent, Surface, TemplatesEvent, TemplatesView};
 use crate::features::git;
 use crate::shared::language;
 use gentle_core::tools;
@@ -918,27 +918,118 @@ impl SessionView {
         .detach();
     }
 
-    /// Listen to generative UI surfaces created since the last frame.
-    pub(super) fn watch_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Listen to generative UI surfaces created since the last sync. Not
+    /// only while the tab is drawn: one in a window of its own is used with
+    /// the tab behind.
+    pub(super) fn watch_surfaces(&mut self, cx: &mut Context<Self>) {
         for surface in self.genui.take_fresh() {
             let subscription = match &surface {
-                Surface::Diagram(view) => Self::watch_surface(view, surface.clone(), window, cx),
-                Surface::Panel(view) => Self::watch_surface(view, surface.clone(), window, cx),
-                Surface::Html(view) => Self::watch_surface(view, surface.clone(), window, cx),
+                Surface::Diagram(view) => self.watch_surface(view, surface.clone(), cx),
+                Surface::Panel(view) => self.watch_surface(view, surface.clone(), cx),
+                Surface::Html(view) => self.watch_surface(view, surface.clone(), cx),
             };
             self.genui.keep(surface.entity_id(), subscription);
         }
     }
 
+    /// Its events come with this tab's window, not the one it is drawn in.
     fn watch_surface<V: EventEmitter<DiagramEvent>>(
+        &self,
         view: &Entity<V>,
         surface: Surface,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        cx.subscribe_in(view, window, move |this, _, event, window, cx| {
-            this.on_surface_event(&surface, event, window, cx)
+        let (this, main) = (cx.weak_entity(), self.window_handle);
+        App::subscribe(cx, view, move |_, event: &DiagramEvent, cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.on_surface_event(&surface, event, window, cx)
+                })
+            });
         })
+    }
+
+    /// Take the surface `id` to a window of its own, or bring forward the
+    /// one it is in.
+    fn open_surface_window(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
+        if self.genui.bring_forward(&id, cx) {
+            return;
+        }
+        let Some(surface) = self.genui.take_apart(&id, cx) else {
+            return;
+        };
+        let (this, key) = (cx.weak_entity(), id.clone());
+        let closed = move |window: WindowId, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| {
+                if this.genui.came_back(&key, Some(window), cx) {
+                    cx.notify();
+                }
+            });
+        };
+        let opening = genui::open_window(surface, window, closed, cx);
+        cx.spawn(async move |this, cx| match opening.await {
+            Ok((window, host)) => {
+                let wanted = this.update(cx, |this, _| {
+                    this.genui.opened(&id, window, host.downgrade())
+                });
+                if !wanted.unwrap_or(false) {
+                    cx.update(|cx| genui::close_window(window, cx));
+                }
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.genui.came_back(&id, None, cx);
+                    let failed = language::text(cx, "session.events.no_window");
+                    this.toast(Notification::warning(format!("{failed}: {error:#}")), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show `note` where the person is: the window `surface` has, while it
+    /// is in front, or else (the note comes back) this tab's.
+    fn note_there(
+        &self,
+        surface: &Surface,
+        note: Notification,
+        cx: &mut App,
+    ) -> Option<Notification> {
+        let window = self.genui.window_of(&surface.id(cx));
+        let Some(window) = window.filter(|window| {
+            window
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap_or(false)
+        }) else {
+            return Some(note);
+        };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| window.push_notification(note, cx));
+        });
+        None
+    }
+
+    fn warn_there(
+        &self,
+        surface: &Surface,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(note) = self.note_there(surface, Notification::warning(message), cx) {
+            window.push_notification(note, cx);
+        }
+    }
+
+    /// What a surface in its own window asked for shows in this tab: bring
+    /// the main window and the tab forward.
+    fn come_forward_for(&self, surface: &Surface, window: &Window, cx: &mut Context<Self>) {
+        if self.genui.is_apart(&surface.id(cx)) {
+            window.activate_window();
+            cx.emit(SessionEvent::Reveal);
+        }
     }
 
     fn on_surface_event(
@@ -957,20 +1048,28 @@ impl SessionView {
                     surface.sent(result, cx);
                 });
             }
-            DiagramEvent::Ask(text) => self.composer.update(cx, |state, cx| {
-                state.insert(text.clone(), window, cx);
-                state.focus(window, cx);
-            }),
+            DiagramEvent::Ask(text) => {
+                self.composer.update(cx, |state, cx| {
+                    state.insert(text.clone(), window, cx);
+                    state.focus(window, cx);
+                });
+                self.come_forward_for(surface, window, cx);
+            }
             DiagramEvent::Expand => {
                 let id = surface.id(cx);
                 self.genui.set_expanded(Some(id), cx);
                 cx.notify();
             }
+            // Esc in its own window doesn't close what is expanded here.
+            DiagramEvent::Collapse if self.genui.is_apart(&surface.id(cx)) => {}
             DiagramEvent::Collapse => {
                 self.genui.set_expanded(None, cx);
                 cx.notify();
             }
-            DiagramEvent::OpenWeb(url) => cx.emit(SessionEvent::OpenWeb(url.clone())),
+            DiagramEvent::OpenWeb(url) => {
+                self.come_forward_for(surface, window, cx);
+                cx.emit(SessionEvent::OpenWeb(url.clone()))
+            }
             DiagramEvent::Pin(on) => {
                 let (id, session) = (surface.id(cx), self.session_file());
                 self.genui.pin(&id, *on, session.as_deref(), cx);
@@ -980,7 +1079,18 @@ impl SessionView {
                 }
                 cx.notify();
             }
+            DiagramEvent::Apart(true) => {
+                let id = surface.id(cx);
+                self.open_surface_window(id, window, cx);
+            }
+            // Its window closing brings it back, however it is closed.
+            DiagramEvent::Apart(false) => {
+                if let Some(own) = self.genui.window_of(&surface.id(cx)) {
+                    genui::close_window(own, cx);
+                }
+            }
             DiagramEvent::Request(command) => {
+                let surface = surface.clone();
                 self.run_extension_command(command.clone(), cx, move |result, this, cx| {
                     let note = match result {
                         Ok(()) => {
@@ -988,30 +1098,32 @@ impl SessionView {
                         }
                         Err(error) => Notification::warning(error),
                     };
-                    this.toast(note, cx);
+                    if let Some(note) = this.note_there(&surface, note, cx) {
+                        this.toast(note, cx);
+                    }
                 });
             }
             DiagramEvent::OpenRef(code_ref) => {
                 if let Some(machine) = self.remote_machine() {
-                    self.warn(
-                        crate::features::remote::conversation_only(machine),
-                        window,
-                        cx,
-                    );
+                    let refused = crate::features::remote::conversation_only(machine);
+                    self.warn_there(surface, refused, window, cx);
                     return;
                 }
                 match code_ref.resolve(&self.cwd) {
-                    Some(path) if path.is_file() => cx.emit(SessionEvent::OpenFile {
-                        path,
-                        line: code_ref.line,
-                    }),
+                    Some(path) if path.is_file() => {
+                        self.come_forward_for(surface, window, cx);
+                        cx.emit(SessionEvent::OpenFile {
+                            path,
+                            line: code_ref.line,
+                        })
+                    }
                     Some(_) => {
                         let text = format!(
                             "{} {}",
                             code_ref.path,
                             language::text(cx, "session.events.not_in_workspace")
                         );
-                        self.warn(text, window, cx)
+                        self.warn_there(surface, text, window, cx)
                     }
                     None => {
                         let text = format!(
@@ -1019,14 +1131,19 @@ impl SessionView {
                             code_ref.path,
                             language::text(cx, "session.events.outside_workspace")
                         );
-                        self.warn(text, window, cx)
+                        self.warn_there(surface, text, window, cx)
                     }
                 }
             }
             DiagramEvent::Notice(Ok(text)) => {
-                window.push_notification(Notification::success(text.clone()), cx)
+                let note = Notification::success(text.clone());
+                if let Some(note) = self.note_there(surface, note, cx) {
+                    window.push_notification(note, cx)
+                }
             }
-            DiagramEvent::Notice(Err(error)) => self.warn(error.clone(), window, cx),
+            DiagramEvent::Notice(Err(error)) => {
+                self.warn_there(surface, error.clone(), window, cx)
+            }
             DiagramEvent::Edited => {
                 self.genui.edited(surface.id(cx));
                 self.keep_edits(cx);

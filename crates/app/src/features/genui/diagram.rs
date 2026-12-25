@@ -41,6 +41,8 @@ pub enum DiagramEvent {
     OpenWeb(String),
     /// Pin the surface to the conversation's side panel (`false`: unpin).
     Pin(bool),
+    /// Take the surface to a window of its own (`false`: bring it back).
+    Apart(bool),
     /// Run this `/gentle-ui:event …` request (not an edit: no `sent` or
     /// outcome for the view), e.g. "add this to the docs".
     Request(String),
@@ -199,6 +201,8 @@ pub struct DiagramView {
     pub(super) locked: bool,
     pub(super) focus: FocusHandle,
     pub(super) env: super::share::Env,
+    /// It goes to another window (`apart.rs`).
+    pub(super) moved: bool,
 }
 
 impl EventEmitter<DiagramEvent> for DiagramView {}
@@ -242,6 +246,7 @@ impl DiagramView {
             locked: false,
             focus: cx.focus_handle(),
             env: Default::default(),
+            moved: false,
         }
     }
 

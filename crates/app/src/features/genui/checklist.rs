@@ -21,7 +21,6 @@ use gpui_kit::*;
 
 use super::motion;
 use super::panel::{Body, CHROME, MAX_HEIGHT, PanelView};
-use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
 /// A row's height and a sub-item's indent (px at 100 %).
@@ -319,7 +318,11 @@ impl PanelView {
                     this.finish_rename_item(true, cx);
                     window.focus(&this.focus, cx);
                 }
-                InputEvent::Blur if adding => this.finish_add(false, window, cx),
+                InputEvent::Blur if adding => {
+                    if !this.keeps_field(window) {
+                        this.finish_add(false, window, cx)
+                    }
+                }
                 InputEvent::Blur => this.finish_rename_item(true, cx),
                 _ => {}
             },
@@ -366,7 +369,7 @@ impl PanelView {
         cx.notify();
     }
 
-    fn finish_rename_item(&mut self, keep: bool, cx: &mut Context<Self>) {
+    pub(super) fn finish_rename_item(&mut self, keep: bool, cx: &mut Context<Self>) {
         let Some(edit) = state(self).and_then(|s| s.renaming.take()) else {
             return;
         };
@@ -394,7 +397,7 @@ impl PanelView {
         self.start_add_under(None, window, cx);
     }
 
-    fn start_add_under(
+    pub(super) fn start_add_under(
         &mut self,
         parent: Option<String>,
         window: &mut Window,
@@ -676,10 +679,8 @@ impl PanelView {
                 .test_support()
                 .into_any_element(),
         };
-        v_flex()
+        let list = v_flex()
             .id("genui-checklist")
-            .size_full()
-            .scroll_y()
             .py_1p5()
             .on_mouse_move(cx.listener(Self::drag_row))
             .on_mouse_up(
@@ -711,8 +712,8 @@ impl PanelView {
                         .child(empty_text),
                 )
             })
-            .when(!locked, |d| d.child(add))
-            .into_any_element()
+            .when(!locked, |d| d.child(add));
+        super::apart::scrolled(list, &self.scroll).into_any_element()
     }
 
     /// Progress and Run / Run next / Stop over a run plan's rows.

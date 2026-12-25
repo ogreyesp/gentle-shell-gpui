@@ -12,7 +12,8 @@
 //! rebuilds the surfaces from the transcript, live or replayed. Around them
 //! the app keeps only the user's own things: which surfaces are pinned to
 //! the conversation's side panel ([`GenUi::pin`]), that panel's width
-//! (`pinned.rs`), the edits not sent yet ([`unsent::Unsent`]) and saved
+//! (`pinned.rs`), which are in a window of their own (`apart.rs`), the
+//! edits not sent yet ([`unsent::Unsent`]) and saved
 //! templates (`store.rs`).
 
 use std::cell::Cell;
@@ -25,6 +26,7 @@ use gentle_core::genui::{self, Snapshot};
 use gentle_core::transcript::{Item, ToolStatus};
 use gpui_kit::*;
 
+mod apart;
 mod canvas;
 mod chart;
 mod checklist;
@@ -57,6 +59,7 @@ mod timeline;
 mod unsent;
 mod view;
 
+pub use apart::{CONTEXT as WINDOW_CONTEXT, close as close_window, open as open_window};
 pub use diagram::{DiagramEvent, DiagramView};
 pub use extension::install;
 pub(crate) use extension::write_if_changed;
@@ -152,6 +155,33 @@ impl Surface {
             Self::Diagram(view) => view.read(cx).focus.contains_focused(window, cx),
             Self::Panel(view) => view.read(cx).focus.contains_focused(window, cx),
             Self::Html(_) => false,
+        }
+    }
+
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        match self {
+            Self::Diagram(view) => Some(view.read(cx).focus.clone()),
+            Self::Panel(view) => Some(view.read(cx).focus.clone()),
+            Self::Html(_) => None,
+        }
+    }
+
+    /// The surface moves to a window of its own, or back (`false`): there
+    /// it has the room of the expanded view. A field open in it moves too:
+    /// the view builds it again where it is drawn next.
+    fn set_apart(&self, apart: bool, cx: &mut App) {
+        match self {
+            Self::Diagram(view) => view.update(cx, |view, cx| {
+                view.env.apart = apart;
+                view.expanded = apart;
+                view.leave_window(cx);
+            }),
+            Self::Panel(view) => view.update(cx, |view, cx| {
+                view.env.apart = apart;
+                view.expanded = apart;
+                view.leave_window(cx);
+            }),
+            Self::Html(_) => {}
         }
     }
 
@@ -290,6 +320,12 @@ pub struct GenUi {
     todo: Option<Surface>,
     /// The same list as a board ("Show as board"), which can be pinned.
     todo_board: Option<Surface>,
+    /// The surfaces in a window of their own, drawn nowhere else.
+    apart: HashMap<String, apart::Apart>,
+    /// The conversation shown, by the session's count of them.
+    conversation: u64,
+    /// The items are older pages: they don't tell what is there now.
+    older: bool,
 }
 
 /// Whether `item` carries a surface version (or will).
@@ -364,13 +400,22 @@ impl GenUi {
             }
         }
         self.homes = homes.into_iter().map(|(id, ix)| (ix, id)).collect();
+        // One in its own window stays there until the agent closes it: the
+        // part of the conversation that is loaded may not have it.
+        if self.older {
+            latest.retain(|id, _| !self.is_apart(id));
+        }
         let gone: Vec<String> = self
             .surfaces
             .keys()
-            .filter(|id| latest.get(*id).is_none_or(|s| s.closed))
+            .filter(|id| match latest.get(*id) {
+                Some(snapshot) => snapshot.closed,
+                None => !self.is_apart(id),
+            })
             .cloned()
             .collect();
         for id in gone {
+            self.drop_apart(&id, cx);
             if let Some(view) = self.surfaces.remove(&id) {
                 self.subscriptions.remove(&view.entity_id());
             }
@@ -398,7 +443,8 @@ impl GenUi {
                     }
                     self.fresh.push(surface.clone());
                     self.unsent.owe(&id);
-                    self.surfaces.insert(id, surface);
+                    self.surfaces.insert(id.clone(), surface);
+                    self.renew_apart(&id, cx);
                 }
             }
         }
@@ -409,6 +455,11 @@ impl GenUi {
         {
             self.expanded = None;
         }
+    }
+
+    /// Whether the items the next [`Self::sync`] reads are older pages.
+    pub fn set_older(&mut self, older: bool) {
+        self.older = older;
     }
 
     /// The surface `id`: the agent's, or one of the app's own.
@@ -457,8 +508,12 @@ impl GenUi {
     }
 
     /// The Todos island's "Show as checklist": the agent's todo list,
-    /// live and read-only, in place of the conversation.
+    /// live and read-only, in place of the conversation (in its own window
+    /// when it is there).
     pub fn show_todo(&mut self, cx: &mut App) {
+        if self.bring_forward(TODO_SURFACE, cx) {
+            return;
+        }
         if self.todo.is_none() {
             let view = cx.new(|cx| PanelView::todo_list(TODO_SURFACE, cx));
             self.todo = Some(self.own(view, cx));
@@ -468,10 +523,15 @@ impl GenUi {
 
     /// The Todos island's "Show as board": the agent's todo list as a
     /// board, live and read-only, pinned to the side panel (in front when
-    /// it was pinned already) of the conversation saved at `session`.
-    pub fn show_todo_board(&mut self, session: Option<&Path>, cx: &mut App) {
+    /// it was pinned already) of the conversation saved at `session`. One
+    /// in its own window comes forward there. Whether it is at the side.
+    pub fn show_todo_board(&mut self, session: Option<&Path>, cx: &mut App) -> bool {
+        if self.bring_forward(TODO_BOARD, cx) {
+            return false;
+        }
         self.open_todo_board(cx);
         self.pin(TODO_BOARD, true, session, cx);
+        true
     }
 
     fn open_todo_board(&mut self, cx: &mut App) {
@@ -648,10 +708,16 @@ impl GenUi {
         &self.pins
     }
 
+    /// The pinned surface `id`, unless it is drawn somewhere else: then the
+    /// side panel leaves it out, and its pin is only remembered.
+    fn at_side(&self, id: &str) -> Option<&Surface> {
+        self.surface(id)
+    }
+
     /// How many surfaces the side panel has a tab for.
     pub fn pinned_count(&self) -> usize {
-        let open = |id: &&String| self.surface(id).is_some();
-        self.pins.iter().filter(open).count()
+        let at_side = |id: &&String| self.at_side(id).is_some();
+        self.pins.iter().filter(at_side).count()
     }
 
     /// Where the side panel goes this frame. One that has room again, has
@@ -681,7 +747,7 @@ impl GenUi {
     pub fn pinned_has_focus(&self, window: &Window, cx: &App) -> bool {
         let shown = self.pinned_shown.as_ref().or(self.pins.last());
         shown
-            .and_then(|id| self.surface(id))
+            .and_then(|id| self.at_side(id))
             .is_some_and(|surface| surface.has_focus(window, cx))
     }
 
@@ -724,7 +790,7 @@ impl GenUi {
             .pins
             .iter()
             .filter_map(|id| {
-                let surface = self.surface(id)?;
+                let surface = self.at_side(id)?;
                 Some((id.clone(), surface.clone(), surface.title(cx)))
             })
             .collect();
@@ -830,14 +896,15 @@ impl GenUi {
     /// Show `id` in place of the conversation (`None`: back to it).
     pub fn set_expanded(&mut self, id: Option<String>, cx: &mut App) {
         for (key, surface) in &self.surfaces {
-            let on = id.as_ref() == Some(key);
+            let on = id.as_ref() == Some(key) || self.is_apart(key);
             surface.set_obscured(self.obscured, cx);
             surface.set_expanded(on, cx);
         }
         for (own, surface) in [(TODO_SURFACE, &self.todo), (TODO_BOARD, &self.todo_board)] {
             if let Some(surface) = surface {
                 surface.set_obscured(self.obscured, cx);
-                surface.set_expanded(id.as_deref() == Some(own), cx);
+                let on = id.as_deref() == Some(own) || self.is_apart(own);
+                surface.set_expanded(on, cx);
             }
         }
         self.expanded = id.filter(|id| self.surface(id).is_some());
@@ -904,10 +971,13 @@ impl GenUi {
     }
 
     /// The live surface whose card is drawn at item `ix`, or where it went
-    /// (expanded, pinned).
+    /// (its own window, expanded, pinned).
     fn render_home(&self, ix: usize, title: &str, cx: &App) -> Option<AnyElement> {
         let id = self.homes.get(&ix)?;
         let surface = self.surfaces.get(id)?;
+        if self.is_apart(id) {
+            return Some(view::apart_row(surface.clone(), title, cx));
+        }
         if self.expanded.as_ref() == Some(id) {
             return Some(view::expanded_row(surface.clone(), title, cx));
         }
