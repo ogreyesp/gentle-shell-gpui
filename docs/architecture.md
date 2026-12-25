@@ -191,6 +191,7 @@ workspace/
 ├── actions.rs      # shortcut handlers
 ├── overlays.rs     # overlay screens, palette and max animation
 ├── stages.rs       # web and device cards, tiling, the title bar's instance tray
+├── surface_pane.rs # a conversation's surface in a pane: where it goes, waiting for its conversation, restoring it
 ├── view.rs         # title bar, tabs and panes
 └── render.rs       # impl Render
 
@@ -257,7 +258,7 @@ git/
 
 history/            # mod.rs: HistoryView (a `PaneKind::History` pane, the Git pane), scope, paging, filter, selection and its details, the activity strip's read; ops.rs (actions off the UI thread, the inline prompt, confirmations); avatars.rs (authors' pictures: lookup, disk cache); graph.rs (paints a row's lanes), view.rs (header, toolbar, rows and their menus, details, activity strip, hover card, footer)
 
-genui/              # mod.rs: GenUi (surfaces rebuilt from the transcript, live card vs superseded rows, expanded); unsent.rs (edits not sent, kept across restarts); store.rs (its files in the data folder); extension.rs + gentle-ui.ts (the Pi extension);
+genui/              # mod.rs: GenUi (surfaces rebuilt from the transcript, live card vs superseded rows, expanded); unsent.rs (edits not sent, kept across restarts); apart.rs (a surface away from its conversation, and its own window); pane.rs (SurfacePane: one in a pane of the workspace); store.rs (its files in the data folder); extension.rs + gentle-ui.ts (the Pi extension);
                     # diagram.rs: DiagramView (versions, local edits, undo, viewport, pointer and keys, send); view.rs (card, nodes, details, footer, conversation rows); paint.rs (groups, edges, arrowheads)
 
 app_update/mod.rs    # AppUpdate (Global), Status, Problem; check, install, skip, restart

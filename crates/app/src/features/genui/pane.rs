@@ -226,6 +226,13 @@ impl Render for SurfacePane {
             .size_full()
             .p_2()
             .track_focus(&self.focus)
+            // Enter is the note's button.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.waits() && event.keystroke.key == "enter" && this.focus.is_focused(window) {
+                    cx.emit(SurfacePaneEvent::Open);
+                    cx.stop_propagation();
+                }
+            }))
             .child(shown)
     }
 }

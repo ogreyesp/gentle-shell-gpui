@@ -130,7 +130,8 @@ impl Workspace {
     }
 
     /// Which tabs of the shown workspace are agent tabs: their focused pane
-    /// is an agent, built or not (what the sidebar marks a tab by).
+    /// is an agent, built or not (what the sidebar marks a tab by), or shows
+    /// a surface beside one.
     pub(super) fn agent_tabs(&self) -> Vec<bool> {
         let Some(space) = self.space() else {
             return Vec::new();
@@ -143,7 +144,18 @@ impl Workspace {
                     Some(id) => self.panes.get(&id).map(|pane| pane.item.kind),
                     None => tab.state.saved_focused().map(|saved| saved.kind),
                 };
-                kind == Some(PaneKind::Agent)
+                let beside = || match tab.state.unbuilt() {
+                    Some(saved) => saved
+                        .layout
+                        .leaves()
+                        .iter()
+                        .any(|pane| pane.kind == PaneKind::Agent),
+                    None => tab
+                        .leaves()
+                        .iter()
+                        .any(|id| self.panes.get(id).is_some_and(|p| p.session.is_some())),
+                };
+                kind == Some(PaneKind::Agent) || kind == Some(PaneKind::Surface) && beside()
             })
             .collect()
     }

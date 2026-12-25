@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
+use super::super::layout::DropZone;
 use super::super::view::tests::{agent_window, isolated};
 use super::super::{PaneId, SavedState, Tab, TabState, Workspace};
+use crate::features::genui::SurfacePane;
 use crate::features::session::SessionView;
-use crate::shared::pane::{PaneTree, SplitAxis};
+use crate::shared::pane::{PaneDirection, PaneKind, PaneTree, SplitAxis};
 
 const PANE: &str = "genui-pane";
 const WINDOW: &str = "genui-window";
@@ -813,4 +815,215 @@ fn the_pane_is_no_conversation(cx: &mut TestAppContext) {
     t.click(OPEN);
     assert_eq!((t.agents(), t.panes()), (agents, agents + 1));
     assert_eq!(t.notes(), 1);
+}
+
+/// Focus, zoom, a split of its own and a drag to another place: as any pane,
+/// with the surface alive in it all along.
+#[gpui::test]
+fn the_pane_moves_like_the_others(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    t.click(PANE);
+    let (pane, agent) = (t.pane(), t.agent);
+    let entry = |t: &Test| {
+        t.ws.read_with(&t.cx, |ws, cx| {
+            let tab = ws.sidebar_tabs(0, cx).remove(0);
+            (tab.kind, tab.title.to_string())
+        })
+    };
+    assert_eq!(entry(&t), (PaneKind::Surface, "Plan".into()));
+    // The keyboard goes from one to the other, and into the surface.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.focus_neighbour(PaneDirection::Left, window, cx);
+        assert_eq!(ws.focused_pane(), Some(agent));
+        ws.focus_neighbour(PaneDirection::Right, window, cx);
+        assert_eq!(ws.focused_pane(), Some(pane));
+    });
+    t.click(CARD);
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.focus_pane(agent, window, cx);
+        ws.focus_pane(pane, window, cx);
+    });
+    t.cx.simulate_keystrokes("alt-right");
+    assert!(t.drawn("genui-panel-send"), "its keys act on the card");
+    // Esc there leaves it where it is.
+    t.cx.simulate_keystrokes("escape");
+    t.cx.simulate_keystrokes("escape");
+    assert_eq!(t.leaves(), [agent, pane]);
+
+    let zoom = |t: &mut Test| {
+        t.ws.update_in(&mut t.cx, |ws, window, cx| ws.toggle_pane_zoom(window, cx));
+    };
+    zoom(&mut t);
+    assert!(t.drawn(CARD) && !t.drawn(HERE));
+    zoom(&mut t);
+    assert!(t.drawn(CARD) && t.drawn(HERE));
+
+    // Another of the same kind is an agent, in the conversation's folder.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.split(SplitAxis::Vertical, None, false, window, cx)
+    });
+    let new = t.focused().unwrap();
+    t.ws.read_with(&t.cx, |ws, cx| {
+        let cwd = |id| ws.pane_cwd(&ws.panes[&id], cx);
+        assert_eq!(ws.panes[&new].item.kind, PaneKind::Agent);
+        assert_eq!((cwd(new), cwd(pane)), (cwd(agent), cwd(agent)));
+    });
+    t.close(new);
+
+    // To the other side, to a tab of its own, and back beside the agent.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.move_pane(pane, agent, DropZone::Left, window, cx)
+    });
+    assert_eq!(t.leaves(), [pane, agent]);
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.drop_pane_on_tab_list(pane, 1, window, cx)
+    });
+    assert_eq!(t.leaves(), [pane]);
+    assert!(t.drawn(CARD) && t.drawn("genui-panel-send"));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        let tab = ws.tab().unwrap().id;
+        ws.activate(0, window, cx);
+        ws.drop_tab_on_pane(tab, agent, DropZone::Right, window, cx);
+    });
+    assert_eq!(t.leaves(), [agent, pane]);
+    t.click(BACK);
+    assert!(t.drawn(CARD) && t.drawn("genui-panel-send") && t.panes() == 1);
+}
+
+/// Next and previous agent still find the tab whose surface has the focus,
+/// and not one with a surface alone.
+#[gpui::test]
+fn its_tab_is_still_its_agents(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    t.click(PANE);
+    let pane = t.pane();
+    t.ws.read_with(&t.cx, |ws, _| assert_eq!(ws.agent_tabs(), [true]));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.move_pane_to_new_tab(pane, None, window, cx);
+        assert_eq!(ws.agent_tabs(), [true, false]);
+    });
+}
+
+/// Alone with the keyboard, a pane that waits opens its conversation.
+#[gpui::test]
+fn enter_opens_the_conversation_it_waits_for(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    let pane = t.saved_with_pane(&saved);
+    t.close(t.agent);
+    assert_eq!((t.focused(), t.agents()), (Some(pane), 0));
+    t.cx.simulate_keystrokes("enter");
+    assert_eq!((t.agents(), t.panes()), (1, 2));
+}
+
+impl Test {
+    /// Size the window so the one pane shown is `width` x `height`.
+    fn size_pane(&mut self, width: f32, height: f32) {
+        let mut window = (width + 60., height + 60.);
+        for _ in 0..4 {
+            self.cx.simulate_resize(size(px(window.0), px(window.1)));
+            self.settle();
+            let pane = self.cx.debug_bounds("workspace-sibling-pane").unwrap();
+            window.0 += width - f32::from(pane.size.width);
+            window.1 += height - f32::from(pane.size.height);
+        }
+        let pane = self.cx.debug_bounds("workspace-sibling-pane").unwrap();
+        assert!((f32::from(pane.size.width) - width).abs() < 1.);
+    }
+
+    fn assert_inside(&mut self, controls: &[&'static str], what: &str) {
+        let pane = self.cx.debug_bounds("workspace-sibling-pane").unwrap();
+        for control in controls {
+            let at = self.cx.debug_bounds(control).expect(control);
+            assert!(
+                at.left() >= pane.left()
+                    && at.right() <= pane.right()
+                    && at.bottom() <= pane.bottom(),
+                "{control} of {what}: {at:?} in {pane:?}"
+            );
+        }
+    }
+}
+
+/// At the smallest a pane is, 320 x 200 px at any interface size, nothing to
+/// press is out of it: the tools of the conversation's card and of the pane,
+/// and the button of the note.
+#[gpui::test]
+fn its_controls_fit_the_smallest_pane(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    t.session
+        .update(&mut t.cx, |view, cx| view.saved_in(Some(saved), cx));
+    let nodes = json!({"nodes": [{"id": "a", "label": "A"}]});
+    let review = json!({"files": [{"path": "a.rs", "hunks": [
+        {"id": "h", "oldStart": 1, "newStart": 1, "lines": ["+a"]}]}]});
+    let mut version = 10;
+    for scale in [0.8, 1., 1.5] {
+        t.cx.update(|window, cx| {
+            gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale);
+            window.refresh();
+        });
+        for (kind, spec, expand) in [
+            ("diagram", nodes.clone(), "genui-expand"),
+            ("kanban", board(1)["spec"].clone(), "genui-panel-expand"),
+            ("review", review.clone(), "genui-panel-expand"),
+        ] {
+            let what = format!("{kind} at {scale}");
+            version += 2;
+            t.show(
+                json!({"id": "plan", "version": version, "kind": kind, "spec": spec,
+                "title": "A long title for a map of it all", "inserted": true}),
+            );
+            t.size_pane(320. * scale, 1600.);
+            t.assert_inside(&["genui-pin", "genui-export", WINDOW, PANE, expand], &what);
+            t.click(PANE);
+            let pane = t.pane();
+            t.ws.update_in(&mut t.cx, |ws, window, cx| {
+                ws.move_pane_to_new_tab(pane, None, window, cx)
+            });
+            t.size_pane(320. * scale, 200. * scale);
+            t.assert_inside(&["genui-export", WINDOW, BACK], &what);
+            t.click(BACK);
+            t.show(closed(version + 1));
+        }
+    }
+    t.show(board(version + 2));
+    t.size_pane(700., 1600.);
+    t.click(PANE);
+    t.close(t.agent);
+    t.cx.update(|window, cx| {
+        crate::shared::language::use_for_test("es", cx);
+        window.refresh();
+    });
+    t.size_pane(480., 300.);
+    t.assert_inside(&[NOTE, OPEN], "the note");
+}
+
+/// A surface found again in an older part of its conversation goes to the
+/// pane that waits for it, not to a second one.
+#[gpui::test]
+fn a_waiting_pane_takes_the_surface_opened_again(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    let pane = t.saved_with_pane(&saved);
+    t.close(t.agent);
+    assert!(t.drawn(NOTE));
+    let new = |id: &str, t: &mut Test| {
+        let (id, file) = (id.to_string(), Some(saved.clone()));
+        t.ws.update_in(&mut t.cx, |ws, window, cx| {
+            let view = cx.new(|cx| SurfacePane::new(id, file, "Again".into(), cx));
+            ws.show_surface_pane(pane, &view, window, cx);
+        });
+    };
+    new("plan", &mut t);
+    assert_eq!((t.pane(), t.focused()), (pane, Some(pane)));
+    let title = t.ws.read_with(&t.cx, |ws, _| ws.pane_title(pane));
+    assert_eq!(title, "Again");
+    new("other", &mut t);
+    assert_eq!(t.panes(), 2);
 }

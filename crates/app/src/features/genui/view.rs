@@ -28,6 +28,8 @@ use crate::shared::{backdrop, language, ui};
 /// The card's height in the conversation (px at 100 %): a fixed size, so
 /// the surface can be a cached view that only redraws when it changes.
 pub(super) const CARD_HEIGHT: f32 = 460.;
+/// The card's width (px at 100 %) that holds its header with every tool.
+const TIGHT: f32 = 380.;
 /// Below this scale node descriptions, the kind · tech line and edge labels
 /// are left out: smaller than ~4 px they are noise, not text.
 const DETAIL_ZOOM: f32 = 0.35;
@@ -163,7 +165,7 @@ impl Render for DiagramView {
             .border_1()
             .border_color(ui::border())
             .overflow_hidden()
-            .child(self.render_header(cx))
+            .child(self.render_header(rem, cx))
             .child(self.render_canvas(rem, &shown, march, cx))
             .child(self.render_footer(cx))
     }
@@ -206,7 +208,7 @@ impl DiagramView {
         }
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, rem: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let tool = |id: &'static str, icon: IconName, tip: String| {
             ActionButton::new(id)
                 .debug_selector(|| id.into())
@@ -248,6 +250,9 @@ impl DiagramView {
                 "genui.diagram.edges.other"
             },
         );
+        // Under this, the tools take the room of what only informs.
+        let width = self.bounds.get().size.width;
+        let tight = width > px(0.) && width < rems(TIGHT / 16.).to_pixels(rem);
         h_flex()
             .px_3()
             .py_1p5()
@@ -268,8 +273,11 @@ impl DiagramView {
                         self.title.clone()
                     }),
             )
-            .child(ui::chip(format!("v{}", self.version), ui::info()).flex_shrink_0())
-            .child(
+            .children(
+                (!tight)
+                    .then(|| ui::chip(format!("v{}", self.version), ui::info()).flex_shrink_0()),
+            )
+            .children((!tight).then(|| {
                 div()
                     .flex_1()
                     .min_w_0()
@@ -277,12 +285,13 @@ impl DiagramView {
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(12.))
                     .text_color(ui::muted())
-                    .child(format!("{nodes} {node_unit} · {edges} {edge_unit}")),
-            )
+                    .child(format!("{nodes} {node_unit} · {edges} {edge_unit}"))
+            }))
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .gap_0p5()
+                    .ml_auto()
+                    .when(!tight, |d| d.gap_0p5())
                     .child(
                         tool(
                             "genui-add",
@@ -347,6 +356,7 @@ impl DiagramView {
                                 language::text(cx, "genui.diagram.expand")
                             },
                         )
+                        .debug_selector(|| "genui-expand".into())
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.emit(if this.expanded {
                                 DiagramEvent::Collapse
