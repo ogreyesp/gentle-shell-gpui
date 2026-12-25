@@ -533,6 +533,38 @@ fn the_session_hears_its_window(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The main window closes right after an edit made in the other one: that
+/// one closes too, and the edit is saved.
+#[gpui::test]
+fn the_main_window_takes_it_along_with_its_edits_saved(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("genui-window-quit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.jsonl");
+    std::fs::write(&file, "").unwrap();
+    let mut t = start(cx);
+    t.cx.update(|_, cx| cx.set_global(StoreDir(dir.clone())));
+    t.view.update(t.cx, |view, _| view.session_file = Some(file.clone()));
+    t.show("plan", 1, "kanban", board());
+    let mut own = t.open();
+    click(&mut own, "genui-card-c0");
+    own.simulate_keystrokes("alt-right");
+    own.run_until_parked();
+    let Test { main, view, cx } = t;
+    cx.update(|window, _| {
+        window.remove_window();
+        drop((main, view));
+    });
+    assert!(own.windows().is_empty());
+    let kept = std::fs::read_to_string(dir.join("genui-edits.json")).unwrap();
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    let plan = &kept["sessions"][file.to_string_lossy().as_ref()]["plan"];
+    let cards = plan["working"]["cards"].as_array().unwrap();
+    let moved = cards.iter().find(|card| card["id"] == "c0").unwrap();
+    assert_eq!(moved["column"], "next");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Drawn in one window at a time, it settles in each: neither goes on asking
 /// for frames, however often it goes and comes back.
 #[gpui::test]
