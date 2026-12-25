@@ -344,11 +344,11 @@ pub(super) struct RemoteUi {
     phone_checks: PhoneChecks,
     phone_task: Option<Task<()>>,
     /// One input per [`Field`], in its order.
-    inputs: [Entity<InputState>; Field::ALL.len()],
+    pub(super) inputs: [Entity<InputState>; Field::ALL.len()],
     /// Why the text in each field was refused; the setting kept its value.
     refused: [Option<&'static str>; Field::ALL.len()],
     /// Add a machine: a pairing link, or a server's SSH or tailnet address.
-    machine_add: Entity<InputState>,
+    pub(super) machine_add: Entity<InputState>,
     /// The name this computer goes by on the machines it pairs with; asked
     /// for only while `machine_add` holds a pairing link.
     machine_device: Entity<InputState>,
@@ -360,8 +360,8 @@ pub(super) struct RemoteUi {
     /// The add count last seen: a newer one clears `machine_add`.
     seen_adds: u64,
     /// ntfy's topic URL and access token, as typed.
-    ntfy_url: Entity<InputState>,
-    ntfy_token: Entity<InputState>,
+    pub(super) ntfy_url: Entity<InputState>,
+    pub(super) ntfy_token: Entity<InputState>,
     /// The catalog key of why the ntfy fields were refused.
     ntfy_refused: Option<&'static str>,
     /// ntfy's URL as the server last said it: a new one fills `ntfy_url`.
@@ -479,6 +479,29 @@ impl RemoteUi {
             phone_task: None,
             _inputs: subscriptions,
         }
+    }
+
+    /// Whether a field has text that isn't in use: a machine to add, ntfy's
+    /// topic or token, or one of this machine's own that was refused.
+    pub(super) fn half_written(&self, cx: &App) -> bool {
+        let unlike = |input: &Entity<InputState>, saved: &str| {
+            let text = input.read(cx).value();
+            !text.trim().is_empty() && text.trim() != saved
+        };
+        let topic = self.seen_ntfy_url.as_deref().unwrap_or_default();
+        unlike(&self.machine_add, "")
+            || unlike(&self.ntfy_token, "")
+            || unlike(&self.ntfy_url, topic)
+            || remote::get(cx).is_some_and(|state| {
+                let setting = state.setting();
+                Field::ALL
+                    .into_iter()
+                    .zip(&self.inputs)
+                    .any(|(field, input)| {
+                        let applied = field.apply(setting.clone(), &input.read(cx).value());
+                        unlike(input, "") && applied.as_ref() != Ok(setting)
+                    })
+            })
     }
 }
 

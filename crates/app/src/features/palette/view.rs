@@ -210,6 +210,7 @@ impl PaletteView {
                         .group_hover("palette-row", |s| s.visible())
                         .child(
                             ActionButton::new(("ws-rename", index))
+                                .debug_selector(move || format!("ws-rename-{index}"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Pencil))

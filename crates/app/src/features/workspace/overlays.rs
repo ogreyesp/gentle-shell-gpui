@@ -2318,6 +2318,82 @@ mod tests {
             }
         }
 
+        /// A sign-in under way isn't dropped for what is asked from a
+        /// surface's own window, with what is typed in it; one that ended
+        /// goes, as does the list of providers.
+        #[gpui_kit::test]
+        fn asking_from_a_surface_window_keeps_a_sign_in(cx: &mut TestAppContext) {
+            use super::super::super::view::tests::{click_in, in_front, surface_window, typed};
+
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "asking", hello.clone());
+            let session = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            cx.update(|_, cx| cx.set_reduce_motion(true));
+            let mut own = surface_window(&mut cx, &session);
+            click_in(&mut own, "genui-card-one");
+            let mut ask = |cx: &mut VisualTestContext| {
+                in_front(&mut own);
+                click_in(&mut own, "genui-card-ask");
+                workspace.read_with(cx, |ws, _| ws.overlay.is_some())
+            };
+            let providers = json!({"type": "providers", "providers": [{"id": "acme",
+                "name": "Acme", "configured": false, "source": null,
+                "oauth": {"label": "Acme", "subscription": true}, "apiKey": null}]});
+            let open = |cx: &mut VisualTestContext| {
+                let (desktop, relay) = relay_pair();
+                cx.update(|window, cx| {
+                    cx.global_mut::<TestLoginConnections>()
+                        .0
+                        .push_back((desktop, hello.clone()));
+                    workspace.update(cx, |ws, cx| ws.open_providers(window, cx))
+                });
+                assert_eq!(next_record(cx, &relay), wire::login_open("login"));
+                relay.send(&wire::login_opened("login")).unwrap();
+                next_record(cx, &relay);
+                relay
+                    .send(&wire::login_message("login", &providers))
+                    .unwrap();
+                until(cx, |cx| cx.debug_bounds("oauth-acme").is_some());
+                relay
+            };
+            let _listing = open(&mut cx);
+            assert!(!ask(&mut cx), "only the list");
+
+            let relay = open(&mut cx);
+            click_in(&mut cx, "oauth-acme");
+            next_record(&mut cx, &relay);
+            assert!(ask(&mut cx), "it was under way");
+            let prompt = json!({"type": "prompt", "id": 1, "prompt": {"type": "manual_code",
+                "message": "Paste the code", "placeholder": null}});
+            relay.send(&wire::login_message("login", &prompt)).unwrap();
+            until(&mut cx, |cx| cx.debug_bounds("auth-submit").is_some());
+            let field = sign_in(&workspace, &mut cx).read_with(&cx, |view, _| view.answer_field());
+            field.update_in(&mut cx, |state, window, cx| state.focus(window, cx));
+            cx.simulate_input("half a co");
+            assert!(ask(&mut cx), "it went with the code");
+            assert_eq!(typed(&mut cx).as_deref(), Some("half a co"));
+
+            let done = json!({"type": "done"});
+            relay.send(&wire::login_message("login", &done)).unwrap();
+            until(&mut cx, |cx| cx.debug_bounds("auth-submit").is_none());
+            assert!(!ask(&mut cx), "it had ended");
+        }
+
+        fn until(
+            cx: &mut VisualTestContext,
+            mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if ready(cx) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "it never showed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
         /// A machine whose server is from before signing in there says so,
         /// by its name, and offers a terminal there; nothing is asked of
         /// this computer's helper or the machine.

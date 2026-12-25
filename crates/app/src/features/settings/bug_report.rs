@@ -31,6 +31,10 @@ impl BugReport {
             .update(cx, |state, cx| state.set_placeholder(prompt, window, cx));
     }
 
+    pub(super) fn half_written(&self, cx: &App) -> bool {
+        !self.description.read(cx).value().trim().is_empty()
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
         let description = cx.new(|cx| {
             TextareaState::new(window, cx)

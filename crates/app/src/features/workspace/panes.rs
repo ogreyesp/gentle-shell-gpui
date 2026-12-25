@@ -1183,14 +1183,16 @@ impl Workspace {
 
     /// [`Self::reveal_pane`] for something asked from another window: what
     /// covers this one goes first. The profiles close as on Esc, which asks
-    /// about unsaved edits; a busy screen stays. What stays keeps the
-    /// keyboard, as does a question in a dialog.
+    /// about unsaved edits; a busy screen stays, and one with something half
+    /// written ([`Self::half_written`]). What stays keeps the keyboard, as
+    /// does a question in a dialog.
     fn uncover_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let asking = window
             .has_active_dialog(cx)
             .then(|| window.focused(cx))
             .flatten();
         match &self.overlay {
+            _ if self.half_written(cx) => {}
             Some((Overlay::Profiles(_), _)) => {
                 window.dispatch_action(Box::new(CloseOverlay), cx);
             }

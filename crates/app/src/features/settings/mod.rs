@@ -430,6 +430,34 @@ impl SettingsView {
         self.setup.read(cx).usable()
     }
 
+    /// Whether a field has text typed and not sent or saved. The searches
+    /// don't count, nor the fields saved as they lose the keyboard (font
+    /// sizes, a machine's name).
+    pub(crate) fn half_written(&self, cx: &App) -> bool {
+        self.bug_report.half_written(cx)
+            || !self.package.input.read(cx).value().trim().is_empty()
+            || !self.theme_share.url.read(cx).value().trim().is_empty()
+            || self.runs_on.half_written(cx)
+            || self.remote.half_written(cx)
+    }
+
+    /// The field a test types in, by name.
+    #[cfg(test)]
+    pub(crate) fn field(&mut self, name: &str) -> Entity<InputState> {
+        match name {
+            "package" => self.package.input.clone(),
+            "theme link" => self.theme_share.url.clone(),
+            "command" => self.runs_on.command_field(),
+            "port" => self.remote.inputs[1].clone(),
+            "machine" => self.remote.machine_add.clone(),
+            "ntfy address" => self.remote.ntfy_url.clone(),
+            "ntfy token" => self.remote.ntfy_token.clone(),
+            "search" => self.settings_search.clone(),
+            "shortcut search" => self.shortcut_search.clone(),
+            _ => panic!("no field {name}"),
+        }
+    }
+
     /// How far the body is scrolled; used by tests to check its scrollbar
     /// moves it.
     #[cfg(test)]

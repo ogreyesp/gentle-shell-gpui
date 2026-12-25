@@ -327,6 +327,11 @@ impl ProvidersView {
         }
     }
 
+    /// Whether a sign-in is under way: closing the screen would end it.
+    pub(crate) fn signing_in(&self) -> bool {
+        self.helper.is_some() && self.flow.as_ref().is_some_and(|f| f.finished.is_none())
+    }
+
     pub(super) fn cancel_flow(&mut self, cx: &mut Context<Self>) {
         if let (Some(helper), Some(flow)) = (&self.helper, &self.flow)
             && flow.finished.is_none()

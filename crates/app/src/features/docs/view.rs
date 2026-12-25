@@ -258,6 +258,7 @@ impl DocsView {
         if !open {
             return line
                 .id(ask.id())
+                .debug_selector(move || ask.id().into())
                 .role(Role::Button)
                 .aria_label(language::text(cx, ask.title()))
                 .aria_expanded(false)
