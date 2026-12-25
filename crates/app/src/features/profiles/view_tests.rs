@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::library::Library;
 use super::{ALL_ROW, Backend, Confirm, Leave, ModelChoice, ProfilesEvent, ProfilesView, parked};
-use crate::features::workspace::CloseOverlay;
+use crate::features::workspace::{CloseOverlay, isolate_test_homes};
 
 const AGENTS: [&str; 3] = ["gentle-ai-worker", "review-risk", "my-agent"];
 const OPUS: &str = "anthropic/claude-opus-5-5";
@@ -316,4 +316,30 @@ fn opening_on_a_profile_shows_it_and_its_group(cx: &mut TestAppContext) {
         assert_eq!(view.rows(cx).len(), listed + 9, "its group opened");
     });
     draw(cx);
+}
+
+/// The model menu's keys are this window's: those typed in another one of
+/// the app (a surface's) go where they were typed.
+#[gpui::test]
+fn the_model_menu_hears_only_its_window(cx: &mut TestAppContext) {
+    if isolate_test_homes("features::profiles::view_tests::the_model_menu_hears_only_its_window") {
+        return;
+    }
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        crate::shared::themes::init(cx);
+        crate::shared::backdrop::init(cx);
+    });
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ProfilesView::new(std::env::temp_dir(), models(), None, window, cx)
+    });
+    view.update(cx, |view, _| view.model_menu = Some("orchestrator".into()));
+    let opening = cx.update(|_, cx| {
+        gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| gpui_kit::Empty))
+    });
+    let (other, _) = cx.foreground_executor().block_test(opening).unwrap();
+    VisualTestContext::from_window(other, cx).simulate_keystrokes("escape");
+    assert!(view.read_with(cx, |view, _| view.model_menu.is_some()));
+    cx.simulate_keystrokes("escape");
+    assert!(view.read_with(cx, |view, _| view.model_menu.is_none()));
 }

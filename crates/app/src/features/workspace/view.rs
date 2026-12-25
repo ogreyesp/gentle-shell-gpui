@@ -3290,6 +3290,289 @@ exec /bin/cat >/dev/null
         assert!(cx.windows().is_empty(), "the main window was closed");
     }
 
+    /// A board of `session` in a window of its own, in front.
+    fn surface_window(
+        wcx: &mut gpui_kit::VisualTestContext,
+        session: &gpui_kit::Entity<crate::features::session::SessionView>,
+    ) -> gpui_kit::VisualTestContext {
+        let main = wcx.update(|window, _| window.window_handle());
+        session.update_in(wcx, |view, window, cx| {
+            view.show_surface(
+                serde_json::json!({"id": "plan", "version": 1, "kind": "kanban",
+                    "title": "Plan", "inserted": true, "spec": {"columns": ["Todo"],
+                    "cards": [{"id": "one", "title": "One", "column": "todo", "ref": "Cargo.toml"}]}}),
+                window,
+                cx,
+            );
+        });
+        wcx.run_until_parked();
+        let tool = wcx.debug_bounds("genui-window").expect("the tool").center();
+        wcx.simulate_click(tool, Default::default());
+        wcx.run_until_parked();
+        let own = wcx.windows().into_iter().find(|window| *window != main);
+        let mut own = gpui_kit::VisualTestContext::from_window(own.expect("its window"), wcx);
+        in_front(&mut own);
+        own
+    }
+
+    fn in_front(cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+    }
+
+    fn click_in(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+    }
+
+    /// Asked from a surface's window, the answer is in sight: the screen, the
+    /// floating terminal or the Agents window over the main one goes first,
+    /// and the composer has the keyboard.
+    #[gpui::test]
+    fn asking_from_a_surface_window_uncovers_the_agent(cx: &mut TestAppContext) {
+        let (workspace, mut wcx, session, _) = agent_window(cx);
+        let mut own = surface_window(&mut wcx, &session);
+        let composer = session.read_with(&wcx, |view, _| view.composer());
+        let focus = composer.read_with(&wcx, |state, cx| state.focus_handle(cx));
+        click_in(&mut own, "genui-card-one");
+        for cover in ["docs", "agents"] {
+            wcx.update(|window, cx| match cover {
+                "docs" => workspace.update(cx, |ws, cx| ws.open_docs(window, cx)),
+                _ => session.update(cx, |view, cx| {
+                    view.open_agents_panel(crate::features::session::AgentsTab::Jobs, cx)
+                }),
+            });
+            wcx.run_until_parked();
+            assert!(workspace.read_with(&wcx, |ws, cx| ws.overlay.is_some()
+                || ws.agents_overlay_session(cx).is_some()));
+            in_front(&mut own);
+            click_in(&mut own, "genui-card-ask");
+            assert!(
+                workspace.read_with(&wcx, |ws, cx| ws.overlay.is_none()
+                    && ws.agents_overlay_session(cx).is_none()),
+                "{cover} still covers it"
+            );
+            assert!(wcx.update(|window, _| focus.is_focused(window) && window.is_window_active()));
+        }
+        // So does a page.
+        wcx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_docs(window, cx)));
+        in_front(&mut own);
+        session.update(&mut wcx, |view, cx| view.surface_opens_web("plan", cx));
+        wcx.run_until_parked();
+        assert!(workspace.read_with(&wcx, |ws, _| ws.overlay.is_none()));
+    }
+
+    /// A profile being edited isn't thrown away for it: the screen asks, and
+    /// keeps the keyboard.
+    #[gpui::test]
+    fn asking_from_a_surface_window_keeps_unsaved_edits(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::asking_from_a_surface_window_keeps_unsaved_edits",
+        ) {
+            return;
+        }
+        let (workspace, mut wcx, session, _) = agent_window(cx);
+        let mut own = surface_window(&mut wcx, &session);
+        click_in(&mut own, "genui-card-one");
+        wcx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_profiles(window, cx)));
+        wcx.run_until_parked();
+        // With nothing to lose it just goes.
+        in_front(&mut own);
+        click_in(&mut own, "genui-card-ask");
+        assert!(workspace.read_with(&wcx, |ws, _| ws.overlay.is_none()));
+        let composer = session.read_with(&wcx, |view, _| view.composer());
+        let focus = composer.read_with(&wcx, |state, cx| state.focus_handle(cx));
+        assert!(wcx.update(|window, _| focus.is_focused(window)));
+        wcx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_profiles(window, cx)));
+        wcx.run_until_parked();
+        let profiles = workspace.read_with(&wcx, |ws, _| match &ws.overlay {
+            Some((super::super::Overlay::Profiles(view), _)) => view.clone(),
+            _ => panic!("the profiles"),
+        });
+        profiles.update(&mut wcx, |view, cx| {
+            view.edit_model("orchestrator", "anthropic/claude-opus-5-5", cx);
+            assert!(view.has_unsaved_edits());
+        });
+        wcx.run_until_parked();
+        in_front(&mut own);
+        click_in(&mut own, "genui-card-ask");
+        assert!(workspace.read_with(&wcx, |ws, _| ws.overlay.is_some()));
+        assert!(profiles.read_with(&wcx, |view, _| view.has_unsaved_edits()));
+        assert!(!wcx.update(|window, _| focus.is_focused(window)));
+        assert!(composer.read_with(&wcx, |state, _| state.value().contains("“One”")));
+        wcx.simulate_accessibility_activation();
+        wcx.run_until_parked();
+        let tree = wcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        assert!(tree.contains("unsaved-discard"), "its question");
+    }
+
+    /// Quit again from a surface's window, with the question up behind it.
+    #[gpui::test]
+    fn quitting_again_brings_the_question_forward(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut wcx, session, _) = agent_window(cx);
+        let mut own = surface_window(&mut wcx, &session);
+        session.update_in(&mut wcx, |view, window, cx| {
+            view.receive_ui(
+                pi_rpc::UiRequest {
+                    id: "a".into(),
+                    timeout: None,
+                    method: pick(&["First", "Second"]),
+                },
+                window,
+                cx,
+            )
+        });
+        for _ in 0..2 {
+            in_front(&mut own);
+            wcx.update(|window, cx| workspace.update(cx, |ws, cx| ws.request_quit(window, cx)));
+            wcx.run_until_parked();
+            assert!(wcx.update(|window, cx| window.has_active_dialog(cx)));
+            assert!(wcx.update(|window, _| window.is_window_active()));
+        }
+    }
+
+    /// The app's shortcuts and menu act on the main window from a surface's
+    /// too, and bring it forward; the leader doesn't start there, even with
+    /// nothing focused (the agent showed the surface as another kind).
+    #[gpui::test]
+    fn the_apps_keys_reach_the_main_window(cx: &mut TestAppContext) {
+        let (workspace, mut wcx, session, _) = agent_window(cx);
+        let mut own = surface_window(&mut wcx, &session);
+        wcx.update(|_, cx| {
+            workspace.update(cx, |_, cx| {
+                super::super::leader::watch_leader_keys(cx.weak_entity(), cx).detach()
+            });
+            crate::app::bind_keys_from(gentle_core::keymap::parse("{}"), cx);
+        });
+        let main = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let panes =
+            |wcx: &gpui_kit::VisualTestContext| workspace.read_with(wcx, |ws, _| ws.panes.len());
+        let before = panes(&wcx);
+        assert!(own.update(|window, cx| window.is_action_available(&super::super::NewTab, cx)));
+        own.simulate_keystrokes(&format!("{main}-t"));
+        own.run_until_parked();
+        assert_eq!(panes(&wcx), before + 1);
+        assert!(wcx.update(|window, _| window.is_window_active()));
+        in_front(&mut own);
+        own.simulate_keystrokes(&format!("{main}-k"));
+        own.run_until_parked();
+        assert!(workspace.read_with(&wcx, |ws, _| ws.overlay.is_some()));
+        wcx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+
+        session.update_in(&mut wcx, |view, window, cx| {
+            view.show_surface(
+                serde_json::json!({"id": "plan", "version": 2, "kind": "checklist",
+                    "title": "Plan", "inserted": true, "spec": {"items": ["One"]}}),
+                window,
+                cx,
+            );
+        });
+        in_front(&mut own);
+        assert!(own.debug_bounds("genui-item-one").is_some());
+        own.simulate_keystrokes(gentle_core::keymap::DEFAULT_LEADER);
+        own.run_until_parked();
+        assert!(workspace.read_with(&wcx, |ws, _| ws.leader.is_none()));
+        assert!(wcx.update(|window, _| !window.is_window_active()));
+    }
+
+    /// A session another machine opened gets its tab, and what went wrong is
+    /// said, in the main window, whichever is in front when it answers.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_machines_answer_reaches_the_main_window(cx: &mut TestAppContext) {
+        use crate::features::remote;
+        use gpui_kit::component::WindowExt as _;
+        use pi_rpc::remote::{Connection, Stream};
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let (workspace, mut wcx, session, _) = agent_window(cx);
+        let mut own = surface_window(&mut wcx, &session);
+        let dir = crate::TestDir::new();
+        let studio = remote::SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:studio".into(),
+        };
+        let pair = || {
+            let (desktop, relay) = std::os::unix::net::UnixStream::pair().unwrap();
+            (
+                Connection::plain(Stream::Unix(desktop), "relay".into()).unwrap(),
+                Connection::plain(Stream::Unix(relay), "desktop".into()).unwrap(),
+            )
+        };
+        let hello = json!({"type": "hello", "version": 1, "exec": true});
+        let ((first, _first), (follower, peer)) = (pair(), pair());
+        wcx.update(|_, cx| {
+            let settings = Some(dir.0.join("settings.json"));
+            remote::load(settings, Some(dir.0.join("remote")), false, cx);
+            remote::serve_machine(studio.clone(), first, &hello, Vec::new(), cx);
+            remote::reconnect(&studio.fingerprint, Some(follower), &hello, cx);
+        });
+        let until =
+            |wcx: &mut gpui_kit::VisualTestContext,
+             ready: &mut dyn FnMut(&mut gpui_kit::VisualTestContext) -> bool| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    wcx.run_until_parked();
+                    if ready(wcx) {
+                        return true;
+                    }
+                    if std::time::Instant::now() > deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+        let incoming = peer.incoming();
+        let asked = |wcx: &mut gpui_kit::VisualTestContext| {
+            wcx.update(|_, cx| remote::open_session(&studio.fingerprint, "~/app", cx))
+                .unwrap();
+            let mut id = None;
+            until(wcx, &mut |_| {
+                while let Ok(record) = incoming.try_recv() {
+                    if record["type"] == "open" {
+                        id = Some(record["id"].clone());
+                    }
+                }
+                id.is_some()
+            });
+            id.expect("the request")
+        };
+        let panes = workspace.read_with(&wcx, |ws, _| ws.panes.len());
+        let id = asked(&mut wcx);
+        in_front(&mut own);
+        peer.send(&json!({"type": "opened", "id": id, "session": "s1"}))
+            .unwrap();
+        assert!(
+            until(&mut wcx, &mut |wcx| workspace
+                .read_with(wcx, |ws, _| ws.panes.len() == panes + 1)),
+            "its tab"
+        );
+        let id = asked(&mut wcx);
+        in_front(&mut own);
+        let notes = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| window.notifications(cx).len())
+        };
+        let before = notes(&mut wcx);
+        peer.send(&json!({"type": "error", "id": id, "message": "no such folder"}))
+            .unwrap();
+        assert!(
+            until(&mut wcx, &mut |wcx| notes(wcx) == before + 1),
+            "why not"
+        );
+    }
+
     fn question_while_typing(cx: &mut TestAppContext, split: bool) {
         use gpui_kit::component::WindowExt as _;
 

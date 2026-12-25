@@ -59,7 +59,7 @@ mod timeline;
 mod unsent;
 mod view;
 
-pub use apart::{CONTEXT as WINDOW_CONTEXT, close as close_window, open as open_window};
+pub use apart::{close as close_window, open as open_window};
 pub use diagram::{DiagramEvent, DiagramView};
 pub use extension::install;
 pub(crate) use extension::write_if_changed;
@@ -322,6 +322,8 @@ pub struct GenUi {
     todo_board: Option<Surface>,
     /// The surfaces in a window of their own, drawn nowhere else.
     apart: HashMap<String, apart::Apart>,
+    /// How many windows were asked for.
+    requests: u64,
     /// The conversation shown, by the session's count of them.
     conversation: u64,
     /// The items are older pages: they don't tell what is there now.

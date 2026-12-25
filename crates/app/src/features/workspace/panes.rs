@@ -332,6 +332,7 @@ impl Workspace {
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
             SessionEvent::Reveal => self.reveal_pane(id, window, cx),
+            SessionEvent::ComeForward => self.uncover_pane(id, window, cx),
             SessionEvent::NewInWorkspace => {
                 let root = self
                     .spaces
@@ -1178,6 +1179,34 @@ impl Workspace {
             self.activate(tab, window, cx);
         }
         self.focus_pane(pane, window, cx);
+    }
+
+    /// [`Self::reveal_pane`] for something asked from another window: what
+    /// covers this one goes first. The profiles close as on Esc, which asks
+    /// about unsaved edits; a busy screen stays. What stays keeps the
+    /// keyboard, as does a question in a dialog.
+    fn uncover_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let asking = window
+            .has_active_dialog(cx)
+            .then(|| window.focused(cx))
+            .flatten();
+        match &self.overlay {
+            Some((Overlay::Profiles(_), _)) => {
+                window.dispatch_action(Box::new(CloseOverlay), cx);
+            }
+            _ => self.dismiss_overlay(window, cx),
+        }
+        self.dismiss_floating_terminal(cx);
+        if let Some(card) = self.maximized_browser(cx) {
+            card.update(cx, |card, cx| card.restore(cx));
+        }
+        self.reveal_pane(pane, window, cx);
+        if let Some(session) = self.agents_overlay_session(cx) {
+            session.update(cx, |session, cx| session.close_agents_panel(cx));
+        }
+        if let Some(asking) = asking {
+            asking.focus(window, cx);
+        }
     }
 
     pub(super) fn pane_location(&self, pane: PaneId) -> Option<(usize, usize)> {

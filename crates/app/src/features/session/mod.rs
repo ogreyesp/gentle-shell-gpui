@@ -154,6 +154,9 @@ pub enum SessionEvent {
     /// A toast this tab raised was clicked: the window shows the tab (its
     /// workspace, its tab, its pane).
     Reveal,
+    /// A surface in its own window asked for something shown here: as
+    /// [`Self::Reveal`], with nothing over it.
+    ComeForward,
 }
 
 /// What the window reads from a tab, to emit [`SessionEvent::ChromeChanged`]
@@ -1052,6 +1055,17 @@ impl SessionView {
             });
         self.transcript.touch_all();
         self.handle_batch([], window, cx);
+    }
+
+    /// The surface `id` asks for a page.
+    #[cfg(test)]
+    pub(crate) fn surface_opens_web(&mut self, id: &str, cx: &mut Context<Self>) {
+        let panel = self.genui.panel(id).expect(id).clone();
+        panel.update(cx, |_, cx| {
+            cx.emit(crate::features::genui::DiagramEvent::OpenWeb(
+                "https://example.invalid".into(),
+            ))
+        });
     }
 
     #[cfg(test)]

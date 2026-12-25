@@ -11,7 +11,7 @@ use gpui_kit::*;
 use super::form::TextField;
 use super::panel::Body;
 use super::{DiagramView, GenUi, PanelView, Surface};
-use crate::features::workspace::{ClosePane, CloseTab};
+use crate::features::workspace::{self, ClosePane, CloseTab};
 use crate::shared::{themes, ui};
 
 /// The window's size when the screen has room for it, its smallest, and how
@@ -20,13 +20,13 @@ const SIZE: (f32, f32) = (960., 680.);
 const MIN: (f32, f32) = (360., 280.);
 const OFFSET: f32 = 48.;
 
-/// The window's key context.
-pub const CONTEXT: &str = "SurfaceWindow";
-
 /// A surface that is in a window of its own.
 pub(super) struct Apart {
     /// `None` while it opens.
     window: Option<(AnyWindowHandle, WeakEntity<SurfaceWindow>)>,
+    /// Which request it was opened for: one called off and made again before
+    /// its window came is another.
+    request: u64,
     /// The conversation it was opened in ([`GenUi::turn_to`]).
     conversation: u64,
     /// It was expanded, and goes back to that.
@@ -44,14 +44,16 @@ fn place(main: Bounds<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(at, size)
 }
 
-/// Open `surface` in a window near `main`; `closed` runs once that window is
-/// gone, however it was closed.
+/// Open `surface` in a window near `main`. `opened` runs as it is made,
+/// before anything can close it; `closed` once it is gone, however it was
+/// closed.
 pub fn open(
     surface: Surface,
     main: &Window,
+    opened: impl FnOnce(AnyWindowHandle, WeakEntity<SurfaceWindow>, &mut App) + 'static,
     closed: impl Fn(WindowId, &mut App) + 'static,
     cx: &mut App,
-) -> Task<Result<(AnyWindowHandle, Entity<SurfaceWindow>)>> {
+) -> Task<Result<()>> {
     let display = main.display(cx);
     let bounds = display.as_ref().map_or_else(
         || Bounds::centered(None, size(px(SIZE.0), px(SIZE.1)), cx),
@@ -72,17 +74,44 @@ pub fn open(
         icon: crate::platform::icons::window_icon(),
         ..TitleBar::window_options()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title(&title);
         if let Some(focus) = surface.focus(cx) {
             window.focus(&focus, cx);
         }
-        let id = window.window_handle().window_id();
-        cx.new(|cx| {
-            cx.on_release(move |_, cx| closed(id, cx)).detach();
+        let handle = window.window_handle();
+        let id = handle.window_id();
+        ui::set_side_window(id, true, cx);
+        let host = cx.new(|cx| {
+            cx.on_release(move |_, cx| {
+                ui::set_side_window(id, false, cx);
+                closed(id, cx)
+            })
+            .detach();
             SurfaceWindow { surface, title }
-        })
-    })
+        });
+        opened(handle, host.downgrade(), cx);
+        host
+    });
+    cx.spawn(async move |_| opening.await.map(|_| ()))
+}
+
+/// The app's shortcuts and menu entries that act on the workspace: pressed
+/// here, they run in the main window, which comes forward.
+macro_rules! in_the_main_window {
+    ($on:expr; $($action:ident),* $(,)?) => {
+        $on$(.on_action(|action: &workspace::$action, _, cx| {
+            let action = action.boxed_clone();
+            cx.defer(move |cx| {
+                if let Some(main) = ui::main_window(cx) {
+                    let _ = main.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        window.dispatch_action(action, cx);
+                    });
+                }
+            });
+        }))*
+    };
 }
 
 /// The window's content. It never reads the session: an entity read while a
@@ -99,9 +128,8 @@ impl Render for SurfaceWindow {
             window.set_window_title(&title);
             self.title = title;
         }
-        v_flex()
+        let content = v_flex()
             .size_full()
-            .key_context(CONTEXT)
             .bg(ui::screen_bg())
             .on_action(|_: &ClosePane, window, _| window.remove_window())
             .on_action(|_: &CloseTab, window, _| window.remove_window())
@@ -113,7 +141,19 @@ impl Render for SurfaceWindow {
                     .px_2()
                     .pb_2()
                     .child(self.surface.view()),
-            )
+            );
+        in_the_main_window!(content;
+            NewTab, NewTerminalTab, NewCanvasTab, TilePane, SplitRight, SplitDown,
+            ReopenClosed, ToggleFloatingTerminal, ToggleSidebar,
+            NextTab, PrevTab, FocusNextPane, FocusPrevPane,
+            ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5,
+            ActivateTab6, ActivateTab7, ActivateTab8, ActivateTab9,
+            NextWorkspace, PrevWorkspace, NextAgent, PrevAgent,
+            GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5,
+            GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9,
+            FocusComposer, FocusFiles, FocusChanges,
+            OpenPalette, OpenExplorer, OpenWorkspaces, OpenSessions, OpenSettings,
+        )
     }
 }
 
@@ -151,13 +191,16 @@ impl GenUi {
     }
 
     /// `id` leaves the places it is drawn in for the window about to open.
-    pub fn take_apart(&mut self, id: &str, cx: &mut App) -> Option<Surface> {
+    /// With the number of this request.
+    pub fn take_apart(&mut self, id: &str, cx: &mut App) -> Option<(Surface, u64)> {
         let surface = self.surface(id).cloned()?;
+        self.requests += 1;
         let expanded = self.expanded.as_deref() == Some(id);
         self.apart.insert(
             id.to_string(),
             Apart {
                 window: None,
+                request: self.requests,
                 conversation: self.conversation,
                 expanded,
             },
@@ -166,31 +209,38 @@ impl GenUi {
             self.set_expanded(None, cx);
         }
         surface.set_apart(true, cx);
-        Some(surface)
+        Some((surface, self.requests))
     }
 
-    /// The window of `id` is open: whether it is still wanted.
+    /// Whether the window asked for with `request` hasn't been called off.
+    pub fn awaits(&self, id: &str, request: u64) -> bool {
+        self.apart
+            .get(id)
+            .is_some_and(|apart| apart.request == request)
+    }
+
+    /// The window of `id` is made: whether it is still wanted.
     pub fn opened(
         &mut self,
         id: &str,
+        request: u64,
         window: AnyWindowHandle,
         host: WeakEntity<SurfaceWindow>,
     ) -> bool {
-        let Some(apart) = self.apart.get_mut(id) else {
+        let apart = self.apart.get_mut(id);
+        let Some(apart) = apart.filter(|apart| apart.request == request) else {
             return false;
         };
         apart.window = Some((window, host));
         true
     }
 
-    /// The window `id` was in is gone (`None`: it couldn't open): the
-    /// surface is drawn where it was again. Whether anything changed.
+    /// The window `id` was in is gone (`None`: there was none yet, and none
+    /// comes): the surface is drawn where it was again. Whether anything
+    /// changed: another window can be the one it is in by now.
     pub fn came_back(&mut self, id: &str, window: Option<WindowId>, cx: &mut App) -> bool {
-        let is_its = |apart: &Apart| match (&apart.window, window) {
-            (Some((own, _)), Some(window)) => own.window_id() == window,
-            _ => true,
-        };
-        if !self.apart.get(id).is_some_and(is_its) {
+        let own = |apart: &Apart| apart.window.as_ref().map(|(own, _)| own.window_id());
+        if self.apart.get(id).is_none_or(|apart| own(apart) != window) {
             return false;
         }
         let expanded = self.apart.remove(id).is_some_and(|apart| apart.expanded);
@@ -248,10 +298,19 @@ impl GenUi {
             return self.drop_apart(id, cx);
         };
         surface.set_apart(true, cx);
-        if let Some((_, host)) = &apart.window {
+        if let Some((window, host)) = apart.window.clone() {
+            let focus = surface.focus(cx);
             let _ = host.update(cx, |host, cx| {
                 host.surface = surface;
                 cx.notify();
+            });
+            // The view that had the keyboard is gone.
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    if let Some(focus) = focus {
+                        window.focus(&focus, cx);
+                    }
+                });
             });
         }
     }
