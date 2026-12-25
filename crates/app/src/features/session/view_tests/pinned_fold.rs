@@ -429,3 +429,43 @@ fn the_task_column_does_not_fold_the_panel(cx: &mut TestAppContext) {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The app's own board of the task list folds and opens like the agent's
+/// surfaces, also when nothing else is pinned.
+#[gpui::test]
+fn the_task_board_alone_folds_to_its_button(cx: &mut TestAppContext) {
+    let dir = data_dir("fold-board", None);
+    let (_, view, cx) = narrow(cx, &dir);
+    view.update(cx, |view, cx| {
+        for id in ["other", "plan"] {
+            view.genui.pin(id, false, None, cx);
+        }
+        view.apply_todo(
+            vec![gentle_core::tools::TodoTask {
+                title: "Ship".into(),
+                status: "pending".into(),
+                note: None,
+            }],
+            cx,
+        );
+        cx.notify();
+    });
+    settle(cx);
+    assert!(!drawn(cx, TOGGLE), "nothing pinned, no button");
+
+    click(cx, "todo-island-board");
+    settle(cx);
+    let open = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.genui.pinned_open())
+    };
+    assert!(open(&view, cx), "the board just asked for is in sight");
+    assert!(drawn(cx, TOGGLE), "its button");
+    click(cx, TOGGLE);
+    settle(cx);
+    assert!(!open(&view, cx));
+    assert!(drawn(cx, TOGGLE), "folded, the button brings it back");
+    click(cx, TOGGLE);
+    settle(cx);
+    assert!(open(&view, cx));
+    let _ = std::fs::remove_dir_all(dir);
+}

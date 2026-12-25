@@ -650,7 +650,7 @@ impl GenUi {
 
     /// How many surfaces the side panel has a tab for.
     pub fn pinned_count(&self) -> usize {
-        let open = |id: &&String| self.surfaces.contains_key(*id);
+        let open = |id: &&String| self.surface(id).is_some();
         self.pins.iter().filter(open).count()
     }
 
@@ -681,7 +681,7 @@ impl GenUi {
     pub fn pinned_has_focus(&self, window: &Window, cx: &App) -> bool {
         let shown = self.pinned_shown.as_ref().or(self.pins.last());
         shown
-            .and_then(|id| self.surfaces.get(id))
+            .and_then(|id| self.surface(id))
             .is_some_and(|surface| surface.has_focus(window, cx))
     }
 
