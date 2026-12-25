@@ -89,6 +89,11 @@ impl LiveState {
         }
     }
 
+    #[cfg(test)]
+    pub fn make_due(&mut self) {
+        self.last_read = Instant::now().checked_sub(Duration::from_secs(60));
+    }
+
     fn due(&self) -> bool {
         let interval = Duration::from_secs(self.spec.interval.into());
         self.last_read.is_none_or(|at| at.elapsed() >= interval)
@@ -496,12 +501,15 @@ impl PanelView {
                 let Ok(window) = this.read_with(cx, |this, _| this.live.as_ref()?.window) else {
                     break;
                 };
-                let active = window
-                    .and_then(|w| {
-                        cx.update_window(w, |_, window, _| window.is_window_active())
-                            .ok()
-                    })
-                    .unwrap_or(false);
+                // In use, whichever of the app's windows it is in.
+                let active = window.is_some()
+                    && cx.update(|cx| {
+                        cx.windows().into_iter().any(|window| {
+                            window
+                                .update(cx, |_, window, _| window.is_window_active())
+                                .unwrap_or(false)
+                        })
+                    });
                 if this
                     .update(cx, |this, cx| this.live_tick(active, cx))
                     .is_err()
@@ -512,7 +520,7 @@ impl PanelView {
         })
     }
 
-    /// Every [`TICK`]: nothing while the window is in the background; a
+    /// Every [`TICK`]: nothing while the app is in the background; a
     /// due source is read only if the card was drawn since the last tick.
     fn live_tick(&mut self, active: bool, cx: &mut Context<Self>) {
         let allowed = self.live_env.as_ref().is_some_and(|env| {

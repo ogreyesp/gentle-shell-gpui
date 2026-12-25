@@ -95,6 +95,13 @@ impl Workspace {
             return false;
         }
         cx.set_global(Asking(true));
+        // Asked from a surface's own window: the question shows in this one.
+        if cx
+            .active_window()
+            .is_some_and(|front| front != window.window_handle())
+        {
+            window.activate_window();
+        }
         window.open_alert_dialog(cx, move |alert, _, cx| {
             alert
                 .bg(ui::popover_bg())

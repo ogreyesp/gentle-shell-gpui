@@ -1,5 +1,5 @@
 //! What every surface's toolbar offers besides editing: pinning it to the
-//! conversation's side panel, and the Export menu (copy to the clipboard,
+//! conversation's side panel, a window of its own, and the Export menu (copy to the clipboard,
 //! save to a file, ask the agent to add it to the docs, save it as a
 //! template). The files themselves come from `gentle_core::genui::export`.
 
@@ -31,6 +31,8 @@ const CHECK_FOR: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct Env {
     pub pinned: bool,
+    /// In a window of its own.
+    pub apart: bool,
     pub root: Option<PathBuf>,
     /// Whether each resolved ref's file exists, and when that was checked.
     checked: RefCell<HashMap<PathBuf, (Instant, bool)>>,
@@ -284,7 +286,36 @@ pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Act
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Pin(!pinned))))
 }
 
-/// The toolbar's pin button and Export menu for view `V`; `source` reads
+/// The toolbar's button that takes view `V` to a window of its own; there,
+/// the one that brings it back.
+pub fn window<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> ActionButton {
+    let apart = env.apart;
+    let (id, icon, tip) = if apart {
+        (
+            "genui-window-back",
+            IconName::Minimize2,
+            language::text(cx, "genui.panel.back_to_conversation"),
+        )
+    } else {
+        (
+            "genui-window",
+            IconName::PictureInPicture2,
+            language::text(cx, "genui.share.window"),
+        )
+    };
+    ActionButton::new(id)
+        .debug_selector(move || id.into())
+        .ghost()
+        .xsmall()
+        .text_color(ui::muted())
+        .icon(Icon::new(icon))
+        .tooltip(tip)
+        // A field being typed in keeps the keyboard: it goes along.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Apart(!apart))))
+}
+
+/// The toolbar's pin button (not in its own window) and Export menu for view `V`; `source` reads
 /// what the view shows when a menu entry is picked.
 pub fn tools<V: EventEmitter<DiagramEvent>>(
     env: &Env,
@@ -314,7 +345,7 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
     h_flex()
         .flex_shrink_0()
         .gap_0p5()
-        .child(pin(env, cx))
+        .children((!env.apart).then(|| pin(env, cx)))
         .child(
             ActionButton::new("genui-export")
                 .debug_selector(|| "genui-export".into())

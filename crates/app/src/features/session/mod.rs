@@ -206,6 +206,8 @@ pub struct SessionView {
     /// Generative UI surfaces the agent showed (`gentle_ui`), rebuilt
     /// from the transcript.
     genui: crate::features::genui::GenUi,
+    /// It is being drawn: [`Self::sync_view`] runs in its window's frame.
+    drawing: bool,
     /// The Agent UI mode this tab's backend was last given (at launch or
     /// by command); a different choice in Configuration gets sent to it.
     genui_mode: gentle_core::genui::mode::Mode,
@@ -454,6 +456,7 @@ impl SessionView {
         });
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
+            this.genui.close_windows(cx);
             this.genui.save_edits(cx);
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
@@ -600,6 +603,7 @@ impl SessionView {
             expanded: HashSet::new(),
             expanded_code: HashSet::new(),
             genui: Default::default(),
+            drawing: false,
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             runs_on: None,
@@ -1029,6 +1033,25 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         self.handle_batch(vec![pi_rpc::Incoming::Ui(request)], window, cx);
+    }
+
+    /// The agent shows the surface `details` describe.
+    #[cfg(test)]
+    pub(crate) fn show_surface(
+        &mut self,
+        details: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript
+            .items
+            .push(gentle_core::transcript::Item::Custom {
+                kind: gentle_core::genui::EVENT_MESSAGE.into(),
+                text: String::new(),
+                details,
+            });
+        self.transcript.touch_all();
+        self.handle_batch([], window, cx);
     }
 
     #[cfg(test)]

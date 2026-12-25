@@ -1,0 +1,462 @@
+//! A surface in a window of its own, for a second monitor: the same live
+//! view the session owns, drawn there and nowhere else until that window
+//! closes ([`GenUi::came_back`]). The session opens it and hears its events
+//! as always; the window holds only the view.
+
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{TitleBar, v_flex};
+use gpui_kit::*;
+
+use super::form::TextField;
+use super::panel::Body;
+use super::{DiagramView, GenUi, PanelView, Surface};
+use crate::features::workspace::{ClosePane, CloseTab};
+use crate::shared::{themes, ui};
+
+/// The window's size when the screen has room for it, its smallest, and how
+/// far it opens from the main window's corner (px).
+const SIZE: (f32, f32) = (960., 680.);
+const MIN: (f32, f32) = (360., 280.);
+const OFFSET: f32 = 48.;
+
+/// The window's key context.
+pub const CONTEXT: &str = "SurfaceWindow";
+
+/// A surface that is in a window of its own.
+pub(super) struct Apart {
+    /// `None` while it opens.
+    window: Option<(AnyWindowHandle, WeakEntity<SurfaceWindow>)>,
+    /// The conversation it was opened in ([`GenUi::turn_to`]).
+    conversation: u64,
+    /// It was expanded, and goes back to that.
+    expanded: bool,
+}
+
+/// Where the window goes: beside the corner of the `main` one, inside
+/// `screen`.
+fn place(main: Bounds<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
+    let size = size(px(SIZE.0), px(SIZE.1)).min(&screen.size);
+    let last = screen.bottom_right() - point(size.width, size.height);
+    let at = (main.origin + point(px(OFFSET), px(OFFSET)))
+        .min(&last)
+        .max(&screen.origin);
+    Bounds::new(at, size)
+}
+
+/// Open `surface` in a window near `main`; `closed` runs once that window is
+/// gone, however it was closed.
+pub fn open(
+    surface: Surface,
+    main: &Window,
+    closed: impl Fn(WindowId, &mut App) + 'static,
+    cx: &mut App,
+) -> Task<Result<(AnyWindowHandle, Entity<SurfaceWindow>)>> {
+    let display = main.display(cx);
+    let bounds = display.as_ref().map_or_else(
+        || Bounds::centered(None, size(px(SIZE.0), px(SIZE.1)), cx),
+        |display| place(main.bounds(), display.visible_bounds()),
+    );
+    let title = surface.title(cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: display.map(|display| display.id()),
+        window_min_size: Some(size(px(MIN.0), px(MIN.1))),
+        window_background: themes::window_background(),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.clone().into()),
+            ..TitleBar::title_bar_options()
+        }),
+        app_id: Some("dev.gentle-shell.gpui".into()),
+        #[cfg(target_os = "linux")]
+        icon: crate::platform::icons::window_icon(),
+        ..TitleBar::window_options()
+    };
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title(&title);
+        if let Some(focus) = surface.focus(cx) {
+            window.focus(&focus, cx);
+        }
+        let id = window.window_handle().window_id();
+        cx.new(|cx| {
+            cx.on_release(move |_, cx| closed(id, cx)).detach();
+            SurfaceWindow { surface, title }
+        })
+    })
+}
+
+/// The window's content. It never reads the session: an entity read while a
+/// window draws takes that window as its own.
+pub struct SurfaceWindow {
+    surface: Surface,
+    title: String,
+}
+
+impl Render for SurfaceWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.surface.title(cx);
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+        v_flex()
+            .size_full()
+            .key_context(CONTEXT)
+            .bg(ui::screen_bg())
+            .on_action(|_: &ClosePane, window, _| window.remove_window())
+            .on_action(|_: &CloseTab, window, _| window.remove_window())
+            .child(TitleBar::new().bg(gpui_kit::transparent_black()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_2()
+                    .pb_2()
+                    .child(self.surface.view()),
+            )
+    }
+}
+
+/// Close `window` once what runs now is over.
+pub fn close(window: AnyWindowHandle, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    });
+}
+
+impl GenUi {
+    /// Whether `id` is in a window of its own (or on its way there).
+    pub fn is_apart(&self, id: &str) -> bool {
+        self.apart.contains_key(id)
+    }
+
+    /// Whether any surface is, so the main window doesn't draw them all.
+    pub fn any_apart(&self) -> bool {
+        !self.apart.is_empty()
+    }
+
+    /// The window `id` is in, once it is open.
+    pub fn window_of(&self, id: &str) -> Option<AnyWindowHandle> {
+        Some(self.apart.get(id)?.window.as_ref()?.0)
+    }
+
+    /// Bring the window of `id` forward; whether it is in one.
+    pub fn bring_forward(&self, id: &str, cx: &mut App) -> bool {
+        if let Some(window) = self.window_of(id) {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            });
+        }
+        self.is_apart(id)
+    }
+
+    /// `id` leaves the places it is drawn in for the window about to open.
+    pub fn take_apart(&mut self, id: &str, cx: &mut App) -> Option<Surface> {
+        let surface = self.surface(id).cloned()?;
+        let expanded = self.expanded.as_deref() == Some(id);
+        self.apart.insert(
+            id.to_string(),
+            Apart {
+                window: None,
+                conversation: self.conversation,
+                expanded,
+            },
+        );
+        if expanded {
+            self.set_expanded(None, cx);
+        }
+        surface.set_apart(true, cx);
+        Some(surface)
+    }
+
+    /// The window of `id` is open: whether it is still wanted.
+    pub fn opened(
+        &mut self,
+        id: &str,
+        window: AnyWindowHandle,
+        host: WeakEntity<SurfaceWindow>,
+    ) -> bool {
+        let Some(apart) = self.apart.get_mut(id) else {
+            return false;
+        };
+        apart.window = Some((window, host));
+        true
+    }
+
+    /// The window `id` was in is gone (`None`: it couldn't open): the
+    /// surface is drawn where it was again. Whether anything changed.
+    pub fn came_back(&mut self, id: &str, window: Option<WindowId>, cx: &mut App) -> bool {
+        let is_its = |apart: &Apart| match (&apart.window, window) {
+            (Some((own, _)), Some(window)) => own.window_id() == window,
+            _ => true,
+        };
+        if !self.apart.get(id).is_some_and(is_its) {
+            return false;
+        }
+        let expanded = self.apart.remove(id).is_some_and(|apart| apart.expanded);
+        if let Some(surface) = self.surface(id) {
+            surface.set_apart(false, cx);
+        }
+        let pinned = self.pins.iter().any(|pin| pin == id);
+        if expanded && !pinned && self.expanded.is_none() {
+            self.set_expanded(Some(id.to_string()), cx);
+        }
+        true
+    }
+
+    /// Close the window of `id`: the surface, or its conversation, is gone.
+    pub(super) fn drop_apart(&mut self, id: &str, cx: &mut App) {
+        if let Some((window, _)) = self.apart.remove(id).and_then(|apart| apart.window) {
+            close(window, cx);
+        }
+        if let Some(surface) = self.surface(id) {
+            surface.set_apart(false, cx);
+        }
+    }
+
+    /// Close every window: the session's tab is closed, or its folder
+    /// changes.
+    pub fn close_windows(&mut self, cx: &mut App) {
+        for id in self.apart.keys().cloned().collect::<Vec<_>>() {
+            self.drop_apart(&id, cx);
+        }
+    }
+
+    /// The session shows its conversation number `conversation` from now on.
+    /// The windows of another one's surfaces close with the next
+    /// [`Self::leave_others`].
+    pub fn turn_to(&mut self, conversation: u64) {
+        self.conversation = conversation;
+    }
+
+    pub fn leave_others(&mut self, cx: &mut App) {
+        let now = self.conversation;
+        let left = |(id, apart): (&String, &Apart)| (apart.conversation != now).then(|| id.clone());
+        for id in self.apart.iter().filter_map(left).collect::<Vec<_>>() {
+            self.drop_apart(&id, cx);
+        }
+    }
+
+    /// `id` has another view (the agent shows it as another kind): its
+    /// window draws that one. A page has no window yet.
+    pub(super) fn renew_apart(&mut self, id: &str, cx: &mut App) {
+        let Some(apart) = self.apart.get(id) else {
+            return;
+        };
+        let surface = self.surface(id).cloned();
+        let Some(surface) = surface.filter(|s| !matches!(s, Surface::Html(_))) else {
+            return self.drop_apart(id, cx);
+        };
+        surface.set_apart(true, cx);
+        if let Some((_, host)) = &apart.window {
+            let _ = host.update(cx, |host, cx| {
+                host.surface = surface;
+                cx.notify();
+            });
+        }
+    }
+}
+
+/// A field hears the keyboard come and go only in the window it was made in,
+/// so those open when a surface moves are made again where it is drawn next,
+/// with their text. What a click elsewhere would apply is applied.
+impl PanelView {
+    pub(super) fn leave_window(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename_item(true, cx);
+        self.finish_comment(true, cx);
+        self.finish_canvas_edit(true, cx);
+        self.moved = true;
+        cx.notify();
+    }
+
+    /// Whether a new item's field stays open though it lost the keyboard: the
+    /// surface is moving, or the person looks at the other window.
+    pub(super) fn keeps_field(&self, window: &Window) -> bool {
+        self.moved || (self.env.apart && !window.is_window_active())
+    }
+
+    pub(super) fn enter_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.moved) {
+            return;
+        }
+        if let Some(note) = self.note.take() {
+            self.note_input(window, cx);
+            carry(&note, self.note.as_ref(), window, cx);
+        }
+        match &mut self.body {
+            Some(Body::Table(s)) => {
+                // Made while drawing, with the text it filters by.
+                s.filter = None;
+                if let Some(edit) = s.editing.take() {
+                    self.start_cell_edit(&edit.row, &edit.column, window, cx);
+                    if let Some(Body::Table(s)) = &self.body {
+                        let new = s.editing.as_ref().map(|edit| &edit.input);
+                        carry(&edit.input, new, window, cx);
+                    }
+                }
+            }
+            Some(Body::Form(s)) => {
+                let texts = std::mem::take(&mut s.texts);
+                let customs = std::mem::take(&mut s.customs);
+                self.ensure_fields(window, cx);
+                let Some(Body::Form(s)) = &self.body else {
+                    return;
+                };
+                for (id, old) in &texts {
+                    match (old, s.texts.get(id)) {
+                        (TextField::Line(old), Some(TextField::Line(new))) => {
+                            carry(old, Some(new), window, cx)
+                        }
+                        (TextField::Area(old), Some(TextField::Area(new))) => {
+                            let text = old.read(cx).value();
+                            new.update(cx, |new, cx| new.set_value(text, window, cx));
+                        }
+                        _ => {}
+                    }
+                }
+                for (id, old) in &customs {
+                    carry(old, s.customs.get(id), window, cx);
+                }
+            }
+            Some(Body::Checklist(s)) => {
+                if let Some(old) = s.adding.take() {
+                    self.start_add_under(old.target, window, cx);
+                    if let Some(Body::Checklist(s)) = &self.body {
+                        let new = s.adding.as_ref().map(|edit| &edit.input);
+                        carry(&old.input, new, window, cx);
+                    }
+                }
+            }
+            Some(Body::Kanban(s)) => {
+                let (adding, editor) = (s.adding.take(), s.editor.take());
+                if let Some(old) = &editor {
+                    self.start_edit_card(&old.card, window, cx);
+                }
+                if let Some(old) = &adding {
+                    self.start_add_card(Some(old.column.clone()), window, cx);
+                }
+                let Some(Body::Kanban(s)) = &self.body else {
+                    return;
+                };
+                if let (Some(old), Some(new)) = (&editor, &s.editor) {
+                    for (old, new) in [
+                        (&old.title, &new.title),
+                        (&old.description, &new.description),
+                        (&old.tags, &new.tags),
+                        (&old.assignee, &new.assignee),
+                    ] {
+                        carry(old, Some(new), window, cx);
+                    }
+                }
+                if let Some(old) = &adding {
+                    let new = s.adding.as_ref().map(|adding| &adding.input);
+                    carry(&old.input, new, window, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+}
+
+impl DiagramView {
+    /// See [`PanelView::leave_window`]; its details fields are made while
+    /// drawing.
+    pub(super) fn leave_window(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(true, cx);
+        self.commit_fields(cx);
+        self.fields = None;
+        self.moved = true;
+        cx.notify();
+    }
+
+    pub(super) fn enter_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.moved)
+            && let Some(note) = self.note.take()
+        {
+            self.note_input(window, cx);
+            carry(&note, self.note.as_ref(), window, cx);
+            cx.notify();
+        }
+    }
+}
+
+/// The text of the field `old`, in the one made in its place.
+fn carry(
+    old: &Entity<InputState>,
+    new: Option<&Entity<InputState>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text = old.read(cx).value();
+    if let Some(new) = new {
+        new.update(cx, |new, cx| new.set_value(text, window, cx));
+    }
+}
+
+/// Run `enter` once this frame of `window` is over, for a view that moved
+/// there.
+pub(super) fn settle_in<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    enter: impl FnOnce(&mut V, &mut Window, &mut Context<V>) + 'static,
+) {
+    let view = cx.weak_entity();
+    window.defer(cx, move |window, cx| {
+        let _ = view.update(cx, |view, cx| enter(view, window, cx));
+    });
+}
+
+/// `content`, scrolling with `handle`: where it was scrolled to goes with the
+/// view to another window, which the scroll of an element doesn't.
+pub(super) fn scrolled(content: Stateful<Div>, handle: &ScrollHandle) -> Div {
+    div()
+        .relative()
+        .size_full()
+        .debug_selector(|| "genui-scroll".into())
+        .child(
+            v_flex()
+                .id("genui-scroll")
+                .size_full()
+                .track_scroll(handle)
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .child(content.flex_none().h_auto().min_h_full()),
+        )
+        .vertical_scrollbar(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+    use gpui_kit::{Bounds, bounds, point, px, size};
+
+    fn at(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui_kit::Pixels> {
+        bounds(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn it_opens_near_the_main_window_and_inside_the_screen() {
+        let screen = at(0., 25., 1920., 1055.);
+        assert_eq!(
+            place(at(100., 100., 1280., 820.), screen),
+            at(148., 148., 960., 680.)
+        );
+        // Against a corner, and with the main window half out of the screen.
+        assert_eq!(
+            place(at(1500., 700., 800., 600.), screen),
+            at(960., 400., 960., 680.)
+        );
+        assert_eq!(
+            place(at(-900., -300., 800., 600.), screen),
+            at(0., 25., 960., 680.)
+        );
+        // A second monitor to the left, and one smaller than the window.
+        assert_eq!(
+            place(at(-1900., 40., 1280., 820.), at(-1920., 0., 1920., 1080.)),
+            at(-1852., 88., 960., 680.)
+        );
+        let small = at(0., 0., 800., 600.);
+        assert_eq!(place(at(10., 10., 720., 480.), small), small);
+    }
+}

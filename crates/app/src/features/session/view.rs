@@ -299,6 +299,7 @@ impl SessionView {
         let session = resuming.or_else(|| self.session_file());
         let items = &self.transcript.items;
         self.genui.keep_edits_for(session.as_deref(), items, cx);
+        self.genui.leave_others(cx);
         let dirty = self.transcript.take_dirty();
         if let Some(dirty) = dirty {
             if dirty.reset {
@@ -346,11 +347,13 @@ impl SessionView {
             if !self.is_remote() {
                 self.genui.set_root(&self.cwd, cx);
             }
+            self.genui.set_older(self.history.is_detached());
             self.genui
                 .sync(&self.transcript.items, from, dirty.reset, cx);
             let session = self.session_file();
             self.genui.restore_pins(session.as_deref(), cx);
         }
+        self.watch_surfaces(cx);
         self.genui.restore_edits(&self.transcript.items, cx);
         self.keep_edits(cx);
         // A new step joins the run before it, and a turn that starts or
@@ -376,7 +379,11 @@ impl SessionView {
             }
         }
         self.sync_live(cx);
-        self.sync_genui_live(cx);
+        // Reading a surface while this window draws takes it from the one it
+        // is in; what feeds them changes with an answer, synced before that.
+        if !self.drawing || !self.genui.any_apart() {
+            self.sync_genui_live(cx);
+        }
         let tail = self.tail_rows();
         let header = HeaderKey {
             hero: self.hero_shown(),
@@ -2881,11 +2888,12 @@ impl Render for SessionView {
         self.live_slots.clear(cx.entity_id());
         // A tab starts its backend once shown.
         self.ensure_started(window, cx);
+        self.drawing = true;
         self.sync_view(cx);
+        self.drawing = false;
         // An `@` reference searches this tab's folder: its files are read once
         // the composer holds one (see `path_menu`).
         self.ensure_path_files(cx);
-        self.watch_surfaces(window, cx);
         crate::features::genui::pinned::save_when_dropped(cx);
         self.step_glide(window, cx);
         // Timed effects (the composer's, answers fading) ask for each next

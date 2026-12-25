@@ -3201,6 +3201,95 @@ exec /bin/cat >/dev/null
         (workspace, cx, session, pane)
     }
 
+    /// An agent's surface in a window of its own while the person is in
+    /// another workspace: asking there shows that agent, and the window goes
+    /// with its pane, or with the main window.
+    #[gpui::test]
+    fn a_surface_window_belongs_to_its_agent(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut wcx, session, pane) = agent_window(cx);
+        let main = wcx.update(|window, _| window.window_handle());
+        let show = |wcx: &mut gpui_kit::VisualTestContext, session: &gpui_kit::Entity<_>| {
+            session.update_in(
+                wcx,
+                |view: &mut crate::features::session::SessionView, window, cx| {
+                    view.show_surface(
+                        serde_json::json!({"id": "plan", "version": 1, "kind": "kanban",
+                        "title": "Plan", "inserted": true, "spec": {"columns": ["Todo"],
+                        "cards": [{"id": "one", "title": "One", "column": "todo"}]}}),
+                        window,
+                        cx,
+                    );
+                },
+            );
+            wcx.run_until_parked();
+            let tool = wcx.debug_bounds("genui-window").expect("the tool").center();
+            wcx.simulate_click(tool, Default::default());
+            wcx.run_until_parked();
+            let all = wcx.windows();
+            let own = all.into_iter().find(|window| *window != main);
+            gpui_kit::VisualTestContext::from_window(own.expect("its window"), wcx)
+        };
+        let mut own = show(&mut wcx, &session);
+        wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_workspace(1, window, cx);
+                ws.open_agent_tab(ws.root(), window, cx);
+                assert_ne!(ws.focused_pane(), Some(pane));
+            })
+        });
+        own.update(|window, _| window.activate_window());
+        own.run_until_parked();
+        // The leader's guide is the main window's.
+        wcx.update(|_, cx| {
+            workspace.update(cx, |_, cx| {
+                super::super::leader::watch_leader_keys(cx.weak_entity(), cx).detach()
+            });
+            crate::app::bind_keys_from(gentle_core::keymap::parse("{}"), cx);
+        });
+        let keyboard = own.update(|window, cx| window.focused(cx));
+        assert!(keyboard.is_some());
+        own.simulate_keystrokes(gentle_core::keymap::DEFAULT_LEADER);
+        assert!(own.update(|window, cx| window.focused(cx)) == keyboard);
+        for does in ["genui-card-one", "genui-card-ask"] {
+            let at = own.debug_bounds(does).expect(does).center();
+            own.simulate_click(at, Default::default());
+            own.run_until_parked();
+        }
+        workspace.read_with(&wcx, |ws, _| {
+            assert_eq!((ws.current, ws.focused_pane()), (0, Some(pane)));
+        });
+        assert!(wcx.update(|window, _| window.is_window_active()));
+        let composer = session.read_with(&wcx, |view, _| view.composer());
+        assert!(composer.read_with(&wcx, |c, _| c.value().contains("“One”")));
+
+        drop(session);
+        wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                // Not the last one there, which asks about the workspace.
+                ws.open_agent_tab(ws.root(), window, cx);
+                ws.close_pane(pane, window, cx)
+            });
+        });
+        wcx.run_until_parked();
+        assert_eq!(wcx.windows(), [main], "its pane was closed");
+
+        let session = wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(ws.root(), window, cx);
+                ws.active_session().unwrap()
+            })
+        });
+        wcx.run_until_parked();
+        // The notice of the closed pane lies over the tool.
+        wcx.update(|window, cx| window.clear_notifications(cx));
+        show(&mut wcx, &session);
+        drop((session, workspace, composer));
+        wcx.update(|window, _| window.remove_window());
+        assert!(cx.windows().is_empty(), "the main window was closed");
+    }
+
     fn question_while_typing(cx: &mut TestAppContext, split: bool) {
         use gpui_kit::component::WindowExt as _;
 

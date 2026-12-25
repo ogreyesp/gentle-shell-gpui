@@ -18,7 +18,6 @@ use serde_json::{Map, Value, json};
 
 use super::diagram::SendState;
 use super::panel::{Body, CHROME, MAX_HEIGHT, PanelView};
-use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
 /// A text field's state: one line, or several.
@@ -176,7 +175,12 @@ impl PanelView {
         }
     }
 
-    fn ensure_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub fn answer(&self, field: &str, cx: &App) -> Option<Value> {
+        self.form()?.answers(cx).remove(field)
+    }
+
+    pub(super) fn ensure_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_customs(window, cx);
         let Some(s) = self.form() else { return };
         let form = s.edits.working();
@@ -395,11 +399,9 @@ impl PanelView {
                 .map(|f| self.render_field(f, cx))
                 .collect()
         };
-        v_flex()
+        let content = v_flex()
             .id("genui-form")
             .debug_selector(|| "genui-form".into())
-            .size_full()
-            .scroll_y()
             .p_3()
             .gap_3()
             .when_some(form.description.clone(), |d, description| {
@@ -411,8 +413,8 @@ impl PanelView {
                         .child(description),
                 )
             })
-            .children(fields)
-            .into_any_element()
+            .children(fields);
+        super::apart::scrolled(content, &self.scroll).into_any_element()
     }
 
     fn render_field(&self, field: &Field, cx: &mut Context<Self>) -> AnyElement {

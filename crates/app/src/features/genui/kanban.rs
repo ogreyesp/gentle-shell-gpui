@@ -26,7 +26,6 @@ use gpui_kit::*;
 use super::diagram::DiagramEvent;
 use super::live::AgentStatus;
 use super::panel::{Body, CHROME, MAX_HEIGHT, PanelView};
-use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
 /// Board geometry, px at 100 %.
@@ -442,7 +441,9 @@ impl PanelView {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.finish_add_card(true, window, cx),
-                InputEvent::Blur => this.finish_add_card(false, window, cx),
+                InputEvent::Blur if !this.keeps_field(window) => {
+                    this.finish_add_card(false, window, cx)
+                }
                 _ => {}
             },
         );
@@ -921,29 +922,26 @@ impl PanelView {
                     .top(r(by - drag.grab.1)),
             );
         }
+        let board = div()
+            .id("genui-board")
+            .on_mouse_move(cx.listener(Self::drag_card))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.drop_card(window, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.drop_card(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.select_card(None, cx)),
+            )
+            .child(board);
         div()
             .relative()
             .size_full()
-            .child(
-                div()
-                    .id("genui-board")
-                    .size_full()
-                    .scroll_y()
-                    .on_mouse_move(cx.listener(Self::drag_card))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.drop_card(window, cx)),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.drop_card(window, cx)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.select_card(None, cx)),
-                    )
-                    .child(board),
-            )
+            .child(super::apart::scrolled(board, &self.scroll))
             .children(self.render_card_details(cx))
             .into_any_element()
     }

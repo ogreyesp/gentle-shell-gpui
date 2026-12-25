@@ -1222,6 +1222,7 @@ impl SessionView {
             {
                 self.unseed_history(file);
             }
+            self.genui.close_windows(cx);
             self.reset_conversation();
         }
         self.extension.dialogs.clear();

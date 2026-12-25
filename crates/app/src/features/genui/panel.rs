@@ -620,6 +620,11 @@ pub struct PanelView {
     /// Shown by the app, not the agent (the todo list, as a checklist or a
     /// board): nothing to edit or send.
     pub(super) read_only: bool,
+    /// It goes to another window: its fields are made again there
+    /// (`apart.rs`).
+    pub(super) moved: bool,
+    /// Where its body is scrolled to (a table keeps its own).
+    pub(super) scroll: ScrollHandle,
 }
 
 impl EventEmitter<DiagramEvent> for PanelView {}
@@ -648,6 +653,8 @@ impl PanelView {
             live_env: None,
             agents: Vec::new(),
             read_only: false,
+            moved: false,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -872,6 +879,11 @@ impl PanelView {
         edits!(body, e => Some(e.keep(self.version).to_value(&self.kind)), None)
     }
 
+    #[cfg(test)]
+    pub fn note_text(&self, cx: &App) -> Option<String> {
+        Some(self.note.as_ref()?.read(cx).value().to_string())
+    }
+
     /// Put back what [`Self::kept`] gave, as edits still to be sent: in
     /// place of the ones here or, with `under`, under them. It first follows
     /// what the agent did since, in `items` ([`Kept::follow`]). What is left
@@ -945,7 +957,7 @@ impl PanelView {
         )));
     }
 
-    fn note_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn note_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.note.is_none() {
             let placeholder = language::text(cx, "genui.panel.note_placeholder");
             self.note = Some(cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
@@ -1123,7 +1135,9 @@ impl PanelView {
                     // The app's own todo list isn't the agent's: nothing to
                     // template or hand back. Its board can be pinned.
                     .when(
-                        self.read_only && matches!(self.body, Some(Body::Kanban(_))),
+                        self.read_only
+                            && !self.env.apart
+                            && matches!(self.body, Some(Body::Kanban(_))),
                         |d| d.child(super::share::pin(&self.env, cx)),
                     )
                     .when(!self.read_only, |d| {
@@ -1134,7 +1148,8 @@ impl PanelView {
                             cx,
                         ))
                     })
-                    .child(
+                    .child(super::share::window(&self.env, cx))
+                    .children((!self.env.apart).then(|| {
                         tool(
                             "genui-panel-expand",
                             if self.expanded {
@@ -1151,8 +1166,8 @@ impl PanelView {
                             } else {
                                 DiagramEvent::Expand
                             })
-                        })),
-                    ),
+                        }))
+                    })),
             )
     }
 
@@ -1423,6 +1438,9 @@ impl Render for PanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.glides.tick(window, cx);
         self.live_drawn(window, cx);
+        if self.moved {
+            super::apart::settle_in(window, cx, Self::enter_window);
+        }
         let body = self.render_body(window, cx);
         v_flex()
             .track_focus(&self.focus)
