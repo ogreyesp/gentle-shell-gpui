@@ -360,6 +360,39 @@ fn the_task_board_goes_too(cx: &mut TestAppContext) {
     assert!(drawn(t.cx, PANEL) && drawn(t.cx, "genui-card-ship"));
 }
 
+/// Another surface away in its window doesn't leave the ones shown here
+/// without their data.
+#[gpui::test]
+fn a_surface_shown_with_another_away_has_its_data(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show("plan", 1, "kanban", board());
+    let task = |title: &str| TodoTask {
+        title: title.into(),
+        status: "pending".into(),
+        note: None,
+    };
+    let tasks = |t: &mut Test, titles: &[&str]| {
+        let tasks = titles.iter().map(|title| task(title)).collect();
+        t.view.update(t.cx, |view, cx| {
+            view.apply_todo(tasks, cx);
+            cx.notify();
+        });
+        t.cx.run_until_parked();
+    };
+    tasks(&mut t, &["Ship"]);
+    let _own = t.open();
+    click(t.cx, "todo-island-board");
+    assert!(drawn(t.cx, "genui-card-ship"));
+    click(t.cx, "genui-unpin-app:todo-board");
+    tasks(&mut t, &["Ship", "Read"]);
+    click(t.cx, "todo-island-board");
+    assert!(drawn(t.cx, "genui-card-read"));
+    // The island follows the conversation's width a frame later.
+    super::pinned_width::settle(t.cx);
+    click(t.cx, "todo-island-checklist");
+    assert!(drawn(t.cx, "genui-item-ship") && drawn(t.cx, "genui-item-read"));
+}
+
 fn wheel(cx: &mut VisualTestContext, over: &'static str, y: f32) {
     let position = cx.debug_bounds(over).expect(over).center();
     cx.simulate_event(ScrollEvent {

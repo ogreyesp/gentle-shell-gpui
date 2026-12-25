@@ -380,8 +380,13 @@ impl SessionView {
         }
         self.sync_live(cx);
         // Reading a surface while this window draws takes it from the one it
-        // is in; what feeds them changes with an answer, synced before that.
-        if !self.drawing || !self.genui.any_apart() {
+        // is in: with one away, they get their data once it is drawn.
+        if self.drawing && self.genui.any_apart() {
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, cx| this.sync_genui_live(cx));
+            });
+        } else {
             self.sync_genui_live(cx);
         }
         let tail = self.tail_rows();
