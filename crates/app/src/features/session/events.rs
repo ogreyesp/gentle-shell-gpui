@@ -1141,9 +1141,7 @@ impl SessionView {
                     window.push_notification(note, cx)
                 }
             }
-            DiagramEvent::Notice(Err(error)) => {
-                self.warn_there(surface, error.clone(), window, cx)
-            }
+            DiagramEvent::Notice(Err(error)) => self.warn_there(surface, error.clone(), window, cx),
             DiagramEvent::Edited => {
                 self.genui.edited(surface.id(cx));
                 self.keep_edits(cx);

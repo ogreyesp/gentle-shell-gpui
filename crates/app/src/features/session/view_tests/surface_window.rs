@@ -143,7 +143,8 @@ impl Test<'_> {
     }
 
     fn panel(&mut self, id: &str) -> Entity<PanelView> {
-        self.view.read_with(self.cx, |view, _| view.genui.panel(id).expect(id).clone())
+        self.view
+            .read_with(self.cx, |view, _| view.genui.panel(id).expect(id).clone())
     }
 
     fn pending(&mut self, id: &str) -> usize {
@@ -183,7 +184,8 @@ impl Test<'_> {
 
     fn asked(&mut self) -> Vec<String> {
         self.cx.run_until_parked();
-        self.main.update(self.cx, |main, _| std::mem::take(&mut main.asked))
+        self.main
+            .update(self.cx, |main, _| std::mem::take(&mut main.asked))
     }
 }
 
@@ -270,16 +272,37 @@ fn every_kind_but_a_page_can_go(cx: &mut TestAppContext) {
     assert!(drawn(t.cx, "genui-pin") && !drawn(t.cx, OPEN));
     for (kind, spec) in [
         ("diagram", json!({"nodes": [{"id": "a", "label": "A"}]})),
-        ("table", json!({"columns": [{"key": "a", "label": "A"}], "rows": [{"a": 1}]})),
-        ("form", json!({"fields": [{"id": "a", "label": "A", "type": "text"}]})),
+        (
+            "table",
+            json!({"columns": [{"key": "a", "label": "A"}], "rows": [{"a": 1}]}),
+        ),
+        (
+            "form",
+            json!({"fields": [{"id": "a", "label": "A", "type": "text"}]}),
+        ),
         ("checklist", json!({"items": ["One"]})),
         ("kanban", board()),
-        ("chart", json!({"labels": ["a"], "series": [{"name": "n", "values": [1]}]})),
-        ("review", json!({"files": [{"path": "a.rs", "hunks": [{"id": "h", "oldStart": 1, "newStart": 1, "lines": ["+a"]}]}]})),
-        ("sequence", json!({"participants": ["A", "B"], "messages": [{"from": "A", "to": "B", "label": "hi"}]})),
-        ("erd", json!({"tables": [{"id": "users", "columns": ["id"]}]})),
+        (
+            "chart",
+            json!({"labels": ["a"], "series": [{"name": "n", "values": [1]}]}),
+        ),
+        (
+            "review",
+            json!({"files": [{"path": "a.rs", "hunks": [{"id": "h", "oldStart": 1, "newStart": 1, "lines": ["+a"]}]}]}),
+        ),
+        (
+            "sequence",
+            json!({"participants": ["A", "B"], "messages": [{"from": "A", "to": "B", "label": "hi"}]}),
+        ),
+        (
+            "erd",
+            json!({"tables": [{"id": "users", "columns": ["id"]}]}),
+        ),
         ("state", json!({"states": ["Idle"]})),
-        ("timeline", json!({"tasks": [{"id": "a", "label": "A", "start": "2026-01-01", "end": "2026-01-03"}]})),
+        (
+            "timeline",
+            json!({"tasks": [{"id": "a", "label": "A", "start": "2026-01-01", "end": "2026-01-03"}]}),
+        ),
     ] {
         t.show(kind, 1, kind, spec);
         t.pin(kind, true);
@@ -298,7 +321,11 @@ fn every_kind_but_a_page_can_go(cx: &mut TestAppContext) {
 fn the_task_board_goes_too(cx: &mut TestAppContext) {
     let mut t = start(cx);
     let tasks = |t: &mut Test, status: &str| {
-        let task = TodoTask { title: "Ship".into(), status: status.into(), note: None };
+        let task = TodoTask {
+            title: "Ship".into(),
+            status: status.into(),
+            note: None,
+        };
         t.view.update(t.cx, |view, cx| {
             view.apply_todo(vec![task], cx);
             cx.notify();
@@ -318,7 +345,10 @@ fn the_task_board_goes_too(cx: &mut TestAppContext) {
         tasks(&mut t, status);
         assert!(drawn(&mut own, "genui-card-ship"));
         let card = own.debug_bounds("genui-card-ship").unwrap().center();
-        assert!(own.debug_bounds(column).unwrap().contains(&card), "{status}");
+        assert!(
+            own.debug_bounds(column).unwrap().contains(&card),
+            "{status}"
+        );
     }
     t.in_front(true);
     t.cx.update(|window, _| window.activate_window());
@@ -382,12 +412,17 @@ fn what_the_user_had_comes_back_with_it(cx: &mut TestAppContext) {
     assert!(t.windows().is_empty());
     assert_eq!(t.pending("plan"), 2);
     let top = t.cx.debug_bounds("genui-scroll").unwrap().top();
-    assert!(t.cx.debug_bounds("genui-card-c0").unwrap().top() < top, "still scrolled");
+    assert!(
+        t.cx.debug_bounds("genui-card-c0").unwrap().top() < top,
+        "still scrolled"
+    );
     t.cx.simulate_input("ther");
     t.cx.simulate_keystrokes("enter");
     t.cx.run_until_parked();
     assert_eq!(t.pending("plan"), 3);
-    let note = t.panel("plan").read_with(t.cx, |panel, cx| panel.note_text(cx));
+    let note = t
+        .panel("plan")
+        .read_with(t.cx, |panel, cx| panel.note_text(cx));
     assert_eq!(note.as_deref(), Some("a note"));
     t.cx.simulate_keystrokes("escape");
 
@@ -396,7 +431,11 @@ fn what_the_user_had_comes_back_with_it(cx: &mut TestAppContext) {
     let plan = t.panel("plan");
     plan.update(t.cx, |plan, cx| plan.undo(cx));
     assert_eq!(t.pending("plan"), 2);
-    own.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-w" } else { "ctrl-w" });
+    own.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    });
     assert!(t.windows().is_empty());
     plan.update(t.cx, |plan, cx| {
         plan.undo(cx);
@@ -426,9 +465,14 @@ fn an_open_editor_keeps_its_text(cx: &mut TestAppContext) {
     click(&mut own, BACK);
     t.pin("plan", false);
 
-    t.show("form", 1, "form", json!({"fields": [
+    t.show(
+        "form",
+        1,
+        "form",
+        json!({"fields": [
         {"id": "name", "label": "Name", "type": "text"},
-        {"id": "pick", "label": "Pick", "type": "radio", "options": ["a", "b"], "custom": true}]}));
+        {"id": "pick", "label": "Pick", "type": "radio", "options": ["a", "b"], "custom": true}]}),
+    );
     t.pin("form", true);
     click(t.cx, "genui-input-name");
     t.cx.simulate_input("Ada");
@@ -436,7 +480,9 @@ fn an_open_editor_keeps_its_text(cx: &mut TestAppContext) {
     click(&mut own, "genui-input-name");
     own.simulate_input("!");
     click(&mut own, BACK);
-    let name = t.panel("form").read_with(t.cx, |panel, cx| panel.answer("name", cx));
+    let name = t
+        .panel("form")
+        .read_with(t.cx, |panel, cx| panel.answer("name", cx));
     assert_eq!(name, Some(json!("Ada!")));
     t.pin("form", false);
 
@@ -476,7 +522,8 @@ fn the_session_hears_its_window(cx: &mut TestAppContext) {
     std::fs::write(&file, "").unwrap();
     let mut t = start(cx);
     t.cx.update(|_, cx| cx.set_global(StoreDir(dir.clone())));
-    t.view.update(t.cx, |view, _| view.session_file = Some(file.clone()));
+    t.view
+        .update(t.cx, |view, _| view.session_file = Some(file.clone()));
     // A link that sends nowhere: what is sent stays on its way.
     t.show("plan", 1, "kanban", board());
     let mut own = t.open();
@@ -494,14 +541,19 @@ fn the_session_hears_its_window(cx: &mut TestAppContext) {
     assert!(!drawn(&mut own, "genui-panel-send-error"));
     own.simulate_keystrokes("alt-right");
     own.run_until_parked();
-    assert!(drawn(&mut own, "genui-panel-send-error"), "the session answered");
+    assert!(
+        drawn(&mut own, "genui-panel-send-error"),
+        "the session answered"
+    );
     own.executor().advance_clock(Duration::from_secs(1));
     own.run_until_parked();
-    let kept: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("genui-edits.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(kept["sessions"][file.to_string_lossy().as_ref()]["plan"]["version"], 3);
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("genui-edits.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        kept["sessions"][file.to_string_lossy().as_ref()]["plan"]["version"],
+        3
+    );
     assert_eq!(t.asked(), [""; 0]);
 
     // Asking brings the main window and the tab forward; so does a file.
@@ -520,14 +572,21 @@ fn the_session_hears_its_window(cx: &mut TestAppContext) {
         "About the card “Card 3” (c3) in the “plan” board (plan): "
     );
     own.simulate_keystrokes("escape");
-    ask(&mut t, &mut own, "genui-card-ref-c0", &["reveal", "file Some(3)"]);
+    ask(
+        &mut t,
+        &mut own,
+        "genui-card-ref-c0",
+        &["reveal", "file Some(3)"],
+    );
     // A file that isn't there is said where the user is, and nothing moves.
     own.update(|window, _| window.activate_window());
     let before = (notes(t.cx), notes(&mut own));
     click(&mut own, "genui-card-ref-c1");
     assert_eq!((notes(t.cx), notes(&mut own)), (before.0, before.1 + 1));
     let plan = t.panel("plan");
-    plan.update(t.cx, |_, cx| cx.emit(DiagramEvent::Notice(Ok("Copied".into()))));
+    plan.update(t.cx, |_, cx| {
+        cx.emit(DiagramEvent::Notice(Ok("Copied".into())))
+    });
     assert_eq!(notes(&mut own), before.1 + 2);
     assert!(active(&mut own) && t.asked().is_empty());
     let _ = std::fs::remove_dir_all(dir);
@@ -544,7 +603,8 @@ fn the_main_window_takes_it_along_with_its_edits_saved(cx: &mut TestAppContext) 
     std::fs::write(&file, "").unwrap();
     let mut t = start(cx);
     t.cx.update(|_, cx| cx.set_global(StoreDir(dir.clone())));
-    t.view.update(t.cx, |view, _| view.session_file = Some(file.clone()));
+    t.view
+        .update(t.cx, |view, _| view.session_file = Some(file.clone()));
     t.show("plan", 1, "kanban", board());
     let mut own = t.open();
     click(&mut own, "genui-card-c0");
@@ -581,20 +641,38 @@ fn both_windows_settle(cx: &mut TestAppContext) {
     let mut t = start(cx);
     for (kind, spec) in [
         ("kanban", board()),
-        ("table", json!({"columns": [{"key": "a", "label": "A"}], "rows": [{"a": 1}]})),
+        (
+            "table",
+            json!({"columns": [{"key": "a", "label": "A"}], "rows": [{"a": 1}]}),
+        ),
         ("diagram", json!({"nodes": [{"id": "a", "label": "A"}]})),
-        ("erd", json!({"tables": [{"id": "users", "columns": ["id"]}]})),
+        (
+            "erd",
+            json!({"tables": [{"id": "users", "columns": ["id"]}]}),
+        ),
     ] {
         t.show(kind, 1, kind, spec);
         t.pin(kind, true);
         for _ in 0..2 {
             let mut own = t.open();
-            assert_eq!((asked_for(t.cx), asked_for(&mut own)), (0, 0), "{kind} away");
+            assert_eq!(
+                (asked_for(t.cx), asked_for(&mut own)),
+                (0, 0),
+                "{kind} away"
+            );
             // Nor draws again on its own.
             super::super::view::RENDERS.with(|renders| renders.set(0));
             t.cx.executor().advance_clock(Duration::from_secs(3));
-            assert_eq!((asked_for(t.cx), asked_for(&mut own)), (0, 0), "{kind} later");
-            assert_eq!(super::super::view::RENDERS.with(|renders| renders.get()), 0, "{kind}");
+            assert_eq!(
+                (asked_for(t.cx), asked_for(&mut own)),
+                (0, 0),
+                "{kind} later"
+            );
+            assert_eq!(
+                super::super::view::RENDERS.with(|renders| renders.get()),
+                0,
+                "{kind}"
+            );
             click(&mut own, BACK);
             assert_eq!((t.windows().len(), asked_for(t.cx)), (0, 0), "{kind} back");
         }
@@ -607,10 +685,17 @@ fn both_windows_settle(cx: &mut TestAppContext) {
 #[gpui::test]
 fn its_fields_leave_the_composer_its_keyboard(cx: &mut TestAppContext) {
     let mut t = start(cx);
-    t.show("map", 1, "erd", json!({"tables": [{"id": "users", "columns": ["id"]}]}));
+    t.show(
+        "map",
+        1,
+        "erd",
+        json!({"tables": [{"id": "users", "columns": ["id"]}]}),
+    );
     let mut own = t.open();
     let composer = t.view.read_with(t.cx, |view, _| view.composer());
-    let focus = composer.read_with(t.cx, |state, cx| gpui_kit::Focusable::focus_handle(state, cx));
+    let focus = composer.read_with(t.cx, |state, cx| {
+        gpui_kit::Focusable::focus_handle(state, cx)
+    });
     t.cx.update(|window, cx| window.focus(&focus, cx));
     t.cx.run_until_parked();
     click(&mut own, "genui-panel-add");
@@ -639,7 +724,9 @@ fn sent_from_its_window_and_answered_there(cx: &mut TestAppContext) {
     own.simulate_keystrokes("alt-right");
     click(&mut own, SEND);
     // The stand-in runs no extension: the send comes back as failed.
-    backend.settle(&t.view, t.cx, |read| read.iter().any(|kind| kind == "prompt"));
+    backend.settle(&t.view, t.cx, |read| {
+        read.iter().any(|kind| kind == "prompt")
+    });
     assert!(drawn(&mut own, "genui-panel-send-error"));
     click(&mut own, SEND);
     t.view.update(t.cx, |view, cx| {
@@ -761,11 +848,14 @@ fn the_window_follows_the_interface(cx: &mut TestAppContext) {
     let back = own.debug_bounds(BACK).unwrap().center();
     own.simulate_accessibility_activation();
     own.simulate_mouse_move(back, None, Modifiers::none());
-    let tree = own.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+    let tree = own
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap();
     assert!(tree.contains("Volver a la conversación"), "{tree}");
 
     // An update with another title: the window's too.
-    let details = json!({"id": "plan", "version": 2, "kind": "kanban", "title": "Launch", "spec": board()});
+    let details =
+        json!({"id": "plan", "version": 2, "kind": "kanban", "title": "Launch", "spec": board()});
     t.say(item("plan", "kanban", details));
     assert_eq!(own.window_title().as_deref(), Some("Launch"));
 }

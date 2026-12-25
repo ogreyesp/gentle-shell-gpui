@@ -3211,15 +3211,18 @@ exec /bin/cat >/dev/null
         let (workspace, mut wcx, session, pane) = agent_window(cx);
         let main = wcx.update(|window, _| window.window_handle());
         let show = |wcx: &mut gpui_kit::VisualTestContext, session: &gpui_kit::Entity<_>| {
-            session.update_in(wcx, |view: &mut crate::features::session::SessionView, window, cx| {
-                view.show_surface(
-                    serde_json::json!({"id": "plan", "version": 1, "kind": "kanban",
+            session.update_in(
+                wcx,
+                |view: &mut crate::features::session::SessionView, window, cx| {
+                    view.show_surface(
+                        serde_json::json!({"id": "plan", "version": 1, "kind": "kanban",
                         "title": "Plan", "inserted": true, "spec": {"columns": ["Todo"],
                         "cards": [{"id": "one", "title": "One", "column": "todo"}]}}),
-                    window,
-                    cx,
-                );
-            });
+                        window,
+                        cx,
+                    );
+                },
+            );
             wcx.run_until_parked();
             let tool = wcx.debug_bounds("genui-window").expect("the tool").center();
             wcx.simulate_click(tool, Default::default());
