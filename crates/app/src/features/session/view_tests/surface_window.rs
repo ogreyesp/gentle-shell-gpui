@@ -869,14 +869,16 @@ fn its_window_goes_when_the_surface_does(cx: &mut TestAppContext) {
     assert_eq!(t.windows().len(), 1);
 
     // Asked for another conversation, it stays until that one is here.
-    t.view.update_in(t.cx, |view, window, cx| {
-        view.conversation += 1;
+    let asked = t.view.update_in(t.cx, |view, window, cx| {
+        let asked = view.identity.ask(false);
         view.transcript.touch_all();
         view.handle_batch([], window, cx);
+        asked
     });
     assert_eq!(t.windows().len(), 1);
     t.in_front(false);
     t.view.update_in(t.cx, |view, window, cx| {
+        view.identity.answered(asked, true);
         view.reset_conversation();
         view.handle_batch([], window, cx);
     });
