@@ -1263,8 +1263,7 @@ impl SessionView {
 
     /// Try the start that failed again, on its conversation.
     pub(crate) fn retry_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(file) = self.failed_session().cloned() {
-            self.resume_when_ready(file, cx);
+        if self.failed_session().is_some() {
             self.restart_stopped(window, cx);
         }
     }

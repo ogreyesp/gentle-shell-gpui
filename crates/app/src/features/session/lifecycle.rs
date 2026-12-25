@@ -427,6 +427,10 @@ impl SessionView {
         self.backend.restart_pending = false;
         if let Some(path) = self.session_file() {
             self.backend.pending_session = Some(path);
+        } else if self.backend.pending_session.is_none() {
+            // A start that failed is tried again on the conversation it was
+            // to resume.
+            self.backend.pending_session = self.failed_session().cloned();
         }
         self.start(window, cx);
     }
@@ -2369,6 +2373,78 @@ done"#;
 
         first.shutdown(std::time::Duration::ZERO);
         stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A resume that could not start is tried again on its conversation, never
+    /// on an empty one.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn try_again_keeps_the_conversation_a_failed_start_was_to_resume(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::BackendStatus;
+        use crate::features::remote::{MachineState, serve_this_machine, set_this_machine};
+        use std::io::BufRead as _;
+
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::try_again_keeps_the_conversation_a_failed_start_was_to_resume",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("again");
+        let file = dir.join("one.jsonl");
+        std::fs::write(&file, "").unwrap();
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_this_machine(MachineState::Refused("down.".into()), cx);
+        });
+        let failed = |cx: &mut gpui::VisualTestContext| {
+            within(|| {
+                cx.run_until_parked();
+                view.read_with(cx, |view, _| {
+                    matches!(view.backend.status, BackendStatus::Failed(_))
+                })
+            })
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Local);
+            view.backend.pending_session = Some(file.clone());
+            view.start(window, cx);
+        });
+        assert!(failed(cx));
+        // Once while it is still down, too.
+        view.update_in(cx, |view, window, cx| view.restart_stopped(window, cx));
+        assert!(failed(cx));
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            "this machine".into(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                let message: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                if message["type"] == "open" {
+                    let _ = sent.send(message["resume"].clone());
+                }
+            }
+        });
+        cx.update(|_, cx| serve_this_machine(connection, Vec::new(), cx));
+        view.update_in(cx, |view, window, cx| view.restart_stopped(window, cx));
+        let mut resumed = None;
+        within(|| {
+            cx.run_until_parked();
+            resumed = received.try_recv().ok();
+            resumed.is_some()
+        });
+        assert_eq!(resumed, Some(serde_json::json!(file)), "what it opens");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
