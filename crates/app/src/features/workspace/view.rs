@@ -3377,6 +3377,15 @@ exec /bin/cat >/dev/null
         click_in(&mut own, "genui-card-one");
         wcx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_profiles(window, cx)));
         wcx.run_until_parked();
+        // With nothing to lose it just goes.
+        in_front(&mut own);
+        click_in(&mut own, "genui-card-ask");
+        assert!(workspace.read_with(&wcx, |ws, _| ws.overlay.is_none()));
+        let composer = session.read_with(&wcx, |view, _| view.composer());
+        let focus = composer.read_with(&wcx, |state, cx| state.focus_handle(cx));
+        assert!(wcx.update(|window, _| focus.is_focused(window)));
+        wcx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_profiles(window, cx)));
+        wcx.run_until_parked();
         let profiles = workspace.read_with(&wcx, |ws, _| match &ws.overlay {
             Some((super::super::Overlay::Profiles(view), _)) => view.clone(),
             _ => panic!("the profiles"),
@@ -3390,8 +3399,6 @@ exec /bin/cat >/dev/null
         click_in(&mut own, "genui-card-ask");
         assert!(workspace.read_with(&wcx, |ws, _| ws.overlay.is_some()));
         assert!(profiles.read_with(&wcx, |view, _| view.has_unsaved_edits()));
-        let composer = session.read_with(&wcx, |view, _| view.composer());
-        let focus = composer.read_with(&wcx, |state, cx| state.focus_handle(cx));
         assert!(!wcx.update(|window, _| focus.is_focused(window)));
         assert!(composer.read_with(&wcx, |state, _| state.value().contains("“One”")));
         wcx.simulate_accessibility_activation();
