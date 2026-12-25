@@ -1191,7 +1191,7 @@ fn a_waiting_pane_takes_the_surface_opened_again(cx: &mut TestAppContext) {
     let new = |id: &str, t: &mut Test| {
         let (id, file) = (id.to_string(), Some(saved.clone()));
         t.ws.update_in(&mut t.cx, |ws, window, cx| {
-            let view = cx.new(|cx| SurfacePane::new(id, file, None, "Again".into(), cx));
+            let view = cx.new(|cx| SurfacePane::new(id, file, "Again".into(), cx));
             ws.show_surface_pane(pane, &view, window, cx);
         });
     };

@@ -45,6 +45,15 @@ impl Test {
         self.session = any.expect("an agent");
     }
 
+    /// The conversation in `file` opens in a tab of its own.
+    fn open(&mut self, file: &Path) -> PaneId {
+        self.ws.update_in(&mut self.cx, |ws, window, cx| {
+            let resume = Some(file.to_path_buf());
+            ws.open_tab(PaneKind::Agent, ws.root(), None, resume, window, cx)
+        });
+        self.focused().unwrap()
+    }
+
     fn run(&mut self, served: &str) {
         self.session.update(&mut self.cx, |view, cx| {
             view.follow_served(Some(served.into()));
@@ -301,21 +310,73 @@ fn a_canvas_whose_agent_was_ended_opens_it_again(cx: &mut TestAppContext) {
     assert_eq!(t.on(&saved).len(), 1);
 }
 
-/// A canvas closed, its conversation opened by the button and the canvas
-/// brought back: its agent is another one.
+/// Reopen closed brings back the tab that closed, not a canvas saved with its
+/// conversation: that one is for a pane's button. With a surface's pane or
+/// none, and the canvas shown or not since the app opened.
 #[gpui::test]
-fn a_reopened_canvas_leaves_the_conversation_where_it_is(cx: &mut TestAppContext) {
+fn a_closed_tab_comes_back_beside_its_canvas(cx: &mut TestAppContext) {
     let dir = crate::TestDir::new();
     let saved = file(&dir, "a.jsonl");
     let mut t = start(cx);
-    let (canvas, _) = t.canvas(&dir, &saved);
-    t.close(canvas);
+    let (_, pane) = t.canvas(&dir, &saved);
+    t.click("canvas-agent-close");
+    let comes_back = |t: &mut Test| {
+        let tab = t.open(&saved);
+        t.close(tab);
+        assert!(t.on(&saved).is_empty());
+        t.reopen();
+        assert_eq!(t.on(&saved).len(), 1);
+        let tab = t.focused().unwrap();
+        t.ws.read_with(&t.cx, |ws, _| assert!(ws.panes[&tab].session.is_some()));
+        t.close(tab);
+    };
+    comes_back(&mut t);
+    t.close(pane);
+    comes_back(&mut t);
+    t.another_tab();
+    t.restart(|saved| saved);
+    comes_back(&mut t);
+}
+
+/// A tab that has it goes before the canvas, neither shown since the app
+/// opened: the tab would start on it as well.
+#[gpui::test]
+fn a_tab_goes_before_a_canvas(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    let (_, pane) = t.canvas(&dir, &saved);
+    t.click("canvas-agent-close");
+    t.open(&saved);
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.reveal_pane(pane, window, cx);
+        ws.move_pane_to_new_tab(pane, None, window, cx)
+    });
+    t.restart(|saved| saved);
+    assert!(t.on(&saved).is_empty());
     t.click(OPEN);
     assert_eq!(t.on(&saved).len(), 1);
+    let shown = t.focused().unwrap();
+    t.ws.read_with(&t.cx, |ws, _| assert!(ws.panes[&shown].session.is_some()));
+}
+
+/// The agent hidden in a canvas shows again; ended after that, the next one
+/// starts afresh.
+#[gpui::test]
+fn a_hidden_canvas_agent_shows_again(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    let tab = t.open(&saved);
+    t.close(tab);
+    t.canvas(&dir, &saved);
+    t.click("canvas-agent-hide");
     t.reopen();
-    assert!(t.drawn(AGENT), "the canvas is back");
-    t.canvas_agent();
-    assert_eq!((t.on(&saved).len(), t.agents()), (1, 2));
+    assert!(t.drawn("canvas-agent-card"));
+    assert_eq!(t.on(&saved).len(), 1);
+    t.click("canvas-agent-close");
+    t.click(AGENT);
+    assert!(t.on(&saved).is_empty());
 }
 
 // ── Another machine ─────────────────────────────────────────────────────────
@@ -390,36 +451,17 @@ fn a_remote_session_is_never_the_one_waited_for(cx: &mut TestAppContext) {
 
 // ── This machine's server ───────────────────────────────────────────────────
 
-/// A pane keeps the session its agent runs in, for as long as that one has
-/// the conversation; the file says so only then.
+/// A pane is saved with its conversation, and never with the session that
+/// runs it: that can go on to another one.
 #[gpui::test]
-fn the_pane_keeps_its_agents_session(cx: &mut TestAppContext) {
+fn the_pane_names_no_session(cx: &mut TestAppContext) {
     let dir = crate::TestDir::new();
-    let (saved, other) = (file(&dir, "a.jsonl"), file(&dir, "b.jsonl"));
     let mut t = start(cx);
-    let pane = t.saved_with_pane(&saved);
-    let served = |t: &Test| {
-        t.ws.read_with(&t.cx, |ws, cx| ws.saved_pane(pane, cx).unwrap().served)
-    };
-    assert_eq!(served(&t), None);
+    let pane = t.saved_with_pane(&file(&dir, "a.jsonl"));
     t.run("mine");
-    assert_eq!(served(&t).as_deref(), Some("mine"));
-    // The same session goes on with another conversation.
-    t.session
-        .update(&mut t.cx, |view, cx| view.turn_to(Some(other), cx));
-    assert_eq!(served(&t), None);
-    t.session
-        .update(&mut t.cx, |view, cx| view.turn_to(Some(saved.clone()), cx));
-    // It waits for a part that isn't loaded, and is told all the same.
-    t.show(
-        json!({"id": "other", "version": 1, "kind": "checklist", "title": "Other",
-        "inserted": true, "spec": {"items": ["First"]}}),
-    );
-    assert_eq!(served(&t).as_deref(), Some("mine"));
-    // Another agent just started on it, and its tab closed.
-    t.run("later");
     t.close(t.agent);
-    assert_eq!(served(&t).as_deref(), Some("later"));
+    let saved = t.ws.read_with(&t.cx, |ws, cx| ws.saved_pane(pane, cx));
+    assert_eq!(saved.unwrap().served, None);
 }
 
 #[cfg(unix)]
@@ -480,7 +522,9 @@ mod server {
         fn starts(&mut self, asked: &Receiver<String>, way: impl Fn(&mut Self)) -> String {
             self.clear_notes();
             self.cx.update(|_, cx| {
-                cx.remove_global::<InertTestBackend>();
+                if cx.has_global::<InertTestBackend>() {
+                    cx.remove_global::<InertTestBackend>();
+                }
             });
             std::thread::sleep(Duration::from_millis(100));
             let _ = asked.try_iter().count();
@@ -545,28 +589,55 @@ mod server {
     }
 
     isolated_test! {
-        /// Its tab closed, the server keeps the agent for a while.
-        fn it_follows_the_agent_of_a_closed_tab(t, dir, saved) {
+        /// Its tab closed, the server keeps the agent for a while without
+        /// listing it, and gives it to who asks for its file.
+        fn it_asks_for_the_file_of_a_closed_tab(t, dir, saved) {
             let (pane, asked) = t.pane_elsewhere(&saved);
             t.another_tab();
             let (_, tab) = t.own_tab();
             t.ws.update_in(&mut t.cx, |ws, window, cx| ws.close_tab_by_id(tab, window, cx));
             t.show_pane(pane);
-            assert_eq!(t.opens(&asked), "attach mine ");
+            assert_eq!(t.opens(&asked), format!("open  {}", saved.display()));
         }
     }
 
     isolated_test! {
-        /// The same, with the app closed and opened again meanwhile.
-        fn it_follows_it_after_a_restart(t, dir, saved) {
-            let (pane, asked) = t.pane_elsewhere(&saved);
+        /// So it is with a session older than the last that had it: the app
+        /// opens again without showing the pane, and the conversation opens in
+        /// another tab and closes.
+        fn it_asks_for_the_file_after_a_restart(t, dir, saved) {
+            let (_, asked) = t.pane_elsewhere(&saved);
             t.another_tab();
-            let (_, tab) = t.own_tab();
-            t.ws.update_in(&mut t.cx, |ws, window, cx| ws.close_tab_by_id(tab, window, cx));
-            t.show_pane(pane);
+            t.close(t.agent);
             t.restart(|saved| saved);
+            let tab = t.open(&saved);
+            t.session = t.agent_now();
+            t.run("later");
+            t.let_go();
+            t.close(tab);
+            t.ws.update_in(&mut t.cx, |ws, window, cx| ws.switch_workspace(1, window, cx));
             assert!(t.drawn(NOTE));
-            assert_eq!(t.opens(&asked), "attach mine ");
+            assert_eq!(t.opens(&asked), format!("open  {}", saved.display()));
+        }
+    }
+
+    isolated_test! {
+        /// The conversation is loaded without the surface, its session goes on
+        /// with another one, and its tab closes: that close stands.
+        fn it_never_takes_the_session_that_went_on(t, dir, saved) {
+            t.saved_with_pane(&saved);
+            let asked = t.serve(vec![session("mine", Some(&saved))]);
+            t.run("mine");
+            t.session.update(&mut t.cx, |view, cx| view.turn_to(Some(saved.clone()), cx));
+            t.show(json!({"id": "other", "version": 1, "kind": "checklist", "title": "Other",
+                "inserted": true, "spec": {"items": ["First"]}}));
+            let other = file(&dir, "b.jsonl");
+            t.session.update(&mut t.cx, |view, cx| view.turn_to(Some(other), cx));
+            t.close(t.agent);
+            assert_eq!(t.opens(&asked), format!("open  {}", saved.display()));
+            t.settle();
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(asked.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
         }
     }
 
@@ -593,8 +664,7 @@ mod server {
     }
 
     isolated_test! {
-        /// The server lists the conversation in a session the pane never
-        /// heard of: that one, not the one it remembers.
+        /// The server lists the conversation in a session no tab here ran.
         fn it_follows_the_session_listed_with_the_file(t, dir, saved) {
             t.saved_with_pane(&saved);
             let gone = session("mine", Some(&dir.0.join("b.jsonl")));
@@ -606,40 +676,53 @@ mod server {
     }
 
     isolated_test! {
-        /// So does Reopen closed, whatever the closed tab ran in.
-        fn reopening_follows_the_session_listed_with_the_file(t, dir, saved) {
+        /// Reopen closed follows the closed tab's own session, as ever, and
+        /// asks for the file when the server doesn't have that one.
+        fn reopening_follows_the_tabs_own_session(t, dir, saved) {
             t.saved_with_pane(&saved);
+            let asked = t.serve(vec![session("mine", Some(&saved))]);
             t.run("mine");
             t.close(t.agent);
+            assert_eq!(t.starts(&asked, Test::reopen), "attach mine ");
+            let tab = t.leaves()[0];
+            t.close(tab);
             let asked = t.serve(vec![session("new", Some(&saved))]);
-            assert_eq!(t.starts(&asked, Test::reopen), "attach new ");
+            assert_eq!(t.starts(&asked, Test::reopen), format!("open  {}", saved.display()));
         }
     }
 
     isolated_test! {
-        /// With the session gone, the file is resumed.
-        fn it_resumes_the_file_of_a_session_that_is_gone(t, dir, saved) {
+        /// With the server down, the tab that couldn't start comes forward
+        /// and tries again, on its conversation.
+        fn a_tab_that_could_not_start_tries_again(t, dir, saved) {
+            use crate::features::remote::{MachineState, set_this_machine};
+
             t.saved_with_pane(&saved);
-            t.run("mine");
             t.close(t.agent);
+            t.cx.executor().allow_parking();
+            t.cx.update(|_, cx| {
+                cx.remove_global::<InertTestBackend>();
+                remote::load(None, None, false, cx);
+                set_this_machine(MachineState::Refused("down.".into()), cx);
+            });
+            for _ in 0..3 {
+                t.click(OPEN);
+                let began = Instant::now();
+                while !t.drawn("backend-restart") {
+                    assert!(began.elapsed() < Duration::from_secs(20), "it never failed");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(t.agents(), 1);
+            }
             let asked = t.serve(Vec::new());
             assert_eq!(t.opens(&asked), format!("open  {}", saved.display()));
+            assert_eq!(t.agents(), 1);
         }
     }
 
     isolated_test! {
-        /// So it is when that session went on with another conversation.
-        fn it_resumes_the_file_of_a_session_that_has_another(t, dir, saved) {
-            t.saved_with_pane(&saved);
-            t.run("mine");
-            t.close(t.agent);
-            let asked = t.serve(vec![session("mine", Some(&dir.0.join("b.jsonl")))]);
-            assert_eq!(t.opens(&asked), format!("open  {}", saved.display()));
-        }
-    }
-
-    isolated_test! {
-        /// And before the server says so: a tab shows that other one.
+        /// The session listed with it is in a tab that went on with another
+        /// one, and the server doesn't say so yet.
         fn it_never_takes_the_session_of_another_tab(t, dir, saved) {
             t.saved_with_pane(&saved);
             let asked = t.serve(vec![session("mine", Some(&saved))]);
@@ -657,7 +740,7 @@ mod server {
             t.saved_with_pane(&saved);
             t.run("mine");
             t.close(t.agent);
-            let _asked = t.serve(vec![session("mine", None)]);
+            let _asked = t.serve(vec![session("mine", Some(&saved))]);
             let pane = t.focused().unwrap();
             t.ws.update_in(&mut t.cx, |ws, window, cx| {
                 let cwd = ws.root();
@@ -681,38 +764,9 @@ mod server {
             t.session = t.agent_of(canvas);
             t.run("mine");
             t.let_go();
-            let asked = t.serve(vec![session("mine", None)]);
             t.restart(|saved| saved);
+            let asked = t.serve(vec![session("mine", Some(&saved))]);
             assert_eq!(t.opens(&asked), "attach mine ");
-        }
-    }
-
-    isolated_test! {
-        /// A pane only remembers the session: its tab, not built yet, neither
-        /// holds it (the sidebar lists it as left running) nor ends it.
-        fn a_pane_never_holds_the_session(t, dir, saved) {
-            t.saved_with_pane(&saved);
-            t.run("mine");
-            t.close(t.agent);
-            let asleep = SessionInfo {
-                hibernated: true,
-                ..session("mine", Some(&saved))
-            };
-            let asked = t.serve(vec![asleep]);
-            t.ws.update_in(&mut t.cx, |ws, window, cx| {
-                ws.switch_workspace(1, window, cx);
-                ws.open_agent_tab(ws.root(), window, cx);
-            });
-            t.restart(|saved| saved);
-            t.ws.update_in(&mut t.cx, |ws, window, cx| {
-                let tab = &ws.spaces[0].tabs[0];
-                assert!(!tab.is_built() && !ws.tab_asleep(tab, cx));
-                assert!(ws.served_here(cx).is_empty());
-                ws.close_tab_in_space(0, 0, window, cx);
-            });
-            t.settle();
-            std::thread::sleep(Duration::from_millis(100));
-            assert_eq!(asked.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
         }
     }
 }

@@ -2189,7 +2189,12 @@ pub(super) fn may_resume(file: &Path, cwd: &Path) -> bool {
 /// The agents of a tab closed before it was built, never attached, end in
 /// this machine's server as a built tab's would (`SessionView::close_agent`).
 pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
-    for served in saved.layout.leaves().iter().filter_map(|p| p.holds()) {
+    for served in saved
+        .layout
+        .leaves()
+        .iter()
+        .filter_map(|p| p.served.as_ref())
+    {
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
         let here = gentle_core::remote_machines::THIS_MACHINE;
         let _ = crate::features::remote::close_session(here, served, undo, cx);

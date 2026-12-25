@@ -457,6 +457,7 @@ impl SessionView {
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
+        self.backend.wanted_session = self.backend.pending_session.clone();
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;

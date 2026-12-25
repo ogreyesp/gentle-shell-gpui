@@ -48,9 +48,6 @@ pub struct SurfacePane {
     /// The conversation's file; `None` until it has one, or on another
     /// machine: it can't be opened again.
     file: Option<PathBuf>,
-    /// The session of this machine's server its agent ran in when last seen:
-    /// it can run on there with no tab.
-    served: Option<String>,
     /// What the surface was called when last seen.
     title: String,
     shown: Shown,
@@ -62,17 +59,10 @@ impl EventEmitter<SurfacePaneEvent> for SurfacePane {}
 impl SurfacePane {
     /// A pane for the surface `id` of the conversation saved in `file`, which
     /// waits for it until it is given.
-    pub fn new(
-        id: String,
-        file: Option<PathBuf>,
-        served: Option<String>,
-        title: String,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(id: String, file: Option<PathBuf>, title: String, cx: &mut Context<Self>) -> Self {
         Self {
             id,
             file,
-            served,
             title,
             shown: Shown::Waiting,
             focus: cx.focus_handle(),
@@ -85,14 +75,6 @@ impl SurfacePane {
 
     pub fn file(&self) -> Option<&PathBuf> {
         self.file.as_ref()
-    }
-
-    pub fn served(&self) -> Option<&str> {
-        self.served.as_deref()
-    }
-
-    pub fn serve(&mut self, served: Option<&str>) {
-        self.served = served.map(str::to_string);
     }
 
     /// Whether it has no surface yet.
@@ -161,11 +143,9 @@ impl SurfacePane {
         }
     }
 
-    /// The conversation is saved in `file` now, and its agent runs in the
-    /// session `served`.
-    pub(super) fn saved_in(&mut self, file: Option<&Path>, served: Option<&str>) {
+    /// The conversation is saved in `file` now.
+    pub(super) fn saved_in(&mut self, file: Option<&Path>) {
         self.file = file.map(Path::to_path_buf);
-        self.serve(served);
     }
 
     /// The surface's conversation left its tab: the pane waits for it, unless

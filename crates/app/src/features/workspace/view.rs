@@ -43,7 +43,7 @@ impl Workspace {
             TabState::Unbuilt(_) => tab
                 .state
                 .saved_focused()
-                .and_then(|pane| pane.holds())
+                .and_then(|pane| pane.served.as_deref())
                 .is_some_and(|id| {
                     crate::features::remote::asleep(
                         gentle_core::remote_machines::THIS_MACHINE,

@@ -132,6 +132,8 @@ pub(super) struct Backend {
     /// The file the current start is resuming, kept after `pending_session` is
     /// taken until the launch succeeds (`session_file` takes over) or fails.
     pub(super) launching_session: Option<PathBuf>,
+    /// The file the last start was to resume, kept when it failed.
+    pub(super) wanted_session: Option<PathBuf>,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
     /// How far its last start got, for the diagnostics.
@@ -182,6 +184,7 @@ impl Backend {
             pending_prompt: prompt,
             pending_session: None,
             launching_session: None,
+            wanted_session: None,
             restart_pending: false,
             startup: Default::default(),
             preload: Preload::Off,

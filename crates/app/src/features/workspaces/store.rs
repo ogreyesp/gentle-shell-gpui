@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{SavedPane, SavedState};
+use crate::shared::pane::PaneKind;
 
 fn file_path() -> Option<PathBuf> {
     crate::shared::data_dir::app().map(|dir| dir.join("workspaces.json"))
@@ -24,11 +25,27 @@ pub fn load() -> SavedState {
     state
 }
 
-/// The saved list. Panes this build can't restore (a kind from a newer
+/// The saved list. A surface's pane runs in no session: one written in it (a
+/// build before this one did) is another agent's.
+pub(super) fn load_from(path: &Path) -> Option<SavedState> {
+    let mut state = read(path)?;
+    for tab in state
+        .workspaces
+        .iter_mut()
+        .flat_map(|space| &mut space.tabs)
+    {
+        tab.layout.for_each_leaf_mut(&mut |pane| {
+            pane.served.take_if(|_| pane.kind == PaneKind::Surface);
+        });
+    }
+    Some(state)
+}
+
+/// The list as written. Panes this build can't restore (a kind from a newer
 /// build, say) are dropped, keeping every workspace and tab around them. A
 /// file that still doesn't read is copied aside before the list starts
 /// empty, since the next save replaces it.
-pub(super) fn load_from(path: &Path) -> Option<SavedState> {
+fn read(path: &Path) -> Option<SavedState> {
     let text = std::fs::read_to_string(path).ok()?;
     if let Ok(state) = serde_json::from_str(&text) {
         return Some(state);

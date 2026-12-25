@@ -465,6 +465,31 @@ fn unknown_pane_kinds_drop_only_those_panes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A session written in a surface's pane isn't its own: the pane is read
+/// without it, and an agent's keeps its own.
+#[test]
+fn a_surface_pane_runs_in_no_session() {
+    let dir = crate::TestDir::new();
+    let path = dir.0.join("workspaces.json");
+    let mut json = serde_json::to_value(sample()).unwrap();
+    let layout = &mut json["workspaces"][0]["tabs"][0]["layout"];
+    layout["leaf"]["served"] = "mine".into();
+    let agent = layout.take();
+    let mut surface = agent.clone();
+    surface["leaf"]["kind"] = "surface".into();
+    surface["leaf"]["surface"] = "plan".into();
+    *layout = serde_json::json!({"split":
+        {"axis": "horizontal", "ratio": 0.5, "first": agent, "second": surface}});
+    std::fs::write(&path, json.to_string()).unwrap();
+    let state = load_from(&path).unwrap();
+    let panes = state.workspaces[0].tabs[0].layout.leaves();
+    let read = |ix: usize| (panes[ix].surface.as_deref(), panes[ix].served.as_deref());
+    assert_eq!(
+        (read(0), read(1)),
+        ((None, Some("mine")), (Some("plan"), None))
+    );
+}
+
 /// A file that doesn't read at all is kept aside before the next save
 /// replaces it.
 #[test]
