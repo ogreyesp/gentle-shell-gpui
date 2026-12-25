@@ -137,6 +137,16 @@ impl PaletteView {
         cx.notify();
     }
 
+    /// Whether a workspace is being given another name.
+    pub(crate) fn half_written(&self, cx: &App) -> bool {
+        self.renaming.as_ref().is_some_and(|(index, state)| {
+            let value = state.read(cx).value();
+            let name = value.trim();
+            let had = self.workspaces.iter().find(|w| w.index == *index);
+            !name.is_empty() && had.is_none_or(|w| w.name != name)
+        })
+    }
+
     /// What Enter does: commit the rename in progress, else run the selected row.
     pub(super) fn press_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.renaming.is_some() {

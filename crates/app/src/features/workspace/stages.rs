@@ -474,10 +474,9 @@ impl Workspace {
     pub(super) fn drop_pane(&mut self, id: PaneId, cx: &mut App) {
         let agent = self.pane_agent(id, cx);
         if let Some(agent) = &agent {
-            agent.update(cx, |agent, cx| {
-                agent.leave_surfaces(cx);
-                agent.close_agent(cx)
-            });
+            agent.update(cx, |agent, cx| agent.leave_surfaces(cx));
+            self.remember_served(agent, cx);
+            agent.update(cx, |agent, cx| agent.close_agent(cx));
         }
         if let Some(surface) = self.surface_pane(id) {
             surface.update(cx, |surface, cx| surface.leave(cx));

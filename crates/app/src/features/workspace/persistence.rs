@@ -274,7 +274,7 @@ impl Workspace {
                 path: None,
                 session,
                 title: Some(view.own_title(cx)).filter(|title| !title.is_empty()),
-                served: None,
+                served: view.served().map(str::to_string),
                 surface: Some(view.id().to_string()),
             });
         }

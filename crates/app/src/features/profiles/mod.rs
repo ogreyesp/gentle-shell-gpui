@@ -400,6 +400,12 @@ impl ProfilesView {
         self.set_model(agent, Some(model.into()), cx);
     }
 
+    /// Press New, whether or not the profiles were read.
+    pub(crate) fn press_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.leave(Leave::New, window, cx);
+    }
+
     /// Press Save.
     pub(crate) fn press_save(&mut self, cx: &mut Context<Self>) {
         self.save(cx);

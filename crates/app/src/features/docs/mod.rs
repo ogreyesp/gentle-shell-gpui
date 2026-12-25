@@ -248,6 +248,11 @@ impl DocsView {
         }
     }
 
+    /// Whether the open row has a name typed in it.
+    pub(crate) fn half_written(&self, cx: &App) -> bool {
+        self.asking.is_some() && !self.name.read(cx).value().trim().is_empty()
+    }
+
     fn cancel_ask(&mut self, cx: &mut Context<Self>) {
         self.asking = None;
         cx.notify();

@@ -456,7 +456,7 @@ impl Workspace {
     /// The ids of this machine's sessions a tab holds: the agents of built
     /// tabs (a canvas's floating one too), and the sessions tabs not built
     /// yet follow once shown.
-    fn served_here(&self, cx: &App) -> Vec<String> {
+    pub(in super::super) fn served_here(&self, cx: &App) -> Vec<String> {
         let built = self.panes.iter().filter_map(|(id, pane)| {
             let agent = pane
                 .session
@@ -470,7 +470,7 @@ impl Workspace {
             .flat_map(|space| &space.tabs)
             .filter_map(|tab| tab.state.unbuilt())
             .flat_map(|saved| saved.layout.leaves())
-            .filter_map(|pane| pane.served.clone());
+            .filter_map(|pane| pane.holds().cloned());
         built.chain(unbuilt).collect()
     }
 

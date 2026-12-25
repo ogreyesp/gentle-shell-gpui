@@ -917,6 +917,18 @@ impl ProfilesView {
         cx.notify();
     }
 
+    /// Whether a profile's name or a model's id is typed and not applied:
+    /// Esc only cancels it, before the question about unsaved edits.
+    pub(crate) fn half_written(&self, cx: &App) -> bool {
+        let name = self.name_input.read(cx).value();
+        let custom = self.custom_input.read(cx).value();
+        let (name, custom) = (name.trim(), custom.trim());
+        let model = |key: &String| self.draft.get(key).and_then(|entry| entry.model.as_deref());
+        self.name_mode.is_some() && !name.is_empty()
+            || !custom.is_empty()
+                && (self.custom_target.as_ref()).is_some_and(|key| model(key) != Some(custom))
+    }
+
     pub(super) fn open_name(
         &mut self,
         mode: NameMode,

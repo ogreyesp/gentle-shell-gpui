@@ -196,7 +196,23 @@ impl CanvasView {
 
     /// The conversation to resume when the agent opens (saved with the pane).
     pub fn resume_agent(&mut self, session: PathBuf) {
-        self.agent_resume = Some(session);
+        self.agent_resume = Some((session, None));
+    }
+
+    /// Show the agent; with none open yet, on the conversation `session`,
+    /// following `served` when this machine's server still runs that one.
+    pub fn show_agent(
+        &mut self,
+        session: PathBuf,
+        served: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_shown() {
+            return;
+        }
+        self.agent_resume = Some((session, served));
+        self.toggle_agent(window, cx);
     }
 
     /// Opens the agent over the canvas (starting it the first time), or
@@ -218,7 +234,8 @@ impl CanvasView {
                 let session = cx.new(|cx| {
                     let mut session = SessionView::new(cwd, None, window, cx, false);
                     session.set_canvas(canvas);
-                    if let Some(path) = resume {
+                    if let Some((path, served)) = resume {
+                        session.follow_served(served);
                         session.resume_when_ready(path, cx);
                     }
                     session.ensure_started(window, cx);
@@ -256,12 +273,14 @@ impl CanvasView {
             ActionButton::new(id)
                 .ghost()
                 .xsmall()
+                .debug_selector(|| id.into())
                 .icon(Icon::new(icon))
                 .tooltip(tip)
         };
         Some(
             v_flex()
                 .id("canvas-agent-card")
+                .debug_selector(|| "canvas-agent-card".into())
                 .absolute()
                 .top_3()
                 .right_3()

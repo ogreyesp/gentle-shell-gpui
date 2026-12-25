@@ -1118,6 +1118,21 @@ impl SessionView {
         cx.notify();
     }
 
+    /// The tab turns to a new conversation, which the next drawing finds.
+    #[cfg(test)]
+    pub(crate) fn forget_all(&mut self, cx: &mut Context<Self>) {
+        let asked = self.identity.ask(false);
+        self.identity.answered(asked, true);
+        self.reset_conversation();
+        cx.notify();
+    }
+
+    /// How many times a tab was drawn.
+    #[cfg(test)]
+    pub(crate) fn draws() -> usize {
+        view::RENDERS.with(|renders| renders.get())
+    }
+
     /// The agent works, until told otherwise.
     #[cfg(test)]
     pub(crate) fn run_a_turn(&mut self, cx: &mut Context<Self>) {
@@ -1236,6 +1251,23 @@ impl SessionView {
         matches!(self.backend.status, state::BackendStatus::Starting)
             .then_some(self.backend.launching_session.as_ref())
             .flatten()
+    }
+
+    /// The conversation shown as this machine can find it again: its file (of
+    /// a launch in flight, the one it resumes) and the session of its server
+    /// that runs it. Another machine's has neither: its path means nothing
+    /// here.
+    pub(crate) fn conversation_here(&self) -> (Option<PathBuf>, Option<&str>) {
+        let remote = self.remote.as_ref();
+        if remote.is_some_and(|at| at.machine != gentle_core::remote_machines::THIS_MACHINE) {
+            return (None, None);
+        }
+        let launching = self.launching_session().cloned();
+        let served = remote.map(|at| at.session.as_str());
+        (
+            launching.or_else(|| self.session_file()),
+            self.served().or(served),
+        )
     }
 
     /// Put the tab in the middle of a resume launch of `path`, as `start`

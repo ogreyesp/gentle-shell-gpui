@@ -118,6 +118,26 @@ impl RunsOn {
             engram_task: Task::ready(()),
         }
     }
+
+    /// Whether the command shown isn't the one saved.
+    pub(super) fn half_written(&self, cx: &App) -> bool {
+        let typed = self.command.read(cx).value();
+        let saved = match &self.choice {
+            Backend::Command { prefix } => prefix.as_slice(),
+            _ => &[],
+        };
+        self.kind == Kind::Command
+            && !typed.trim().is_empty()
+            && typed.as_ref() != saved.join(" ")
+            && pi_rpc::split_args(&typed) != saved
+    }
+
+    /// Command chosen, its field.
+    #[cfg(test)]
+    pub(super) fn command_field(&mut self) -> Entity<InputState> {
+        self.kind = Kind::Command;
+        self.command.clone()
+    }
 }
 
 impl SettingsView {

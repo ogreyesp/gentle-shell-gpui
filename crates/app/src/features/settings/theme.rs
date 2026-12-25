@@ -305,7 +305,7 @@ fn edit_background(cx: &mut App, edit: impl FnOnce(&mut CustomBackground)) {
 
 /// Sharing themes: the link field and how the last import or export went.
 pub(super) struct ThemeShare {
-    url: Entity<InputState>,
+    pub(super) url: Entity<InputState>,
     /// `(text, failed)`.
     note: Option<(String, bool)>,
     /// A link being downloaded.
