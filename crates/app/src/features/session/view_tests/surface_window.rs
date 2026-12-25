@@ -87,7 +87,7 @@ fn start(cx: &mut TestAppContext) -> Test<'_> {
         let main = cx.new(|cx| Main {
             _events: cx.subscribe(&view, |main: &mut Main, _, event, _| {
                 main.asked.extend(match event {
-                    SessionEvent::Reveal => Some("reveal".to_string()),
+                    SessionEvent::ComeForward => Some("reveal".to_string()),
                     SessionEvent::OpenFile { line, .. } => Some(format!("file {line:?}")),
                     SessionEvent::OpenWeb(url) => Some(format!("web {url}")),
                     _ => None,
@@ -710,6 +710,53 @@ fn both_windows_settle(cx: &mut TestAppContext) {
             assert_eq!((t.windows().len(), asked_for(t.cx)), (0, 0), "{kind} back");
         }
         t.pin(kind, false);
+    }
+}
+
+/// The moment before its window opens: Back here cancels it, and closed and
+/// asked for again it gets one.
+#[gpui::test]
+fn a_window_on_its_way_can_be_called_off(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show("plan", 1, "kanban", board());
+    let panel = t.panel("plan");
+    let ask =
+        |t: &mut Test, apart: bool| panel.update(t.cx, |_, cx| cx.emit(DiagramEvent::Apart(apart)));
+    ask(&mut t, true);
+    ask(&mut t, false);
+    assert!(t.windows().is_empty());
+    assert!(drawn(t.cx, "genui-card-c0") && !drawn(t.cx, HERE));
+
+    ask(&mut t, true);
+    t.view.update(t.cx, |view, cx| view.genui.close_windows(cx));
+    ask(&mut t, true);
+    assert!(drawn(&mut t.own(), "genui-card-c0"));
+    assert!(drawn(t.cx, HERE));
+    // Closing it and asking again in the same moment, too.
+    click(t.cx, HERE);
+    ask(&mut t, true);
+    ask(&mut t, false);
+    ask(&mut t, true);
+    let mut own = t.own();
+    t.view.update(t.cx, |view, cx| view.genui.close_windows(cx));
+    ask(&mut t, true);
+    assert_eq!(t.windows().len(), 1);
+    drop(own);
+    own = t.own();
+    click(&mut own, BACK);
+    assert!(t.windows().is_empty() && drawn(t.cx, "genui-card-c0"));
+
+    // Whatever was done of it by then.
+    for steps in 0..6 {
+        ask(&mut t, true);
+        for _ in 0..steps {
+            t.cx.executor().tick();
+        }
+        t.view.update(t.cx, |view, cx| view.genui.close_windows(cx));
+        ask(&mut t, true);
+        assert_eq!(t.windows().len(), 1, "after {steps} steps");
+        ask(&mut t, false);
+        assert!(t.windows().is_empty(), "after {steps} steps");
     }
 }
 

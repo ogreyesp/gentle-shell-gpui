@@ -438,6 +438,7 @@ impl ProfilesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let own = window.window_handle();
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("profile-name"));
         let profile_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "profiles.list.search"))
@@ -463,6 +464,10 @@ impl ProfilesView {
             // ↑/↓/Enter/Esc in the open picker beat its focused search field
             // and the workspace's Esc, which would close the whole screen.
             cx.intercept_keystrokes(move |event, window, cx| {
+                // Keys typed in a surface's own window are that one's.
+                if window.window_handle() != own {
+                    return;
+                }
                 let consumed = weak
                     .update(cx, |this, cx| {
                         this.model_menu_key(&event.keystroke, window, cx)

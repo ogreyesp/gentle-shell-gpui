@@ -620,6 +620,37 @@ pub fn apply_theme(cx: &mut App) {
     }
 }
 
+// ── The main window ────────────────────────────────────────────────────────
+
+/// The windows that show one piece of the main one (a surface's own).
+#[derive(Default)]
+struct SideWindows(std::collections::HashSet<gpui_kit::WindowId>);
+
+impl gpui_kit::Global for SideWindows {}
+
+/// `window` shows a piece of the main one from now on (`false`: it's gone).
+pub fn set_side_window(window: gpui_kit::WindowId, side: bool, cx: &mut App) {
+    let windows = &mut cx.default_global::<SideWindows>().0;
+    if side {
+        windows.insert(window);
+    } else {
+        windows.remove(&window);
+    }
+}
+
+pub fn is_side_window(window: gpui_kit::WindowId, cx: &App) -> bool {
+    cx.try_global::<SideWindows>()
+        .is_some_and(|side| side.0.contains(&window))
+}
+
+/// The window that has the workspace: what isn't an answer to a key or a
+/// click goes there, not to the one that happens to be in front.
+pub fn main_window(cx: &App) -> Option<gpui_kit::AnyWindowHandle> {
+    let main = |window: &gpui_kit::AnyWindowHandle| !is_side_window(window.window_id(), cx);
+    let front = cx.active_window().filter(main);
+    front.or_else(|| cx.windows().into_iter().find(main))
+}
+
 // ── Building blocks ────────────────────────────────────────────────────────
 
 /// The standard card: tool calls, rail sections, settings groups.

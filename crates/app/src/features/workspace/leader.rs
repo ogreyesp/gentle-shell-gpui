@@ -30,8 +30,7 @@ pub(super) enum Choice {
 pub(super) fn watch_leader_keys(weak: WeakEntity<Workspace>, cx: &mut App) -> Subscription {
     cx.intercept_keystrokes(move |event, window, cx| {
         // A surface's own window has no panes: its keys aren't this one's.
-        let own = |context: &KeyContext| context.contains(crate::features::genui::WINDOW_CONTEXT);
-        if window.context_stack().iter().any(own) {
+        if ui::is_side_window(window.window_handle().window_id(), cx) {
             return;
         }
         let _ = weak.update(cx, |this, cx| {

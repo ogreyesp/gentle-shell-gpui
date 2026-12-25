@@ -951,37 +951,50 @@ impl SessionView {
 
     /// Take the surface `id` to a window of its own, or bring forward the
     /// one it is in.
-    fn open_surface_window(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
+    fn open_surface_window(&mut self, id: String, cx: &mut Context<Self>) {
         if self.genui.bring_forward(&id, cx) {
             return;
         }
-        let Some(surface) = self.genui.take_apart(&id, cx) else {
+        let Some((surface, request)) = self.genui.take_apart(&id, cx) else {
             return;
         };
-        let (this, key) = (cx.weak_entity(), id.clone());
-        let closed = move |window: WindowId, cx: &mut App| {
-            let _ = this.update(cx, |this, cx| {
-                if this.genui.came_back(&key, Some(window), cx) {
-                    cx.notify();
-                }
-            });
-        };
-        let opening = genui::open_window(surface, window, closed, cx);
-        cx.spawn(async move |this, cx| match opening.await {
-            Ok((window, host)) => {
-                let wanted = this.update(cx, |this, _| {
-                    this.genui.opened(&id, window, host.downgrade())
-                });
-                if !wanted.unwrap_or(false) {
-                    cx.update(|cx| genui::close_window(window, cx));
-                }
+        let main = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            // Called off before it was made.
+            let awaited = this.read_with(cx, |this, _| this.genui.awaits(&id, request));
+            if !awaited.unwrap_or(false) {
+                return;
             }
-            Err(error) => {
+            let (session, key) = (this.clone(), id.clone());
+            let opened = move |window: AnyWindowHandle, host, cx: &mut App| {
+                let wanted =
+                    session.update(cx, |this, _| this.genui.opened(&key, request, window, host));
+                if !wanted.unwrap_or(false) {
+                    genui::close_window(window, cx);
+                }
+            };
+            let (session, key) = (this.clone(), id.clone());
+            let closed = move |window: WindowId, cx: &mut App| {
+                let _ = session.update(cx, |this, cx| {
+                    if this.genui.came_back(&key, Some(window), cx) {
+                        cx.notify();
+                    }
+                });
+            };
+            let opening = cx.update_window(main, |_, window, cx| {
+                genui::open_window(surface, window, opened, closed, cx)
+            });
+            let made = match opening {
+                Ok(opening) => opening.await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = made {
                 let _ = this.update(cx, |this, cx| {
-                    this.genui.came_back(&id, None, cx);
                     let failed = language::text(cx, "session.events.no_window");
                     this.toast(Notification::warning(format!("{failed}: {error:#}")), cx);
-                    cx.notify();
+                    if this.genui.awaits(&id, request) && this.genui.came_back(&id, None, cx) {
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -1028,7 +1041,7 @@ impl SessionView {
     fn come_forward_for(&self, surface: &Surface, window: &Window, cx: &mut Context<Self>) {
         if self.genui.is_apart(&surface.id(cx)) {
             window.activate_window();
-            cx.emit(SessionEvent::Reveal);
+            cx.emit(SessionEvent::ComeForward);
         }
     }
 
@@ -1051,7 +1064,10 @@ impl SessionView {
             DiagramEvent::Ask(text) => {
                 self.composer.update(cx, |state, cx| {
                     state.insert(text.clone(), window, cx);
-                    state.focus(window, cx);
+                    // From its own window, once nothing covers the composer.
+                    if !self.genui.is_apart(&surface.id(cx)) {
+                        state.focus(window, cx);
+                    }
                 });
                 self.come_forward_for(surface, window, cx);
             }
@@ -1081,12 +1097,16 @@ impl SessionView {
             }
             DiagramEvent::Apart(true) => {
                 let id = surface.id(cx);
-                self.open_surface_window(id, window, cx);
+                self.open_surface_window(id, cx);
             }
             // Its window closing brings it back, however it is closed.
             DiagramEvent::Apart(false) => {
-                if let Some(own) = self.genui.window_of(&surface.id(cx)) {
-                    genui::close_window(own, cx);
+                let id = surface.id(cx);
+                match self.genui.window_of(&id) {
+                    Some(own) => genui::close_window(own, cx),
+                    // Still on its way: it isn't made.
+                    None if self.genui.came_back(&id, None, cx) => cx.notify(),
+                    None => {}
                 }
             }
             DiagramEvent::Request(command) => {

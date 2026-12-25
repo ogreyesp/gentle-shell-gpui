@@ -89,19 +89,19 @@ impl Workspace {
             ("workspace.quit.ok_continuing", ButtonVariant::Primary)
         };
         let asking = cx.try_global::<Asking>().is_some_and(|asking| asking.0);
-        // A question closed by something other than its buttons left the
-        // flag set: no dialog up means it isn't asking any more.
-        if asking && window.has_active_dialog(cx) {
-            return false;
-        }
-        cx.set_global(Asking(true));
-        // Asked from a surface's own window: the question shows in this one.
+        // Asked from a surface's own window: the question is in this one.
         if cx
             .active_window()
             .is_some_and(|front| front != window.window_handle())
         {
             window.activate_window();
         }
+        // A question closed by something other than its buttons left the
+        // flag set: no dialog up means it isn't asking any more.
+        if asking && window.has_active_dialog(cx) {
+            return false;
+        }
+        cx.set_global(Asking(true));
         window.open_alert_dialog(cx, move |alert, _, cx| {
             alert
                 .bg(ui::popover_bg())

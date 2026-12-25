@@ -581,6 +581,45 @@ mod capture_tests {
     use super::core_keymap;
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, px, size};
 
+    /// Keys typed in another window of the app (a surface's) are neither
+    /// recorded nor taken by what is open in this one.
+    #[gpui::test]
+    fn capture_hears_only_its_window(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::keyboard::capture_tests::capture_hears_only_its_window",
+            true,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                this.show_hotkeys(cx);
+                let live = crate::app::live_keymap(cx);
+                let row = core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == "gentle::ToggleFloatingTerminal")
+                    .unwrap();
+                this.start_capture(&row, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let opening = cx.update(|_, cx| {
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                gpui_kit::AppContext::new(cx, |_| gpui_kit::Empty)
+            })
+        });
+        let (other, _) = cx.foreground_executor().block_test(opening).unwrap();
+        let recorded = |cx: &mut VisualTestContext| {
+            settings.read_with(cx, |s, _| s.keymap.capture.as_ref().unwrap().keys.is_some())
+        };
+        VisualTestContext::from_window(other, &cx).simulate_keystrokes("f7");
+        assert!(!recorded(&mut cx), "typed in the other window");
+        cx.simulate_keystrokes("f7");
+        assert!(recorded(&mut cx));
+    }
+
     #[gpui::test]
     fn floating_terminal_keys_do_not_change_a_pending_shortcut(cx: &mut TestAppContext) {
         use crate::features::workspace::{isolated_with_shell, settings_capture_window};
