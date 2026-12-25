@@ -3292,11 +3292,11 @@ exec /bin/cat >/dev/null
     }
 
     /// A board of `session` in a window of its own, in front.
-    fn surface_window(
+    pub(in crate::features::workspace) fn surface_window(
         wcx: &mut gpui_kit::VisualTestContext,
         session: &gpui_kit::Entity<crate::features::session::SessionView>,
     ) -> gpui_kit::VisualTestContext {
-        let main = wcx.update(|window, _| window.window_handle());
+        let before = wcx.windows();
         session.update_in(wcx, |view, window, cx| {
             view.show_surface(
                 serde_json::json!({"id": "plan", "version": 1, "kind": "kanban",
@@ -3310,21 +3310,209 @@ exec /bin/cat >/dev/null
         let tool = wcx.debug_bounds("genui-window").expect("the tool").center();
         wcx.simulate_click(tool, Default::default());
         wcx.run_until_parked();
-        let own = wcx.windows().into_iter().find(|window| *window != main);
+        let own = wcx
+            .windows()
+            .into_iter()
+            .find(|window| !before.contains(window));
         let mut own = gpui_kit::VisualTestContext::from_window(own.expect("its window"), wcx);
         in_front(&mut own);
         own
     }
 
-    fn in_front(cx: &mut gpui_kit::VisualTestContext) {
+    pub(in crate::features::workspace) fn in_front(cx: &mut gpui_kit::VisualTestContext) {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
     }
 
-    fn click_in(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+    pub(in crate::features::workspace) fn click_in(
+        cx: &mut gpui_kit::VisualTestContext,
+        selector: &'static str,
+    ) {
         let at = cx.debug_bounds(selector).expect(selector).center();
         cx.simulate_click(at, Default::default());
         cx.run_until_parked();
+    }
+
+    /// What the field with the keyboard holds.
+    pub(in crate::features::workspace) fn typed(
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<String> {
+        use gpui_kit::component::WindowExt as _;
+
+        cx.update(|window, cx| window.focused_input(cx).map(|it| it.value(cx).to_string()))
+    }
+
+    /// Ask, from a surface's window, over a screen of the main one: with
+    /// `text` typed where the keyboard is, the screen stays with it and the
+    /// question waits in the composer; with nothing typed it goes.
+    fn asks_over(
+        cx: &mut TestAppContext,
+        text: &str,
+        open: impl Fn(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>),
+        reach: impl Fn(&gpui_kit::Entity<Workspace>, &mut gpui_kit::VisualTestContext),
+    ) {
+        let (workspace, mut wcx, session, _) = agent_window(cx);
+        let mut own = surface_window(&mut wcx, &session);
+        click_in(&mut own, "genui-card-one");
+        let shown = |wcx: &gpui_kit::VisualTestContext| {
+            workspace.read_with(wcx, |ws, _| ws.overlay.is_some())
+        };
+        wcx.update(|window, cx| workspace.update(cx, |ws, cx| open(ws, window, cx)));
+        reach(&workspace, &mut wcx);
+        assert!(shown(&wcx));
+        in_front(&mut own);
+        click_in(&mut own, "genui-card-ask");
+        // One Ask may only cancel the empty field (the profiles' name).
+        if shown(&wcx) {
+            in_front(&mut own);
+            click_in(&mut own, "genui-card-ask");
+        }
+        assert!(!shown(&wcx), "nothing was typed in it");
+
+        wcx.update(|window, cx| workspace.update(cx, |ws, cx| open(ws, window, cx)));
+        reach(&workspace, &mut wcx);
+        wcx.simulate_input(text);
+        let kept = typed(&mut wcx).expect("a field");
+        assert!(kept.contains(text), "{kept}");
+        let composer = session.read_with(&wcx, |view, _| view.composer());
+        composer.update_in(&mut wcx, |state, window, cx| {
+            state.set_value("", window, cx)
+        });
+        in_front(&mut own);
+        click_in(&mut own, "genui-card-ask");
+        assert!(shown(&wcx), "it went with what was typed");
+        assert_eq!(typed(&mut wcx), Some(kept));
+        assert!(composer.read_with(&wcx, |state, _| state.value().contains("“One”")));
+    }
+
+    /// A bug report being written isn't thrown away for it.
+    #[gpui::test]
+    fn asking_from_a_surface_window_keeps_a_bug_report(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::features::settings::InertSettingsProbes));
+        asks_over(
+            cx,
+            "It breaks",
+            |ws, window, cx| ws.open_bug_report("", window, cx),
+            |_, wcx| wcx.run_until_parked(),
+        );
+    }
+
+    /// Nor is any other field of Configuration typed into and not saved; its
+    /// searches hold nothing to lose.
+    #[gpui::test]
+    fn asking_from_a_surface_window_keeps_configurations_fields(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::features::settings::InertSettingsProbes));
+        let (workspace, mut wcx, session, _) = agent_window(cx);
+        let mut own = surface_window(&mut wcx, &session);
+        click_in(&mut own, "genui-card-one");
+        let dir = crate::TestDir::new();
+        wcx.update(|_, cx| {
+            let (settings, data) = (dir.0.join("settings.json"), dir.0.join("remote"));
+            crate::features::remote::load(Some(settings), Some(data), false, cx)
+        });
+        for (name, stays) in [
+            ("package", true),
+            ("theme link", true),
+            ("command", true),
+            ("port", true),
+            ("machine", true),
+            ("ntfy address", true),
+            ("ntfy token", true),
+            ("search", false),
+            ("shortcut search", false),
+        ] {
+            wcx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+            let field = workspace.update(&mut wcx, |ws, cx| {
+                let Some((super::super::Overlay::Settings(view), _)) = &ws.overlay else {
+                    panic!("no settings view")
+                };
+                view.update(cx, |view, _| view.field(name))
+            });
+            field.update_in(&mut wcx, |state, window, cx| state.insert("x", window, cx));
+            in_front(&mut own);
+            click_in(&mut own, "genui-card-ask");
+            assert_eq!(
+                workspace.read_with(&wcx, |ws, _| ws.overlay.is_some()),
+                stays,
+                "{name}"
+            );
+            if stays {
+                assert!(field.read_with(&wcx, |state, _| state.value().contains('x')));
+                // Its own way out is as it was.
+                wcx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.on_close_overlay(&super::super::CloseOverlay, window, cx)
+                    })
+                });
+                assert!(workspace.read_with(&wcx, |ws, _| ws.overlay.is_none()));
+            }
+        }
+    }
+
+    /// Nor the name of a document about to be written.
+    #[gpui::test]
+    fn asking_from_a_surface_window_keeps_a_documents_name(cx: &mut TestAppContext) {
+        let skill = crate::TestDir::new();
+        asks_over(
+            cx,
+            "Use SQLite",
+            |ws, window, cx| ws.open_docs(window, cx),
+            |workspace, wcx| {
+                workspace.update(wcx, |ws, cx| {
+                    let Some((super::super::Overlay::Docs(view), _)) = &ws.overlay else {
+                        panic!("no docs view")
+                    };
+                    view.update(cx, |view, cx| view.set_skill_dir(Some(skill.0.clone()), cx))
+                });
+                wcx.run_until_parked();
+                click_in(wcx, "docs-ask-decision");
+            },
+        );
+    }
+
+    /// Nor a workspace's new name, in the palette; its search isn't one.
+    #[gpui::test]
+    fn asking_from_a_surface_window_keeps_a_workspaces_name(cx: &mut TestAppContext) {
+        use super::super::Category;
+
+        let renaming = std::cell::Cell::new(false);
+        asks_over(
+            cx,
+            "Backend",
+            |ws, window, cx| ws.open_palette(Category::Workspaces, window, cx),
+            |_, wcx| {
+                wcx.run_until_parked();
+                if renaming.replace(true) {
+                    click_in(wcx, "ws-rename-0");
+                } else {
+                    wcx.simulate_input("A");
+                }
+            },
+        );
+    }
+
+    /// Nor a profile's name; the question about unsaved edits is another test.
+    #[gpui::test]
+    fn asking_from_a_surface_window_keeps_a_profiles_name(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::asking_from_a_surface_window_keeps_a_profiles_name",
+        ) {
+            return;
+        }
+        asks_over(
+            cx,
+            "cheap",
+            |ws, window, cx| ws.open_profiles(window, cx),
+            |workspace, wcx| {
+                workspace.update_in(wcx, |ws, window, cx| {
+                    let Some((super::super::Overlay::Profiles(view), _)) = &ws.overlay else {
+                        panic!("no profiles view")
+                    };
+                    view.update(cx, |view, cx| view.press_new(window, cx))
+                });
+                wcx.run_until_parked();
+            },
+        );
     }
 
     /// Asked from a surface's window, the answer is in sight: the screen, the

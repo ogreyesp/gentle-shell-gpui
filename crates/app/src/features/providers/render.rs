@@ -85,6 +85,12 @@ impl ProvidersView {
     pub(crate) fn machine_refusal(&self) -> Option<&str> {
         self.machine.as_ref()?.1.as_deref()
     }
+
+    /// The field a sign-in's question is answered in.
+    #[cfg(test)]
+    pub(crate) fn answer_field(&self) -> Entity<gpui_kit::component::input::InputState> {
+        self.active_input().clone()
+    }
 }
 
 impl Render for ProvidersView {

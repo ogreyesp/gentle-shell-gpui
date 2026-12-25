@@ -177,6 +177,10 @@ impl ProvidersView {
                     .when(self.mode != Mode::Logout && provider.oauth.is_some(), |d| {
                         d.child(
                             ActionButton::new(SharedString::from(format!("oauth-{}", provider.id)))
+                                .debug_selector({
+                                    let id = provider.id.clone();
+                                    move || format!("oauth-{id}")
+                                })
                                 .small()
                                 .icon(Icon::new(IconName::LogIn))
                                 .label(language::text(cx, "providers.sign_in"))

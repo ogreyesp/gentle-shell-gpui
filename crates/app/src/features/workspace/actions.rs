@@ -810,6 +810,20 @@ impl Workspace {
         }
     }
 
+    /// Whether the open screen holds text typed and not sent or saved, or a
+    /// sign-in under way. A search isn't something written, and Sessions
+    /// saves a name being typed as its field loses the keyboard.
+    pub(super) fn half_written(&self, cx: &App) -> bool {
+        match self.overlay.as_ref().map(|(screen, _)| screen) {
+            Some(Overlay::Settings(view)) => view.read(cx).half_written(cx),
+            Some(Overlay::Providers(view)) => view.read(cx).signing_in(),
+            Some(Overlay::Profiles(view)) => view.read(cx).half_written(cx),
+            Some(Overlay::Docs(view)) => view.read(cx).half_written(cx),
+            Some(Overlay::Palette(view)) => view.read(cx).half_written(cx),
+            _ => false,
+        }
+    }
+
     /// An Esc pressed while a screen is open belongs to the screen, whichever
     /// part of it handles it (the workspace's CloseOverlay, the palette's or
     /// the explorer's own keys): when it closed the screen, as the focused
