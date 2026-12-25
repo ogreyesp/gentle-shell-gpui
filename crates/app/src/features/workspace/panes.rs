@@ -337,6 +337,8 @@ impl Workspace {
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
             SessionEvent::Reveal => self.reveal_pane(id, window, cx),
             SessionEvent::ComeForward => self.uncover_pane(id, window, cx),
+            SessionEvent::SurfacePane(view) => self.show_surface_pane(id, view, window, cx),
+            SessionEvent::SurfacesChanged => self.fill_surface_panes(cx),
             SessionEvent::NewInWorkspace => {
                 let root = self
                     .spaces
@@ -438,7 +440,7 @@ impl Workspace {
             PaneKind::History => factories.history,
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
-            PaneKind::Agent | PaneKind::Browser => None,
+            PaneKind::Agent | PaneKind::Surface | PaneKind::Browser => None,
         };
         let Some(factory) = factory else {
             window.push_notification(
@@ -849,7 +851,8 @@ impl Workspace {
             // Register the pane before starting its backend. Activation
             // starts shown agents after the new tab has been inserted.
             PaneKind::Agent => Some(self.new_agent_pane(target, prompt, resume, false, window, cx)),
-            PaneKind::Browser => None, // Only an existing stage can become a browser pane.
+            // Only an existing stage or surface can become one.
+            PaneKind::Browser | PaneKind::Surface => None,
             PaneKind::Terminal
             | PaneKind::File
             | PaneKind::History
@@ -904,14 +907,12 @@ impl Workspace {
         };
         let id = match saved.kind {
             PaneKind::Browser => return None,
+            PaneKind::Surface => return self.restore_surface_pane(saved, window, cx),
             PaneKind::Agent => {
-                let resume = saved.session.clone().filter(|path| {
-                    // WSL reports a distro path, not a path Windows can check.
-                    matches!(
-                        crate::features::backend::for_tab(&saved.cwd),
-                        gentle_core::backend::Backend::Wsl { .. }
-                    ) || path.exists()
-                });
+                let resume = saved
+                    .session
+                    .clone()
+                    .filter(|path| may_resume(path, &saved.cwd));
                 // Started once its tab is shown (see `start_shown`).
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
@@ -1106,7 +1107,10 @@ impl Workspace {
             // An agent waiting on a question hands the keyboard to it.
             match &pane.session {
                 Some(session) => session.read(cx).keyboard_target(cx).focus(window, cx),
-                None => pane.item.focus.focus(window, cx),
+                None => match pane.surface_view() {
+                    Some(surface) => surface.read(cx).keyboard(cx).focus(window, cx),
+                    None => pane.item.focus.focus(window, cx),
+                },
             }
         } else {
             self.focus.focus(window, cx);
@@ -1262,11 +1266,11 @@ impl Workspace {
                 {
                     return;
                 }
-                // Browser pages aren't created by duplicating an existing stage.
-                let kind = if pane.item.kind == PaneKind::Browser {
-                    PaneKind::Agent
-                } else {
-                    pane.item.kind
+                // Neither a browser page nor a surface is created by
+                // duplicating an existing one.
+                let kind = match pane.item.kind {
+                    PaneKind::Browser | PaneKind::Surface => PaneKind::Agent,
+                    kind => kind,
                 };
                 let target = match (kind, &pane.path) {
                     (PaneKind::File, Some(path)) => path.clone(),
@@ -1883,6 +1887,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // One that can't be brought back just goes: there is nothing to undo.
+        if let Some(surface) = self.surface_pane(pane)
+            && self.saved_pane(pane, cx).is_none()
+        {
+            surface.update(cx, |surface, cx| surface.leave(cx));
+            self.take_pane_out(pane, window, cx);
+            return;
+        }
         let space = self.current;
         let Some(index) = self
             .space()
@@ -2170,6 +2182,15 @@ impl Workspace {
             cx.notify();
         }
     }
+}
+
+/// Whether an agent in `cwd` can resume the conversation `file`.
+pub(super) fn may_resume(file: &Path, cwd: &Path) -> bool {
+    // WSL reports a distro path, not a path Windows can check.
+    matches!(
+        crate::features::backend::for_tab(cwd),
+        gentle_core::backend::Backend::Wsl { .. }
+    ) || file.exists()
 }
 
 /// The agents of a tab closed before it was built, never attached, end in
@@ -2617,6 +2638,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    surface: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2880,6 +2902,7 @@ mod tests {
             session: Some(conversation),
             title: Some("Saved conversation".into()),
             served: None,
+            surface: None,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2906,6 +2929,7 @@ mod tests {
             path: None,
             session: Some(conversation),
             served: None,
+            surface: None,
             title: None,
         };
         let space = Space::new("shop".into(), root.clone());

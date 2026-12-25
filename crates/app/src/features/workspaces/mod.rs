@@ -42,6 +42,21 @@ pub struct SavedPane {
     /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
+    /// The surface a surface pane shows, of the conversation `session`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_none"
+    )]
+    pub surface: Option<String>,
+}
+
+impl SavedPane {
+    /// The conversation it has, which a surface's pane only points at.
+    pub fn conversation(&self) -> Option<&PathBuf> {
+        let own = self.kind != PaneKind::Surface;
+        self.session.as_ref().filter(|_| own)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

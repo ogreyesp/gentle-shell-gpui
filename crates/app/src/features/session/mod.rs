@@ -158,6 +158,11 @@ pub enum SessionEvent {
     /// A surface in its own window asked for something shown here: as
     /// [`Self::Reveal`], with nothing over it.
     ComeForward,
+    /// A surface of this tab goes to this new pane: beside the tab's.
+    SurfacePane(Entity<crate::features::genui::SurfacePane>),
+    /// A pane that waits for a surface may find it in this tab now
+    /// ([`SessionView::fill_surface_pane`]).
+    SurfacesChanged,
 }
 
 /// What the window reads from a tab, to emit [`SessionEvent::ChromeChanged`]
@@ -840,6 +845,12 @@ impl SessionView {
         let _ = crate::features::remote::close_session(&at.machine, &at.session, undo, cx);
     }
 
+    /// The tab is being closed: its surfaces' windows go, and their panes
+    /// wait for the conversation.
+    pub fn leave_surfaces(&mut self, cx: &mut App) {
+        self.genui.close_windows(cx);
+    }
+
     /// Follow the server session `served` when it still runs there, on the
     /// first start of a tab restored from the saved workspace.
     pub fn follow_served(&mut self, served: Option<String>) {
@@ -1068,6 +1079,54 @@ impl SessionView {
             });
         self.transcript.touch_all();
         self.handle_batch([], window, cx);
+    }
+
+    /// The agent plans `titles`, all pending.
+    #[cfg(test)]
+    pub(crate) fn plan_tasks(&mut self, titles: &[&str], cx: &mut Context<Self>) {
+        let task = |title: &&str| gentle_core::tools::TodoTask {
+            title: title.to_string(),
+            status: "pending".into(),
+            note: None,
+        };
+        self.apply_todo(titles.iter().map(task).collect(), cx);
+        cx.notify();
+    }
+
+    /// The conversation is saved in `file` from now on.
+    #[cfg(test)]
+    pub(crate) fn saved_in(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.session_file = file;
+        self.sync_chrome(cx);
+        self.sync_view(cx);
+    }
+
+    /// Load the conversation saved in `file`, as a start does before its
+    /// backend answers.
+    #[cfg(test)]
+    pub(crate) fn load_saved(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        self.preload_session(file, cx);
+    }
+
+    /// The tab turns to another conversation, saved in `file`.
+    #[cfg(test)]
+    pub(crate) fn turn_to(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.conversation += 1;
+        self.reset_conversation();
+        self.saved_in(file, cx);
+        cx.notify();
+    }
+
+    /// The agent works, until told otherwise.
+    #[cfg(test)]
+    pub(crate) fn run_a_turn(&mut self, cx: &mut Context<Self>) {
+        self.transcript.running = true;
+        self.sync_chrome(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn surface_panel(&self, id: &str) -> Entity<crate::features::genui::PanelView> {
+        self.genui.panel(id).expect(id).clone()
     }
 
     /// The surface `id` asks for a page.

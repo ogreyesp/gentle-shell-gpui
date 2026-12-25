@@ -67,6 +67,9 @@ pub enum PaneKind {
     Canvas,
     /// Gentle Tower ([`crate::features::tower::TowerView`]).
     Tower,
+    /// A conversation's generative UI surface, away from it
+    /// ([`crate::features::genui::SurfacePane`]).
+    Surface,
     /// A live browser stage; never part of a saved workspace.
     #[serde(skip)]
     Browser,
@@ -81,6 +84,7 @@ impl PaneKind {
             PaneKind::History => IconName::GitGraph,
             PaneKind::Canvas => IconName::PenTool,
             PaneKind::Tower => IconName::Building2,
+            PaneKind::Surface => IconName::Shapes,
             PaneKind::Browser => IconName::Globe,
         }
     }

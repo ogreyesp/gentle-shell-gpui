@@ -264,6 +264,20 @@ impl Workspace {
 
     pub(super) fn saved_pane(&self, id: PaneId, cx: &App) -> Option<SavedPane> {
         let pane = self.panes.get(&id)?;
+        if let Some(view) = pane.surface_view() {
+            let view = view.read(cx);
+            // Another machine's, or with no file yet: it couldn't be found.
+            let session = Some(view.file()?.clone());
+            return Some(SavedPane {
+                kind: pane.item.kind,
+                cwd: pane.cwd.clone(),
+                path: None,
+                session,
+                title: Some(view.own_title(cx)).filter(|title| !title.is_empty()),
+                served: None,
+                surface: Some(view.id().to_string()),
+            });
+        }
         // A browser stage lives only here; a relay shell is the relay's
         // to keep, and another machine's diff that machine's to read. None
         // becomes a saved pane (including close/undo).
@@ -301,6 +315,7 @@ impl Workspace {
                 .session
                 .as_ref()
                 .and_then(|session| session.read(cx).served().map(str::to_string)),
+            surface: None,
         })
     }
 
@@ -483,6 +498,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            surface: None,
         }
     }
 

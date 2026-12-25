@@ -41,8 +41,11 @@ pub enum DiagramEvent {
     OpenWeb(String),
     /// Pin the surface to the conversation's side panel (`false`: unpin).
     Pin(bool),
-    /// Take the surface to a window of its own (`false`: bring it back).
+    /// Take the surface to a window of its own (`false`: bring it back,
+    /// from there or from its pane).
     Apart(bool),
+    /// Take the surface to a pane of the workspace.
+    Pane,
     /// Run this `/gentle-ui:event …` request (not an edit: no `sent` or
     /// outcome for the view), e.g. "add this to the docs".
     Request(String),

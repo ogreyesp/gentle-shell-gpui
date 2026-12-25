@@ -73,6 +73,7 @@ mod sidebar_motion;
 pub mod sidebars;
 mod spaces;
 mod stages;
+mod surface_pane;
 pub(crate) mod tab_order;
 mod tab_panel;
 mod tabs;

@@ -3498,6 +3498,7 @@ mod tests {
                     session: None,
                     title: Some(served.into()),
                     served: Some(served.into()),
+                    surface: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4259,6 +4260,7 @@ mod tests {
                     session: None,
                     title: Some("held".into()),
                     served: Some("held".into()),
+                    surface: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4965,6 +4967,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    surface: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5361,6 +5364,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    surface: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5469,6 +5473,7 @@ mod tests {
                 session: None,
                 title: Some("here".into()),
                 served: None,
+                surface: None,
             })
         };
         let mut space = Space::new("app".into(), root.clone());
@@ -5773,6 +5778,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    surface: None,
                 }),
                 pinned: false,
                 focused: 0,

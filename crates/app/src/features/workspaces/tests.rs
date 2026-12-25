@@ -16,6 +16,7 @@ fn sample() -> SavedState {
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
         title: None,
         served: None,
+        surface: None,
     };
     let terminal = SavedPane {
         kind: PaneKind::Terminal,
@@ -24,6 +25,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        surface: None,
     };
     let file = SavedPane {
         kind: PaneKind::File,
@@ -32,6 +34,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        surface: None,
     };
     SavedState {
         version: VERSION,
@@ -565,4 +568,42 @@ fn tab_stamps_round_trip_and_are_optional() {
     let back: SavedState = serde_json::from_value(json).unwrap();
     assert_eq!(back.workspaces, state.workspaces);
     assert!(back.workspaces[1].tabs[0].stamps.is_unset());
+}
+
+/// A surface's pane keeps its conversation and its id; every other pane is
+/// written as it was before there were any, and a damaged id loses only that
+/// pane.
+#[test]
+fn a_surface_pane_is_saved_with_its_conversation() {
+    let mut state = sample();
+    let before = serde_json::to_string(&state).unwrap();
+    assert!(!before.contains("surface"));
+    let agent = serde_json::to_string(&state.workspaces[0].tabs[0].layout).unwrap();
+    assert_eq!(
+        agent,
+        r#"{"leaf":{"kind":"agent","cwd":"/tmp/project","session":"/tmp/sessions/a.jsonl"}}"#
+    );
+    let surface = SavedPane {
+        kind: PaneKind::Surface,
+        cwd: PathBuf::from("/tmp/project"),
+        path: None,
+        session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
+        title: Some("Plan".into()),
+        served: None,
+        surface: Some("plan".into()),
+    };
+    let leaf = PaneTree::Leaf(surface.clone());
+    assert_eq!(
+        serde_json::to_string(&leaf).unwrap(),
+        r#"{"leaf":{"kind":"surface","cwd":"/tmp/project","session":"/tmp/sessions/a.jsonl","title":"Plan","surface":"plan"}}"#
+    );
+    let layout = &mut state.workspaces[0].tabs[0].layout;
+    let first = layout.leaves()[0].clone();
+    layout.split(&first, surface, SplitAxis::Horizontal);
+    let text = serde_json::to_string(&state).unwrap();
+    assert_eq!(serde_json::from_str::<SavedState>(&text).unwrap(), state);
+    let damaged = text.replace(r#""surface":"plan""#, r#""surface":7"#);
+    let read: SavedState = serde_json::from_str(&damaged).unwrap();
+    let leaves = read.workspaces[0].tabs[0].layout.leaves();
+    assert_eq!((leaves.len(), leaves[1].surface.clone()), (2, None));
 }
