@@ -298,6 +298,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             ..State::default()
         }),
         assignment_writes: Mutex::default(),
+        resuming: Mutex::default(),
         counter: AtomicU64::new(0),
         pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
         tailnet: Mutex::new(Tailnet {
@@ -484,6 +485,10 @@ struct Server {
     /// Serialize assignment and reply writes and consistent reply reads without session state.
     /// It holds the assignments whose launch is in flight, by their reserved session id.
     assignment_writes: Mutex<HashMap<String, String>>,
+    /// Held by an `open` with a file from looking for the session that runs
+    /// it until its own is listed ([`Self::open`]), so two at once start one
+    /// agent. Taken before any session's wake lock.
+    resuming: Mutex<()>,
     /// Numbers clients and attachments; sessions have saved ids.
     counter: AtomicU64,
     /// Its pairing host, for devices that pair with a code.
@@ -704,6 +709,11 @@ struct Session {
     /// Its conversation file, as `get_state` last said: what a restart
     /// resumes.
     session_file: Option<String>,
+    /// The folder and launch asked for by an `open` that was given it as it
+    /// ran: what its next start takes ([`Server::kept_running`]).
+    next_start: Option<(PathBuf, Option<Launch>)>,
+    /// The clients an `open` gave it to that haven't attached yet.
+    awaited: Vec<u64>,
     /// Brought back after a restart, and no run since.
     restored: bool,
     /// Its title is the name its agent gave it, which a prompt never
@@ -773,6 +783,23 @@ impl Session {
         }
     }
 
+    /// Whether its agent may still be starting: it hasn't said its file, and
+    /// isn't waited for.
+    fn starting(&self) -> bool {
+        self.work.file_said.is_none() && self.awake_since.elapsed() <= FILE_DEADLINE
+    }
+
+    /// Whether `session_file` is the conversation it runs, without asking its
+    /// agent: asleep, still on the file it was started with, or said since
+    /// the last command a client gave it, any of which may move it on.
+    fn knows_file(&mut self) -> bool {
+        self.sync_work();
+        let work = &self.work;
+        !self.awake()
+            || work.pending.is_empty()
+                && (work.commanded < work.file_said || work.commanded.is_none() && self.starting())
+    }
+
     fn idle_past(&self, seconds: u64) -> bool {
         seconds != 0
             && self.awake()
@@ -812,6 +839,10 @@ impl Session {
 struct Work {
     records: Option<async_channel::Receiver<Value>>,
     pending: HashMap<String, Instant>,
+    /// When a client's command was last written or answered, and when its
+    /// agent was asked for the conversation file it last said.
+    commanded: Option<Instant>,
+    file_said: Option<Instant>,
     probe_delay: u8,
     probe_skips: u8,
 }
@@ -828,6 +859,7 @@ impl Work {
 
     fn relay(&mut self, process: &PiProcess, command: Value) -> anyhow::Result<String> {
         let id = process.relay(command)?;
+        self.commanded = Some(Instant::now());
         self.pending.insert(id.clone(), Instant::now());
         Ok(id)
     }
@@ -847,9 +879,14 @@ impl Work {
                 // The tap synthesizes these for answers and expiry. The
                 // server already records those at the source.
                 Some("extension_ui_response") => false,
-                Some("response") => record["id"]
-                    .as_str()
-                    .is_some_and(|id| self.pending.remove(id).is_some()),
+                Some("response") => {
+                    let id = record["id"].as_str();
+                    let ours = id.is_some_and(|id| self.pending.remove(id).is_some());
+                    if ours {
+                        self.commanded = Some(Instant::now());
+                    }
+                    ours
+                }
                 Some("extension_ui_request")
                     if record["widgetKey"] == pi_rpc::desktop_rpc::WIDGET_KEY =>
                 {
@@ -1068,6 +1105,8 @@ struct AgentState {
     file: Option<String>,
     name: Option<String>,
     busy: bool,
+    /// Messages wait in its queue.
+    queued: bool,
 }
 
 /// What starting a session's agent takes.
@@ -1176,6 +1215,12 @@ impl State {
         self.clients
             .iter_mut()
             .find(|client| client.number == number)
+    }
+
+    /// Whether a client is attached to `session`.
+    fn followed(&self, session: &str) -> bool {
+        let mut attached = self.clients.iter().flat_map(|client| &client.attached);
+        attached.any(|attachment| attachment.session == session)
     }
 
     fn attachment(&mut self, number: u64, session: &str) -> Option<&Attachment> {
@@ -1338,14 +1383,20 @@ impl State {
             .sessions
             .iter()
             .filter(|s| s.closed.is_none())
-            .map(|s| Saved {
-                id: s.id.clone(),
-                title: s.title.clone(),
-                cwd: s.cwd.display().to_string(),
-                session_file: s.session_file.clone(),
-                launch: s.launch.clone(),
-                bot_id: s.bot_id.clone(),
-                hibernated: !s.awake(),
+            .map(|s| {
+                let (cwd, launch) = match &s.next_start {
+                    Some((cwd, launch)) => (cwd, launch),
+                    None => (&s.cwd, &s.launch),
+                };
+                Saved {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    cwd: cwd.display().to_string(),
+                    session_file: s.session_file.clone(),
+                    launch: launch.clone(),
+                    bot_id: s.bot_id.clone(),
+                    hibernated: !s.awake(),
+                }
             })
             .chain(self.parked_bots.iter().map(|(saved, _)| saved.clone()))
             .collect();
@@ -1492,6 +1543,8 @@ impl Server {
             last_activity: None,
             work: Work::default(),
             session_file: resume,
+            next_start: None,
+            awaited: Vec::new(),
             // Nothing of it was interrupted: it was asleep.
             restored: false,
             named: false,
@@ -1517,8 +1570,22 @@ impl Server {
             });
     }
 
+    /// A client left session `id`: with nobody following it, its agent is
+    /// asked now when a command may have moved it on, so an `open` by its
+    /// file later doesn't have to.
+    fn remember_left(self: &Arc<Self>, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let followed = state.followed(id);
+        let unsure = state.session(id).is_some_and(|found| !found.knows_file());
+        drop(state);
+        if unsure && !followed {
+            self.remember_file_later(id);
+        }
+    }
+
     /// [`Self::remember_file_later`], waiting for the answer here.
     fn remember_file(&self, id: &str) {
+        let asked = Instant::now();
         let Some(AgentState { file, name, .. }) = self.read_agent_state(id) else {
             return;
         };
@@ -1526,6 +1593,7 @@ impl Server {
         let Some(session) = state.session(id) else {
             return;
         };
+        session.work.file_said = Some(asked);
         let renamed = name.is_some_and(|name| session.rename(&name));
         if file.is_some() && session.session_file != file {
             session.session_file = file;
@@ -1558,6 +1626,7 @@ impl Server {
                 file: response.data["sessionFile"].as_str().map(str::to_string),
                 name: response.data["sessionName"].as_str().map(str::to_string),
                 busy: response.data["isStreaming"] == true || response.data["isCompacting"] == true,
+                queued: response.data["pendingMessageCount"].as_u64() > Some(0),
             }),
             Err(error) => {
                 eprintln!("session {id}: could not read its conversation file: {error:#}");
@@ -1805,11 +1874,18 @@ impl Server {
         }
         // Its sign-in helpers stop with it.
         self.logins.detach(number);
-        self.state
-            .lock()
-            .unwrap()
-            .clients
-            .retain(|client| client.number != number);
+        let left = {
+            let mut state = self.state.lock().unwrap();
+            let left = state.client(number).map(|client| {
+                let attached = client.attached.iter();
+                attached.map(|a| a.session.clone()).collect::<Vec<_>>()
+            });
+            state.clients.retain(|client| client.number != number);
+            left.unwrap_or_default()
+        };
+        for session in &left {
+            self.remember_left(session);
+        }
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -2549,7 +2625,7 @@ impl Server {
                 resume,
             } => {
                 choose(&launch, &resume)?;
-                let session = self.open(&cwd, launch, resume)?;
+                let session = self.open(number, &cwd, launch, resume)?;
                 Ok(Some(wire::opened(&id, &session)))
             }
             DeviceMessage::Restart {
@@ -2611,6 +2687,7 @@ impl Server {
                     // none and is unlisted then.
                     let (pending, cancelled) = mpsc::channel();
                     if let Some(found) = state.session(&session) {
+                        found.awaited.retain(|client| *client != number);
                         found.closed = Some(pending);
                     }
                     state.persist(&self.saved_path());
@@ -3514,7 +3591,9 @@ impl Server {
         // is never slept on, since resuming a stale one would bring back the
         // wrong conversation.
         let probe_started = Instant::now();
-        let AgentState { file, name, busy } = match self.read_agent_state(id) {
+        let AgentState {
+            file, name, busy, ..
+        } = match self.read_agent_state(id) {
             Some(remembered) => remembered,
             None => {
                 // The RPC helper reports errors without a typed timeout;
@@ -3552,6 +3631,9 @@ impl Server {
                 if file.is_some() {
                     session.session_file = file;
                 }
+                if let Some((cwd, launch)) = session.next_start.take() {
+                    (session.cwd, session.launch) = (cwd, launch);
+                }
             }
             // Everyone that follows it keeps following: its forwarder parks
             // until a wake starts the agent again.
@@ -3582,14 +3664,8 @@ impl Server {
             return Ok(());
         };
         eprintln!("session {id}: hibernated");
-        process.shutdown(STOP_GRACE);
         // Before a wake may start another agent on the same conversation.
-        for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
-            if process.ended() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        end(&process);
         Ok(())
     }
 
@@ -3650,15 +3726,26 @@ impl Server {
         self.drop_uploads(id);
     }
 
-    /// Start an agent in `cwd` (`~` is this account's home), by `launch`
-    /// when given, resuming `resume`; list it and save it.
+    /// Start an agent for client `number` in `cwd` (`~` is this account's
+    /// home), by `launch` when given, resuming `resume`; list and save it.
+    /// A session nobody follows that runs `resume` already is given instead
+    /// ([`Self::kept_running`]).
     fn open(
         self: &Arc<Self>,
+        number: u64,
         cwd: &str,
         launch: Option<Launch>,
         resume: Option<String>,
     ) -> Result<String, String> {
         let cwd = folder(cwd)?;
+        let asked = Instant::now();
+        let _resuming = resume.as_ref().map(|_| self.resuming.lock().unwrap());
+        if let Some(file) = &resume
+            && let Some(id) = self.kept_running(number, &cwd, launch.as_ref(), file, asked)
+        {
+            eprintln!("session {id}: opened again by its file");
+            return Ok(id);
+        }
         let title = folder_title(&cwd);
         let id = saved::new_id();
         eprintln!("session {id}: started in {}", cwd.display());
@@ -3671,7 +3758,160 @@ impl Server {
             resume,
             restored: false,
         })?;
+        if let Some(session) = self.state.lock().unwrap().session(&id) {
+            session.awaited.push(number);
+        }
         Ok(id)
+    }
+
+    /// The session no client follows that runs the conversation in `file`,
+    /// its close undone, for client `number` that `asked` to open it: one
+    /// closed with its window open, left in the background, asleep or just
+    /// started. In another folder or by another launch than `launch` (when
+    /// stated) it is given too while it works ([`Self::works`]) or waits for
+    /// the client it was given to, and starts next as asked; idle, it is
+    /// ended, so the caller's agent is the only one on the file, as one
+    /// already ending is waited for. A session that is followed, whose agent
+    /// failed, or a bot's is left alone. The caller holds `resuming`.
+    fn kept_running(
+        &self,
+        number: u64,
+        cwd: &Path,
+        launch: Option<&Launch>,
+        file: &str,
+        asked: Instant,
+    ) -> Option<String> {
+        // One started since `asked` is this same moment's: its client may
+        // have attached while this one waited.
+        let since = |session: &Session| session.awake_since > asked;
+        let kept: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            let clients = state.clients.iter().flat_map(|client| &client.attached);
+            let followed: Vec<String> = clients.map(|a| a.session.clone()).collect();
+            let kept = state.sessions.iter_mut().filter(|session| {
+                let free = since(session) || !followed.contains(&session.id);
+                session.bot_id.is_none() && (session.closing || free)
+            });
+            kept.map(|session| {
+                let known = !session.closing && session.knows_file();
+                let known = known.then(|| session.session_file.clone());
+                (session.id.clone(), session.wake.clone(), known)
+            })
+            .collect()
+        };
+        // Those that run it, and those the server can't tell about.
+        let maybe = kept.into_iter().filter(|(_, _, known)| match known {
+            Some(known) => known.as_deref().is_some_and(|known| same_file(known, file)),
+            None => true,
+        });
+        let maybe: Vec<_> = maybe.collect();
+        // Their wake locks until this is decided: none is attached to, put to
+        // sleep, woken or restarted meanwhile. Nothing else holds two.
+        let held = maybe.iter().map(|(id, gate, _)| (id, gate.lock().unwrap()));
+        let held: Vec<_> = held.collect();
+        // Asked all at once: one that doesn't answer costs its deadline once.
+        let running: Vec<_> = std::thread::scope(|scope| {
+            let asked = held.into_iter().map(|held| {
+                let id = held.0;
+                (held, scope.spawn(move || self.runs_file(id, file)))
+            });
+            let asked: Vec<_> = asked.collect();
+            let runs = |(held, runs): (_, std::thread::ScopedJoinHandle<bool>)| {
+                runs.join().unwrap_or(false).then_some(held)
+            };
+            asked.into_iter().filter_map(runs).collect()
+        });
+        for (id, _deciding) in running {
+            let (ending, as_asked, spared) = {
+                let mut state = self.state.lock().unwrap();
+                let followed = state.followed(id);
+                let clients: Vec<u64> = state.clients.iter().map(|c| c.number).collect();
+                let Some(session) = state.session(id) else {
+                    continue;
+                };
+                let given = since(session) || !followed;
+                if !session.closing && !(given && session.available()) {
+                    continue;
+                }
+                // Given or ended, its close is over: its window can't end now.
+                session.closed = None;
+                let as_asked = session.cwd == cwd
+                    && launch.is_none_or(|l| *l == session.launch.clone().unwrap_or_default());
+                let awaited = session.awaited.iter().any(|c| clients.contains(c));
+                let spared = as_asked || awaited || since(session);
+                (session.closing, as_asked, spared)
+            };
+            let give = !ending && (spared || self.works(id));
+            let mut state = self.state.lock().unwrap();
+            let Some(session) = state.session(id) else {
+                continue;
+            };
+            if give && session.available() {
+                session.awaited.push(number);
+                let launch = launch.or(session.launch.as_ref()).cloned();
+                if as_asked {
+                    session.next_start = None;
+                } else if session.awake() {
+                    session.next_start = Some((cwd.to_path_buf(), launch));
+                } else {
+                    (session.cwd, session.launch) = (cwd.to_path_buf(), launch);
+                }
+                state.persist(&self.saved_path());
+                state.announce();
+                return Some(id.clone());
+            }
+            session.closing = true;
+            let process = session.process.clone();
+            drop(state);
+            match process {
+                Some(process) => end(&process),
+                None => self.unlist(id),
+            }
+        }
+        None
+    }
+
+    /// Whether ending session `id`'s agent now could lose work: a run, a
+    /// question, background work or a client's command (a `!command` too)
+    /// under way, on the rule that lets it hibernate, or messages queued. One
+    /// that doesn't answer, or is still starting, may be working. The caller
+    /// holds its wake lock.
+    fn works(&self, id: &str) -> bool {
+        match self.state.lock().unwrap().session(id) {
+            Some(session) if session.awake() && session.starting() => return true,
+            Some(session) if session.awake() => {}
+            _ => return false,
+        }
+        let Some(now) = self.read_agent_state(id) else {
+            return true;
+        };
+        let mut state = self.state.lock().unwrap();
+        // However long ago: `may_hibernate` gives up on one after a while.
+        let commanded = state.session(id).is_some_and(|session| {
+            session.sync_work();
+            !session.work.pending.is_empty()
+        });
+        let hibernates = state.may_hibernate(&HashMap::new(), id, false);
+        now.busy || now.queued || commanded || hibernates.is_err()
+    }
+
+    /// Whether session `id` runs the conversation in `file` now. Its agent is
+    /// asked only when a client's command may have moved it on since it last
+    /// said, or it didn't say in time; one ending isn't. The caller holds its
+    /// wake lock.
+    fn runs_file(&self, id: &str, file: &str) -> bool {
+        let ask = {
+            let mut state = self.state.lock().unwrap();
+            let found = state.session(id);
+            found.is_some_and(|found| !found.closing && !found.knows_file())
+        };
+        if ask {
+            self.remember_file(id);
+        }
+        let mut state = self.state.lock().unwrap();
+        let now = state.session(id).and_then(|now| now.session_file.clone());
+        drop(state);
+        now.is_some_and(|now| same_file(&now, file))
     }
 
     fn assignment_run(
@@ -3975,6 +4215,8 @@ impl Server {
                 last_activity: None,
                 work,
                 session_file: start.resume,
+                next_start: None,
+                awaited: Vec::new(),
                 restored: start.restored,
                 named: false,
                 images: Images::default(),
@@ -4094,7 +4336,8 @@ impl Server {
             let launch = if bot.is_some() {
                 None
             } else {
-                launch.or_else(|| session.launch.clone())
+                let next = session.next_start.take();
+                launch.or_else(|| next.map_or_else(|| session.launch.clone(), |next| next.1))
             };
             let old = session.process.clone();
             let mut attached = Vec::new();
@@ -4114,13 +4357,7 @@ impl Server {
         };
         // The conversation file is written by one agent at a time.
         if let Some(old) = &old {
-            old.shutdown(STOP_GRACE);
-            for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
-                if old.ended() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            end(old);
         }
         let spawned = match bot {
             Some((spec, bot_id)) => self
@@ -4338,7 +4575,7 @@ impl Server {
     }
 
     /// Client `number` stops following `session`, which runs on.
-    fn detach(&self, number: u64, session: &str) -> Result<Option<Value>, String> {
+    fn detach(self: &Arc<Self>, number: u64, session: &str) -> Result<Option<Value>, String> {
         let mut state = self.state.lock().unwrap();
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         let at = client
@@ -4347,6 +4584,8 @@ impl Server {
             .position(|attachment| attachment.session == session)
             .ok_or(NOT_ATTACHED)?;
         client.attached.remove(at);
+        drop(state);
+        self.remember_left(session);
         Ok(Some(wire::detached(session, "the client detached")))
     }
 
@@ -4473,6 +4712,9 @@ impl Server {
             paging,
             forwarding: Some(Forwarding { gate, records }),
         });
+        if let Some(found) = state.session(&session) {
+            found.awaited.retain(|client| *client != number);
+        }
         // Attached again: a close waiting to stop it is undone.
         if let Some(found) = state.session(&session)
             && found.closed.take().is_some()
@@ -4561,6 +4803,24 @@ impl Server {
             End::Detached | End::Parked => {}
         }
     }
+}
+
+/// Stop `process` and wait until it ended, or its grace passed and it was
+/// killed: another agent may write its conversation file then.
+fn end(process: &PiProcess) {
+    process.shutdown(STOP_GRACE);
+    for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
+        if process.ended() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether two paths name one conversation file, however they are spelled,
+/// as the app compares them.
+fn same_file(a: &str, b: &str) -> bool {
+    a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// `cwd` as typed, `~` expanded, if it is a folder.
@@ -5248,6 +5508,7 @@ mod tests {
             _ownership: None,
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
+            resuming: Mutex::default(),
             counter: AtomicU64::default(),
             pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
             tailnet: Mutex::new(Tailnet {

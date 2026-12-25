@@ -37,9 +37,12 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `get_state` after it fail, and `slow-state` makes it answer two seconds
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
-/// can't be read in time. Each start appends
+/// can't be read in time. `moves-to` makes `tag` its conversation file, as
+/// `/new`, `/resume` or a fork do, saying nothing. In a folder with `queued`
+/// it says a message waits in its queue. Each start appends
 /// its pid and its arguments to `agents.pids` and `agents.args` in the
-/// server's state folder.
+/// server's state folder, and in a folder with `slow-stop` its end, a second
+/// after it is asked to stop, appends `ended` to `agents.args`.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -55,6 +58,10 @@ if [ -d "$GENTLE_SHELL_SERVER_DIR" ]; then
   printf '%s\n' "$*" >> "$GENTLE_SHELL_SERVER_DIR/agents.args"
 fi
 [ -f no-file ] || touch conversation.jsonl
+own=$PWD/conversation.jsonl
+if [ -f slow-stop ]; then
+  trap 'sleep 1; printf "ended\n" >> "$GENTLE_SHELL_SERVER_DIR/agents.args"; exit 0' TERM
+fi
 if [ -f log-sleep ]; then
   trap 'printf "healthy\n" >> ../project/state-probes; exit 0' TERM
 fi
@@ -98,6 +105,7 @@ while IFS= read -r line; do
       cat oversized
       printf '"}\n'
       continue ;;
+    *'"type":"moves-to"'*) own=$tag ;;
     *'"type":"no-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/no-state" ;;
     *'"type":"slow-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state" ;;
     *'"type":"get_state"'*)
@@ -111,18 +119,20 @@ while IFS= read -r line; do
       fi
       if [ -f "$GENTLE_SHELL_SERVER_DIR/slow-state" ]; then
         [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state-read"
-        ( sleep 2; printf '{"type":"response","id":"%s","command":"x","success":true,"data":{"isStreaming":false,"sessionFile":"%s/conversation.jsonl"}}\n' "$id" "$PWD" ) &
+        ( sleep 2; printf '{"type":"response","id":"%s","command":"x","success":true,"data":{"isStreaming":false,"sessionFile":"%s"}}\n' "$id" "$own" ) &
         continue
       fi
       if [ -f emit-activity ]; then
         printf '%s\n' '{"type":"message_update","message":{"role":"assistant","content":[]}}'
       fi
-      if [ -f no-file ]; then
+      if [ -f queued ]; then
+        data="{\"isStreaming\":false,\"pendingMessageCount\":1,\"sessionFile\":\"$own\"}"
+      elif [ -f no-file ]; then
         data='{"isStreaming":false}'
       elif [ -f agent-busy ] && IFS= read -r flag < agent-busy && [ -n "$flag" ]; then
-        data="{\"$flag\":true,\"sessionFile\":\"$PWD/conversation.jsonl\"}"
+        data="{\"$flag\":true,\"sessionFile\":\"$own\"}"
       else
-        data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/conversation.jsonl\"}"
+        data="{\"isStreaming\":false,\"sessionFile\":\"$own\"}"
       fi ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
@@ -6527,6 +6537,524 @@ fn a_close_with_undo_while_another_client_follows_only_detaches_the_closing_one(
     assert_eq!(next(&other, "response")["record"]["success"], true);
     // The closing client was let go of.
     assert_eq!(next(&closing, "detached")["session"], session.as_str());
+}
+
+/// Ask to open the conversation in `file` as a local tab does.
+fn open_file(client: &Connection, cwd: &Path, launch: &relay::Launch, file: &Path) {
+    let (cwd, file) = (cwd.to_str().unwrap(), file.to_str());
+    client
+        .send(&relay::open_with("file", cwd, launch, file))
+        .unwrap();
+}
+
+/// [`open_file`], and the session it answers.
+fn opened_file(client: &Connection, cwd: &Path, launch: &relay::Launch, file: &Path) -> String {
+    open_file(client, cwd, launch, file);
+    let opened = next(client, "opened");
+    opened["session"].as_str().unwrap().to_string()
+}
+
+/// A project with a conversation file, and a client.
+fn conversation_project(scratch: &Scratch) -> (Connection, PathBuf, PathBuf) {
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let file = project.join("conversation.jsonl");
+    std::fs::write(&file, "").unwrap();
+    (scratch.client(), project, file)
+}
+
+/// Attach, and its snapshot: its agent runs and noted its start.
+fn attached(client: &Connection, session: &str) -> Value {
+    client.send(&relay::attach(session)).unwrap();
+    next(client, "snapshot")
+}
+
+fn detached(client: &Connection, session: &str) {
+    client.send(&relay::detach(session)).unwrap();
+    next(client, "detached");
+}
+
+/// Another launch than the default one, seen in an agent's arguments.
+fn chosen_launch() -> relay::Launch {
+    relay::Launch {
+        env: vec![("GENTLE_UI_MODE".into(), "chosen".into())],
+        system_prompt: Some("/chosen.md".into()),
+        ..relay::Launch::default()
+    }
+}
+
+/// A command whose answer waits for `release-ack` in the agent's folder.
+fn unanswered() -> Value {
+    json!({"type": "prompt", "message": "late-continuation"})
+}
+
+/// Wait until none but the last agent started runs.
+fn only_the_last_runs(scratch: &Scratch) {
+    let pids = agent_pids(scratch);
+    let (last, before) = pids.split_last().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while before.iter().any(|pid| running(pid)) {
+        assert!(std::time::Instant::now() < deadline, "{pids:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(running(last), "{pids:?}");
+}
+
+#[test]
+fn a_closed_conversation_opened_by_its_file_is_the_agent_that_still_runs_it() {
+    let scratch = Scratch::new("onec");
+    let (client, project, file) = conversation_project(&scratch);
+    let launch = relay::Launch::default();
+    let session = opened_file(&client, &project, &launch, &file);
+    attached(&client, &session);
+    let ask = json!({"type": "ask", "tag": "q1"});
+    sent(&client, &session, "1", ask, "waiting");
+    client.send(&relay::close_undoable(&session, 2)).unwrap();
+    detached(&client, &session);
+
+    // Given as if just opened, before any attach: listed, not closed, saved.
+    assert_eq!(opened_file(&client, &project, &launch, &file), session);
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions")["sessions"].clone();
+    assert_eq!(listed[0]["id"], session.as_str());
+    assert!(listed[0].get("closed").is_none(), "{listed}");
+    assert!(saved_sessions(&scratch).contains(&session));
+    std::thread::sleep(Duration::from_millis(2_500));
+
+    // Past the window it closed with: its conversation and its question.
+    let snapshot = attached(&client, &session);
+    assert_eq!(
+        snapshot["messages"][0]["content"],
+        format!("resumed {}", file.display())
+    );
+    assert_eq!(snapshot["questions"][0]["id"], "q1");
+    assert_eq!(agents_started(&scratch).len(), 1);
+}
+
+#[test]
+fn a_background_or_sleeping_conversation_is_found_however_its_file_is_spelled() {
+    let scratch = Scratch::new("oneb");
+    let (client, project, file) = conversation_project(&scratch);
+    let launch = relay::Launch::default();
+    let session = opened_file(&client, &project, &launch, &file);
+    attached(&client, &session);
+    detached(&client, &session);
+
+    let link = scratch.0.join("link");
+    std::os::unix::fs::symlink(&project, &link).unwrap();
+    for spelled in [
+        link.join("conversation.jsonl"),
+        project.join("../project/conversation.jsonl"),
+    ] {
+        assert_eq!(opened_file(&client, &link, &launch, &spelled), session);
+    }
+    // One that states no launch takes the agent as it is.
+    let open = json!({"type": "open", "id": "o", "cwd": project, "resume": file});
+    client.send(&open).unwrap();
+    assert_eq!(next(&client, "opened")["session"], session.as_str());
+
+    waiting_for_its_file(&scratch);
+    hibernated(&client, &session);
+    assert_eq!(opened_file(&client, &project, &launch, &file), session);
+    assert_eq!(agents_started(&scratch).len(), 1);
+    // Another launch, before that client attached: it starts by that one.
+    let other = scratch.client();
+    let chosen = chosen_launch();
+    assert_eq!(opened_file(&other, &project, &chosen, &file), session);
+    // The attach that follows starts its agent again, the only one.
+    attached(&client, &session);
+    let started = agents_started(&scratch);
+    assert!(started[1].contains("/chosen.md"), "{started:?}");
+    only_the_last_runs(&scratch);
+}
+
+#[test]
+fn a_conversation_being_started_is_known_by_the_file_it_started_with_until_it_says_its_own() {
+    let scratch = Scratch::new("ones");
+    let (client, project, file) = conversation_project(&scratch);
+    let launch = relay::Launch::default();
+    // Its agent takes two seconds to say its file, another than asked for.
+    std::fs::write(state_dir(&scratch).join("slow-state"), "").unwrap();
+    let asked = project.join("asked.jsonl");
+    std::fs::write(&asked, "").unwrap();
+    // Both in one go: the second one is read right after the first.
+    open_file(&client, &project, &launch, &asked);
+    open_file(&client, &project, &launch, &asked);
+    let session = next(&client, "opened")["session"].clone();
+    assert_eq!(next(&client, "opened")["session"], session);
+    // Not waited for: an app opening many tabs asks for one after another.
+    assert!(!saved_sessions(&scratch).contains("conversation.jsonl"));
+
+    waiting_for_its_file(&scratch);
+    assert_eq!(agents_started(&scratch).len(), 1);
+    std::fs::remove_file(state_dir(&scratch).join("slow-state")).unwrap();
+    assert_eq!(opened_file(&client, &project, &launch, &file), session);
+    assert_ne!(opened_file(&client, &project, &launch, &asked), session);
+}
+
+#[test]
+fn a_conversation_is_the_one_its_agent_runs_now_not_the_one_it_left() {
+    let scratch = Scratch::new("onen");
+    let (client, project, file) = conversation_project(&scratch);
+    let launch = relay::Launch::default();
+    let session = opened_file(&client, &project, &launch, &file);
+    attached(&client, &session);
+    waiting_for_its_file(&scratch);
+    // On to another conversation, with no run that would tell the server.
+    let now = project.join("now.jsonl");
+    std::fs::write(&now, "").unwrap();
+    let moves = json!({"type": "moves-to", "tag": now});
+    client.send(&relay::request(&session, "m", moves)).unwrap();
+    next(&client, "response");
+    client.send(&relay::close_undoable(&session, 60)).unwrap();
+    detached(&client, &session);
+
+    assert_eq!(opened_file(&client, &project, &launch, &now), session);
+    attached(&client, &session);
+    assert_eq!(agents_started(&scratch).len(), 1);
+    let left = opened_file(&client, &project, &launch, &file);
+    assert_ne!(left, session);
+    attached(&client, &left);
+    assert_eq!(running_agents(&scratch), 2, "each its own conversation");
+
+    // One that won't say it now is known by what it last said.
+    detached(&client, &session);
+    std::fs::write(state_dir(&scratch).join("no-state"), "").unwrap();
+    assert_eq!(opened_file(&client, &project, &launch, &now), session);
+}
+
+#[test]
+fn clients_opening_a_file_at_the_same_moment_get_one_agent() {
+    let scratch = Scratch::new("onet");
+    let (first, project, file) = conversation_project(&scratch);
+    let launch = relay::Launch::default();
+    let chosen = chosen_launch();
+    // Another kept session with a command under way, which may move it on,
+    // that takes two seconds to say what it runs makes each look that long,
+    // so the others wait for the first one.
+    let elsewhere = scratch.0.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    first
+        .send(&relay::open("o", elsewhere.to_str().unwrap()))
+        .unwrap();
+    let busy = next(&first, "opened")["session"].clone();
+    let busy = busy.as_str().unwrap();
+    attached(&first, busy);
+    first
+        .send(&relay::request(busy, "p", unanswered()))
+        .unwrap();
+    detached(&first, busy);
+    waiting_for_its_file(&scratch);
+    std::fs::write(state_dir(&scratch).join("slow-state"), "").unwrap();
+
+    // The one for another file lets the first client attach before the last
+    // two look: still the same moment, theirs too.
+    let (other, second, third) = (scratch.client(), scratch.client(), scratch.client());
+    open_file(&first, &project, &launch, &file);
+    for (client, cwd, launch, file) in [
+        (&other, &elsewhere, &launch, &elsewhere.join("other.jsonl")),
+        (&second, &project, &launch, &file),
+        (&third, &project, &chosen, &file),
+    ] {
+        std::thread::sleep(Duration::from_millis(100));
+        open_file(client, cwd, launch, file);
+    }
+    let session = next(&first, "opened")["session"].clone();
+    let session = session.as_str().unwrap();
+    first.send(&relay::attach(session)).unwrap();
+    next(&other, "opened");
+    assert_eq!(next(&second, "opened")["session"], session);
+    next(&first, "snapshot");
+    // Whatever launch they ask for: neither ends the other's.
+    assert_eq!(next(&third, "opened")["session"], session);
+    let agents = agents_started(&scratch);
+    let on_file = agents.iter().filter(|args| args.contains("/project/"));
+    assert_eq!(on_file.count(), 1, "{agents:?}");
+    assert_eq!(running_agents(&scratch), 3);
+}
+
+#[test]
+fn a_conversation_with_a_client_attached_or_opened_without_its_file_gets_another_agent() {
+    let scratch = Scratch::new("onea");
+    let (client, project, file) = conversation_project(&scratch);
+    let other = scratch.client();
+    // Another launch doesn't end an attached one either.
+    let launch = relay::Launch::default();
+    let chosen = chosen_launch();
+    let session = opened_file(&client, &project, &launch, &file);
+    attached(&client, &session);
+    let mut opened = vec![session];
+    for launch in [&launch, &chosen] {
+        opened.push(opened_file(&other, &project, launch, &file));
+        attached(&other, opened.last().unwrap());
+    }
+    for session in &opened[1..] {
+        detached(&other, session);
+    }
+    other
+        .send(&relay::open("o", project.to_str().unwrap()))
+        .unwrap();
+    opened.push(next(&other, "opened")["session"].as_str().unwrap().into());
+    attached(&other, &opened[3]);
+    opened.sort();
+    opened.dedup();
+    assert_eq!(opened.len(), 4);
+    assert_eq!(running_agents(&scratch), 4);
+}
+
+#[test]
+fn a_conversation_whose_agent_is_ending_or_failed_starts_anew_once_it_ended() {
+    let scratch = Scratch::new("onee");
+    let (client, project, file) = conversation_project(&scratch);
+    std::fs::write(project.join("slow-stop"), "").unwrap();
+    let launch = relay::Launch::default();
+    let ending = opened_file(&client, &project, &launch, &file);
+    attached(&client, &ending);
+    client.send(&relay::close(&ending)).unwrap();
+    let failing = opened_file(&client, &project, &launch, &file);
+    assert_ne!(failing, ending);
+    attached(&client, &failing);
+    let started = agents_started(&scratch);
+    assert_eq!(started.len(), 3, "{started:?}");
+    assert_eq!(started[1], "ended", "{started:?}");
+
+    let crash = json!({"type": "crash"});
+    client.send(&relay::request(&failing, "c", crash)).unwrap();
+    while next(&client, "detached")["session"] != failing.as_str() {}
+    let fresh = opened_file(&client, &project, &launch, &file);
+    assert_ne!(fresh, failing);
+    attached(&client, &fresh);
+    // The failed one stays listed, as before.
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions").to_string();
+    assert!(
+        listed.contains(&failing) && listed.contains(&fresh),
+        "{listed}"
+    );
+    only_the_last_runs(&scratch);
+}
+
+#[test]
+fn an_idle_conversation_asked_with_another_launch_or_folder_ends_its_agent_before_the_new_one() {
+    let scratch = Scratch::new("onel");
+    let (client, project, file) = conversation_project(&scratch);
+    let elsewhere = project.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    for folder in [&project, &elsewhere] {
+        std::fs::write(folder.join("slow-stop"), "").unwrap();
+    }
+    let launch = relay::Launch::default();
+    let chosen = chosen_launch();
+    let kept_with = |cwd: &Path, launch: &relay::Launch| {
+        let session = opened_file(&client, cwd, launch, &file);
+        attached(&client, &session);
+        detached(&client, &session);
+        session
+    };
+    let kept = kept_with(&project, &launch);
+    let relaunched = kept_with(&project, &chosen);
+    let moved = kept_with(&elsewhere, &chosen);
+    assert!(kept != relaunched && relaunched != moved);
+    let started = agents_started(&scratch);
+    assert_eq!(started.len(), 5, "{started:?}");
+    assert_eq!((&*started[1], &*started[3]), ("ended", "ended"));
+    assert!(started[2].contains("/chosen.md"), "{started:?}");
+
+    // Asleep it has no agent to end, but it must never wake on that file.
+    let own = elsewhere.join("conversation.jsonl");
+    hibernated(&client, &moved);
+    let last = opened_file(&client, &elsewhere, &launch, &own);
+    client.send(&relay::attach(&moved)).unwrap();
+    assert_eq!(
+        next(&client, "error")["message"],
+        "there is no such session"
+    );
+    attached(&client, &last);
+    only_the_last_runs(&scratch);
+}
+
+#[test]
+fn a_working_conversation_is_given_as_it_is_whatever_launch_or_folder_is_asked() {
+    let scratch = Scratch::new("onew");
+    let client = scratch.client();
+    let elsewhere = scratch.0.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let launch = relay::Launch::default();
+    let works = [
+        ("turn", Some(json!({"type": "run"}))),
+        ("job", Some(json!({"type": "job"}))),
+        ("asks", Some(json!({"type": "ask", "tag": "q"}))),
+        ("command", Some(unanswered())),
+        ("queued", None),
+        ("silent", None),
+    ];
+    let mut kept = Vec::new();
+    for (name, command) in works {
+        let folder = scratch.0.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("conversation.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let session = opened_file(&client, &folder, &launch, &file);
+        attached(&client, &session);
+        if let Some(command) = command {
+            client
+                .send(&relay::request(&session, "w", command))
+                .unwrap();
+        }
+        // Read after the command, whatever that one does.
+        let read = json!({"type": "get_commands"});
+        client.send(&relay::request(&session, "r", read)).unwrap();
+        while next(&client, "response")["id"] != "r" {}
+        client.send(&relay::close_undoable(&session, 60)).unwrap();
+        detached(&client, &session);
+        kept.push((name, session, file));
+    }
+    std::fs::write(scratch.0.join("queued/queued"), "").unwrap();
+    std::fs::write(scratch.0.join("silent/stall-state"), "").unwrap();
+    // Told by what they do, not by having done something just now.
+    std::thread::sleep(Duration::from_millis(3_500));
+
+    for (name, session, file) in &kept {
+        let given = opened_file(&client, &elsewhere, &chosen_launch(), file);
+        assert_eq!(&given, session, "{name}");
+    }
+    for (_, session, _) in &kept[..5] {
+        attached(&client, session);
+    }
+    assert_eq!(agents_started(&scratch).len(), kept.len());
+    assert_eq!(running_agents(&scratch), kept.len());
+}
+
+#[test]
+fn a_launch_asked_while_a_conversation_works_applies_the_next_time_it_starts() {
+    let scratch = Scratch::new("onex");
+    let (client, project, file) = conversation_project(&scratch);
+    let elsewhere = scratch.0.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let elsewhere = std::fs::canonicalize(elsewhere).unwrap();
+    let launch = relay::Launch::default();
+    let session = opened_file(&client, &project, &launch, &file);
+    attached(&client, &session);
+    sent(&client, &session, "1", json!({"type": "run"}), "working");
+    detached(&client, &session);
+    let chosen = chosen_launch();
+    let given = opened_file(&client, &elsewhere, &chosen, &file);
+    assert_eq!(given, session);
+    // What runs is listed as it runs; what comes next is saved.
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions")["sessions"][0].clone();
+    assert_eq!(listed["cwd"], project.to_str().unwrap());
+    let saved = saved_sessions(&scratch);
+    assert!(
+        saved.contains("/chosen.md") && saved.contains(&format!("\"{}\"", elsewhere.display())),
+        "{saved}"
+    );
+
+    attached(&client, &session);
+    sent(&client, &session, "2", json!({"type": "settle"}), "idle");
+    quiet();
+    hibernated(&client, &session);
+    client
+        .send(&relay::request(&session, "3", json!({"type": "get_state"})))
+        .unwrap();
+    let state = next(&client, "response");
+    assert_eq!(
+        state["record"]["data"]["sessionFile"],
+        elsewhere.join("conversation.jsonl").to_str().unwrap()
+    );
+    let started = agents_started(&scratch);
+    assert_eq!(started.len(), 2, "{started:?}");
+    assert!(
+        started[1].contains("/chosen.md") && started[1].contains(file.to_str().unwrap()),
+        "{started:?}"
+    );
+}
+
+#[test]
+fn a_conversation_given_to_a_client_that_has_not_attached_yet_is_not_ended_by_another_launch() {
+    let scratch = Scratch::new("oneq");
+    let (first, project, file) = conversation_project(&scratch);
+    let second = scratch.client();
+    let session = opened_file(&first, &project, &relay::Launch::default(), &file);
+    waiting_for_its_file(&scratch);
+    let asks = || opened_file(&second, &project, &chosen_launch(), &file);
+    for _ in 0..2 {
+        assert_eq!(asks(), session);
+        attached(&second, &session);
+        detached(&second, &session);
+    }
+    // Once the first one is gone nobody waits for it: idle, it is ended.
+    drop(first);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_ne!(asks(), session);
+}
+
+#[test]
+fn an_open_asks_no_agent_whose_conversation_the_server_knows() {
+    let scratch = Scratch::new("onek");
+    let (client, project, file) = conversation_project(&scratch);
+    let leaving = scratch.client();
+    let launch = relay::Launch::default();
+    let elsewhere = scratch.0.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let theirs = elsewhere.join("conversation.jsonl");
+    let ours = opened_file(&client, &project, &launch, &file);
+    let left = opened_file(&leaving, &elsewhere, &launch, &theirs);
+    // A command that may have moved it on, with no turn after it.
+    for (client, session) in [(&client, &ours), (&leaving, &left)] {
+        attached(client, session);
+        let command = json!({"type": "set_model"});
+        client.send(&relay::request(session, "s", command)).unwrap();
+        next(client, "response");
+    }
+    // Each is asked as its last client leaves, in either way.
+    detached(&client, &ours);
+    drop(leaving);
+    std::thread::sleep(Duration::from_millis(1_000));
+    // From now on neither answers, and notes each time it is asked.
+    for folder in [&project, &elsewhere] {
+        std::fs::write(folder.join("stall-state"), "").unwrap();
+    }
+    let other = project.join("other.jsonl");
+    let apart = opened_file(&client, &project, &launch, &other);
+    assert!(apart != ours && apart != left);
+    assert_eq!(opened_file(&client, &project, &launch, &file), ours);
+    assert_eq!(opened_file(&client, &elsewhere, &launch, &theirs), left);
+    assert!(!elsewhere.join("state-probes").exists());
+    // One, of the agent just started there.
+    let probes = std::fs::read_to_string(project.join("state-probes")).unwrap_or_default();
+    assert!(probes.lines().count() <= 1, "{probes}");
+}
+
+#[test]
+fn a_bots_conversation_is_neither_given_nor_ended_by_an_open_of_its_file() {
+    let scratch = Scratch::new("onebot");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let started = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    let session = started["sessionId"].as_str().unwrap();
+    let file = scratch
+        .0
+        .join("account/agent/sessions/--project--/test.jsonl");
+    let project = scratch.0.join("project");
+    let open = json!({"type": "open", "id": "o", "cwd": project, "resume": file});
+    client.send(&open).unwrap();
+    assert_ne!(next(&client, "opened")["session"], session);
+    assert_eq!(attached(&client, session)["questions"][0]["id"], "consent");
+}
+
+#[test]
+fn a_client_elsewhere_gets_no_session_by_its_file() {
+    let scratch = Scratch::new("onev");
+    let (owner, session, project) = tailnet_session(&scratch);
+    owner.send(&relay::close_undoable(&session, 60)).unwrap();
+    detached(&owner, &session);
+    let file = project.join("conversation.jsonl");
+    let open = json!({"type": "open", "id": "o", "cwd": project, "resume": file});
+    assert_eq!(
+        refused(&owner, &open)["message"],
+        "only a client on this machine may choose how an agent starts"
+    );
+    owner.send(&json!({"type": "list"})).unwrap();
+    listed_where(&owner, |l| l["sessions"][0]["closed"] == true);
 }
 
 #[test]

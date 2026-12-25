@@ -76,7 +76,12 @@
 //!   ([`Launch`]: variables from [`LAUNCH_ENV`] only, never others; the
 //!   app's instructions, Pi extensions and toolchain folders, on top of the
 //!   server's own choice of `gentle-shell`), and `"resume":"<conversation
-//!   file>"` (`--session`).
+//!   file>"` (`--session`). With `resume`, a session no client is attached to
+//!   that runs that conversation already (closed with `undo`, left running,
+//!   asleep or just started) is the one `opened` names, its close undone,
+//!   instead of a second agent on the file; idle in another folder or with
+//!   another `launch` than the one sent it is ended first, and working it is
+//!   given as it runs, and starts next as asked.
 //! - `{"type":"restart","session":"…","cwd":"…"}` (with `launch` and
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
