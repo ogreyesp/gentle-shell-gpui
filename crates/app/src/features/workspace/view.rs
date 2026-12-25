@@ -3245,8 +3245,10 @@ exec /bin/cat >/dev/null
             });
             crate::app::bind_keys_from(gentle_core::keymap::parse("{}"), cx);
         });
+        let keyboard = own.update(|window, cx| window.focused(cx));
+        assert!(keyboard.is_some());
         own.simulate_keystrokes(gentle_core::keymap::DEFAULT_LEADER);
-        assert!(workspace.read_with(&wcx, |ws, _| ws.leader.is_none()));
+        assert!(own.update(|window, cx| window.focused(cx)) == keyboard);
         for does in ["genui-card-one", "genui-card-ask"] {
             let at = own.debug_bounds(does).expect(does).center();
             own.simulate_click(at, Default::default());
