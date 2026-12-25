@@ -2,13 +2,14 @@
 //! session, and what comes back when the app starts again.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
-use super::super::view::tests::agent_window;
-use super::super::{PaneId, Workspace};
+use super::super::view::tests::{agent_window, isolated};
+use super::super::{PaneId, SavedState, Tab, TabState, Workspace};
 use crate::features::session::SessionView;
 use crate::shared::pane::{PaneTree, SplitAxis};
 
@@ -60,10 +61,20 @@ impl Test {
         self.cx.run_until_parked();
     }
 
+    fn notes(&mut self) -> usize {
+        self.settle();
+        self.cx.update(|window, cx| window.notifications(cx).len())
+    }
+
+    fn clear_notes(&mut self) {
+        self.cx.update(|window, cx| window.clear_notifications(cx));
+        self.cx.executor().advance_clock(Duration::from_secs(1));
+        assert_eq!(self.notes(), 0);
+    }
+
     /// With no notice over what a test clicks.
     fn click(&mut self, selector: &'static str) {
-        self.cx.update(|window, cx| window.clear_notifications(cx));
-        self.settle();
+        self.clear_notes();
         let at = self.cx.debug_bounds(selector).expect(selector).center();
         self.cx.simulate_click(at, Modifiers::none());
         self.settle();
@@ -188,8 +199,6 @@ fn the_pane_goes_where_it_fits(cx: &mut TestAppContext) {
         });
         t.close(pane);
         assert_eq!((t.leaves(), t.panes()), (vec![t.agent], 1));
-        // Its notice covers nothing of the next.
-        t.cx.update(|window, cx| window.clear_notifications(cx));
     }
 }
 
@@ -608,15 +617,200 @@ fn closing_it_never_offers_to_reopen_something_else(cx: &mut TestAppContext) {
     t.show(board(1));
     t.click(PANE);
     let pane = t.pane();
-    let notes = |t: &mut Test| {
-        t.settle();
-        t.cx.update(|window, cx| window.notifications(cx).len())
-    };
-    t.cx.update(|window, cx| window.clear_notifications(cx));
-    t.cx.executor()
-        .advance_clock(std::time::Duration::from_secs(1));
-    assert_eq!(notes(&mut t), 0);
+    t.clear_notes();
     t.close(pane);
-    assert_eq!(notes(&mut t), 0);
+    assert_eq!(t.notes(), 0);
     assert!(t.drawn(CARD) && t.panes() == 1);
+}
+
+/// A saved conversation in which the agent showed the board.
+fn conversation(file: &Path) {
+    let args = json!({"action": "show", "id": "plan", "kind": "kanban"});
+    let messages = [
+        json!({"role": "user", "content": "plan it"}),
+        json!({"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "t1", "name": gentle_core::genui::TOOL, "arguments": args}]}),
+        json!({"role": "toolResult", "toolCallId": "t1", "isError": false,
+            "content": [{"type": "text", "text": "ok"}], "details": board(1)}),
+    ];
+    let mut text = format!(
+        "{}\n",
+        json!({"type": "session", "version": 3, "id": "a", "cwd": "/w",
+            "timestamp": "2026-01-01T00:00:00.000Z"})
+    );
+    for (ix, message) in messages.into_iter().enumerate() {
+        let parent = ix.checked_sub(1).map(|ix| ix.to_string());
+        let line = json!({"type": "message", "id": ix.to_string(), "parentId": parent,
+            "message": message});
+        text += &format!("{line}\n");
+    }
+    std::fs::write(file, text).unwrap();
+}
+
+impl Test {
+    /// The app closes and opens again on what it saved, after `change`.
+    fn restart(&mut self, change: impl Fn(String) -> String) {
+        self.ws.update_in(&mut self.cx, |ws, window, cx| {
+            let saved = serde_json::to_string_pretty(&ws.snapshot(cx)).unwrap();
+            let state: SavedState = serde_json::from_str(&change(saved)).unwrap();
+            for id in ws.panes.keys().copied().collect::<Vec<_>>() {
+                ws.drop_pane(id, cx);
+            }
+            for (space, saved) in state.workspaces.into_iter().enumerate() {
+                ws.spaces[space].tabs.clear();
+                ws.spaces[space].active = saved.active_tab;
+                for saved in saved.tabs {
+                    let id = ws.alloc_id();
+                    ws.spaces[space].tabs.push(Tab {
+                        id,
+                        pinned: false,
+                        state: TabState::Unbuilt(saved),
+                    });
+                }
+            }
+            ws.activate(ws.spaces[ws.current].active, window, cx);
+        });
+        self.settle();
+    }
+
+    /// The shown tab's agent reads its conversation from its file.
+    fn load(&mut self) {
+        self.session = self.agent_now();
+        self.session.update(&mut self.cx, |view, cx| {
+            let file = view.session_file().expect("the conversation it resumes");
+            view.load_saved(file, cx)
+        });
+        self.settle();
+    }
+}
+
+/// After a restart the pane is where it was, saying what it waits for until
+/// its session, in its tab or in another, loads the conversation.
+#[gpui::test]
+fn the_pane_is_back_after_a_restart(cx: &mut TestAppContext) {
+    if isolated("features::workspace::surface_pane::tests::the_pane_is_back_after_a_restart") {
+        return;
+    }
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    conversation(&saved);
+    let mut t = start(cx);
+    t.saved_with_pane(&saved);
+    t.restart(|saved| saved);
+    let pane = t.pane();
+    let leaves = t.leaves();
+    assert_eq!((leaves.len(), leaves[1]), (2, pane));
+    assert!(t.drawn(NOTE) && t.drawn(OPEN));
+    let title = t.ws.read_with(&t.cx, |ws, _| ws.pane_title(pane));
+    assert_eq!(title, "Plan");
+    t.load();
+    t.assert_in_pane(pane);
+
+    // In a tab of its own, with its session's not shown yet.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.move_pane_to_new_tab(pane, None, window, cx)
+    });
+    t.restart(|saved| saved);
+    let pane = t.pane();
+    assert_eq!((t.leaves(), t.agents()), (vec![pane], 0));
+    assert!(t.drawn(NOTE));
+    t.click(OPEN);
+    assert_eq!(
+        (t.agents(), t.panes()),
+        (1, 2),
+        "the tab it has, not another"
+    );
+    t.load();
+    assert!(t.drawn(HERE) && !t.drawn(CARD));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.reveal_pane(pane, window, cx));
+    assert!(t.drawn(CARD) && !t.drawn(NOTE));
+}
+
+/// An entry that says too little, points nowhere or comes twice is left out,
+/// with the rest of its tab as it was.
+#[gpui::test]
+fn an_entry_that_leads_nowhere_is_ignored(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    t.saved_with_pane(&saved);
+    let id = r#""surface": "plan""#;
+    for (from, to) in [
+        (id, r#""surface": 7"#),
+        (id, r#""surface": """#),
+        (id, r#""surface": "app:other""#),
+        (id, r#""other": "plan""#),
+        ("a.jsonl", "gone.jsonl"),
+    ] {
+        t.restart(|saved| {
+            assert!(saved.contains(from));
+            saved.replace(from, to)
+        });
+        assert_eq!((t.panes(), t.agents()), (1, 1), "{to}");
+        let agent = t.leaves();
+        t.session = t.agent_now();
+        t.session
+            .update(&mut t.cx, |view, cx| view.saved_in(Some(saved.clone()), cx));
+        t.show(board(1));
+        t.click(PANE);
+        assert_eq!(t.leaves()[0], agent[0]);
+    }
+    // Twice: the first to be filled stays.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        let pane = ws.focused_pane().unwrap();
+        let saved = ws.saved_pane(pane, cx).unwrap();
+        let twin = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+        ws.push_pane_tab(twin, window, cx);
+    });
+    t.settle();
+    assert_eq!((t.panes(), t.leaves().len()), (2, 2));
+    assert!(t.drawn(CARD));
+}
+
+/// A pane is no conversation of its own: it doesn't keep its file from being
+/// deleted, nor takes the name the conversation is given.
+#[gpui::test]
+fn the_pane_is_no_conversation(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    let pane = t.saved_with_pane(&saved);
+    t.session
+        .update(&mut t.cx, |view, cx| view.rename("Mine".into(), cx));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        assert_eq!(ws.pane_title(pane), "Plan");
+        assert_eq!(ws.open_conversations(cx).len(), 1);
+        ws.move_pane_to_new_tab(pane, None, window, cx);
+        ws.start_tab_rename(1, window, cx);
+        assert!(ws.renaming.is_none());
+        ws.activate(0, window, cx);
+    });
+    t.close(t.agent);
+    t.ws.read_with(&t.cx, |ws, cx| {
+        assert_eq!(ws.open_conversations(cx).len(), 0, "it only waits");
+    });
+    // Not built yet, either: shown is the other workspace's tab.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.switch_workspace(1, window, cx);
+        ws.open_agent_tab(ws.root(), window, cx);
+    });
+    t.restart(|saved| saved);
+    t.ws.update_in(&mut t.cx, |ws, _, cx| {
+        assert!(!ws.spaces[0].tabs[0].is_built());
+        assert_eq!(ws.open_conversations(cx).len(), 0);
+        ws.show_renamed(std::slice::from_ref(&saved), "Mine", cx);
+        let pane = ws.spaces[0].tabs[0].state.saved_focused().unwrap();
+        assert_eq!(pane.title.as_deref(), Some("Plan"));
+    });
+
+    // Its file deleted meanwhile, the button opens nothing.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.switch_workspace(0, window, cx)
+    });
+    assert!(t.drawn(NOTE));
+    std::fs::remove_file(&saved).unwrap();
+    let agents = t.agents();
+    t.click(OPEN);
+    assert_eq!((t.agents(), t.panes()), (agents, agents + 1));
+    assert_eq!(t.notes(), 1);
 }

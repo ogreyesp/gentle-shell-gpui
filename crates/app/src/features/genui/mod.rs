@@ -67,7 +67,7 @@ pub(crate) use extension::write_if_changed;
 pub use html::HtmlView;
 use live::SharedEnv;
 pub use live::todo_records;
-pub use pane::{Left, SurfacePane, SurfacePaneEvent};
+pub use pane::{Left, SurfacePane, SurfacePaneEvent, is_surface_id};
 pub use panel::PanelView;
 use pinned::Place;
 #[cfg(test)]

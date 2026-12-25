@@ -51,6 +51,14 @@ pub struct SavedPane {
     pub surface: Option<String>,
 }
 
+impl SavedPane {
+    /// The conversation it has, which a surface's pane only points at.
+    pub fn conversation(&self) -> Option<&PathBuf> {
+        let own = self.kind != PaneKind::Surface;
+        self.session.as_ref().filter(|_| own)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub layout: PaneTree<SavedPane>,

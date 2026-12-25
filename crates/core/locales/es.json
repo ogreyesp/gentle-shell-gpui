@@ -2195,6 +2195,7 @@
   "workspace.sidebar.resize": "Arrastra para redimensionar · doble clic para restablecer",
   "workspace.sidebar.toggle_tabs": "Mostrar u ocultar las pestañas de \"{}\"",
   "workspace.sidebar.workspaces": "Workspaces",
+  "workspace.surface.no_conversation": "El archivo de esta conversación ya no está.",
   "workspace.tabs.close": "Cerrar la pestaña",
   "workspace.tabs.list": "Pestañas abiertas",
   "workspace.tabs.close_count.prefix": "Cerrar",

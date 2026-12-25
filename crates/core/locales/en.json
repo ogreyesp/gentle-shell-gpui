@@ -2195,6 +2195,7 @@
   "workspace.sidebar.resize": "Drag to resize · double-click to reset",
   "workspace.sidebar.toggle_tabs": "Show or hide the tabs of \"{}\"",
   "workspace.sidebar.workspaces": "Workspaces",
+  "workspace.surface.no_conversation": "This conversation's file isn't there any more.",
   "workspace.tabs.close": "Close tab",
   "workspace.tabs.list": "Open tabs",
   "workspace.tabs.close_count.prefix": "Close",

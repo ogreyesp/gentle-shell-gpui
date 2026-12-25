@@ -1064,8 +1064,8 @@ impl Workspace {
         for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
             if let Some(saved) = tab.state.unbuilt() {
                 open.extend(saved.layout.leaves().into_iter().filter_map(|pane| {
-                    pane.session.map(|file| OpenTab {
-                        file,
+                    pane.conversation().map(|file| OpenTab {
+                        file: file.clone(),
                         session: None,
                     })
                 }));
@@ -1077,7 +1077,7 @@ impl Workspace {
     /// The Sessions screen named a conversation in its file: the tabs that
     /// show it without running it take that name (built ones at once, saved
     /// ones on their tab until built).
-    fn show_renamed(&mut self, files: &[PathBuf], name: &str, cx: &mut Context<Self>) {
+    pub(super) fn show_renamed(&mut self, files: &[PathBuf], name: &str, cx: &mut Context<Self>) {
         for session in self.sessions() {
             let shown = session
                 .read(cx)
@@ -1091,11 +1091,7 @@ impl Workspace {
             if let TabState::Unbuilt(saved) = &mut tab.state
                 && let Some(layout) = saved.layout.filter_map(&mut |pane| {
                     let mut pane = pane.clone();
-                    if pane
-                        .session
-                        .as_ref()
-                        .is_some_and(|file| files.contains(file))
-                    {
+                    if pane.conversation().is_some_and(|file| files.contains(file)) {
                         pane.title = Some(name.to_string());
                     }
                     Some(pane)

@@ -3,7 +3,8 @@
 //! pane never is an agent's, so [`Workspace::pane_agent`] finds none in it.
 
 use super::*;
-use crate::features::genui::{SurfacePane, SurfacePaneEvent};
+use crate::features::genui::{self, SurfacePane, SurfacePaneEvent};
+use crate::shared::language;
 
 #[cfg(test)]
 mod tests;
@@ -161,14 +162,20 @@ impl Workspace {
     }
 
     /// The pane `saved` describes, waiting for its conversation unless a tab
-    /// has it loaded.
+    /// has it loaded; `None` when it names no surface of a conversation that
+    /// is still there.
     pub(super) fn restore_surface_pane(
         &mut self,
         saved: &SavedPane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
-        let (id, file) = (saved.surface.clone()?, saved.session.clone()?);
+        let id = saved
+            .surface
+            .clone()
+            .filter(|id| genui::is_surface_id(id))?;
+        let file = saved.session.clone();
+        let file = file.filter(|file| panes::may_resume(file, &saved.cwd))?;
         let title = saved.title.clone().unwrap_or_default();
         let view = cx.new(|cx| SurfacePane::new(id, Some(file), title, cx));
         // Once it is in its tab.
@@ -188,11 +195,32 @@ impl Workspace {
         let Some(file) = view.read(cx).file().cloned() else {
             return;
         };
+        // The tab that has it may not have been shown since the app opened.
+        let unbuilt = self.spaces.iter().enumerate().find_map(|(space, entry)| {
+            let has = |tab: &Tab| {
+                let saved = tab.state.unbuilt().map(|saved| saved.layout.leaves());
+                saved.unwrap_or_default().iter().any(|pane| {
+                    let shown = pane.conversation();
+                    shown.is_some_and(|shown| same_file(shown, &file))
+                })
+            };
+            Some((space, entry.tabs.iter().position(has)?))
+        });
+        if self.conversation_pane(&file, cx).is_none()
+            && let Some((space, tab)) = unbuilt
+        {
+            self.ensure_tab_built(space, tab, window, cx);
+        }
         if let Some(open) = self.conversation_pane(&file, cx) {
             self.reveal_pane(open, window, cx);
             return;
         }
         let cwd = self.panes[&id].cwd.clone();
+        if !panes::may_resume(&file, &cwd) {
+            let gone = language::text(cx, "workspace.surface.no_conversation");
+            window.push_notification(Notification::warning(gone), cx);
+            return;
+        }
         let agent = self.new_agent_pane(cwd, None, Some(file), false, window, cx);
         self.reveal_pane(id, window, cx);
         match self.room_beside(id, window) {

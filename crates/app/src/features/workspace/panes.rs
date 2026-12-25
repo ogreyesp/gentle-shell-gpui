@@ -901,13 +901,10 @@ impl Workspace {
             PaneKind::Browser => return None,
             PaneKind::Surface => return self.restore_surface_pane(saved, window, cx),
             PaneKind::Agent => {
-                let resume = saved.session.clone().filter(|path| {
-                    // WSL reports a distro path, not a path Windows can check.
-                    matches!(
-                        crate::features::backend::for_tab(&saved.cwd),
-                        gentle_core::backend::Backend::Wsl { .. }
-                    ) || path.exists()
-                });
+                let resume = saved
+                    .session
+                    .clone()
+                    .filter(|path| may_resume(path, &saved.cwd));
                 // Started once its tab is shown (see `start_shown`).
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
@@ -2177,6 +2174,15 @@ impl Workspace {
             cx.notify();
         }
     }
+}
+
+/// Whether an agent in `cwd` can resume the conversation `file`.
+pub(super) fn may_resume(file: &Path, cwd: &Path) -> bool {
+    // WSL reports a distro path, not a path Windows can check.
+    matches!(
+        crate::features::backend::for_tab(cwd),
+        gentle_core::backend::Backend::Wsl { .. }
+    ) || file.exists()
 }
 
 /// The agents of a tab closed before it was built, never attached, end in

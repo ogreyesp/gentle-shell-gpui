@@ -1088,6 +1088,13 @@ impl SessionView {
         self.sync_view(cx);
     }
 
+    /// Load the conversation saved in `file`, as a start does before its
+    /// backend answers.
+    #[cfg(test)]
+    pub(crate) fn load_saved(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        self.preload_session(file, cx);
+    }
+
     /// The tab turns to another conversation, saved in `file`.
     #[cfg(test)]
     pub(crate) fn turn_to(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
