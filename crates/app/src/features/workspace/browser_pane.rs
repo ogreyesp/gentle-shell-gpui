@@ -61,7 +61,8 @@ impl Workspace {
 
     /// Take the leaf out of its actual tab (not necessarily the shown one),
     /// what it shows being somewhere else. Removing its last leaf removes the
-    /// tab, not the workspace.
+    /// tab, not the workspace. A surface can go by itself, while the person
+    /// types somewhere else: the keyboard stays there.
     pub(super) fn take_pane_out(
         &mut self,
         pane: PaneId,
@@ -72,6 +73,10 @@ impl Workspace {
             return;
         };
         let shown = self.current == space && self.spaces[space].active == index;
+        let elsewhere = window.focused(cx).filter(|_| {
+            let surface = self.panes[&pane].surface_view();
+            surface.is_some_and(|view| !view.read(cx).focus_handle().contains_focused(window, cx))
+        });
         let emptied = !self.spaces[space].tabs[index].state.remove_pane(&pane);
         if emptied {
             self.spaces[space].tabs.remove(index);
@@ -84,6 +89,9 @@ impl Workspace {
                 self.activate(self.spaces[space].active, window, cx);
             } else {
                 self.focus_active(window, cx);
+            }
+            if let Some(focus) = elsewhere {
+                focus.focus(window, cx);
             }
         }
         self.schedule_save(cx);

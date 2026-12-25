@@ -113,8 +113,9 @@ pub struct CanvasView {
     cwd: PathBuf,
     /// The agent floating over the canvas, once opened.
     agent: Option<agent::FloatingAgent>,
-    /// The conversation the agent had before a restart, resumed when it opens.
-    agent_resume: Option<PathBuf>,
+    /// The conversation the agent had, resumed when it opens, and the session
+    /// of this machine's server that may still run it.
+    agent_resume: Option<(PathBuf, Option<String>)>,
 }
 
 /// What the canvas tells the window.

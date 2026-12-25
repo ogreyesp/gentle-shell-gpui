@@ -1879,14 +1879,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // One that can't be brought back just goes: there is nothing to undo.
-        if let Some(surface) = self.surface_pane(pane)
-            && self.saved_pane(pane, cx).is_none()
-        {
-            surface.update(cx, |surface, cx| surface.leave(cx));
-            self.take_pane_out(pane, window, cx);
-            return;
-        }
         let space = self.current;
         let Some(index) = self
             .space()
@@ -1914,6 +1906,7 @@ impl Workspace {
             return;
         }
         self.remember_close(space, index, panes, cx);
+        let undoable = !self.only_lost_surfaces(panes, cx);
         for pane in panes {
             self.spaces[space].tabs[index].state.remove_pane(pane);
             // Dropping a session drops its PiProcess, which shuts the backend down.
@@ -1922,7 +1915,9 @@ impl Workspace {
         if space == self.current && index == self.spaces[space].active {
             self.focus_active(window, cx);
         }
-        self.announce_close(window, cx);
+        if undoable {
+            self.announce_close(window, cx);
+        }
         self.schedule_save(cx);
         cx.notify();
     }
@@ -2102,7 +2097,7 @@ impl Workspace {
             self.closed.push(closed);
         }
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, window, cx);
+        self.finish_tab_close(space, index, true, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -2126,23 +2121,27 @@ impl Workspace {
         }
         let leaves = self.spaces[space].tabs[index].leaves();
         self.remember_close(space, index, &leaves, cx);
+        let undoable = !self.only_lost_surfaces(&leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             self.drop_pane(pane, cx);
         }
-        self.finish_tab_close(space, index, window, cx);
+        self.finish_tab_close(space, index, undoable, window, cx);
     }
 
     fn finish_tab_close(
         &mut self,
         space: usize,
         index: usize,
+        undoable: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
-        self.announce_close(window, cx);
+        if undoable {
+            self.announce_close(window, cx);
+        }
         if space == self.current && !self.spaces[space].tabs.is_empty() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
@@ -2188,12 +2187,7 @@ pub(super) fn may_resume(file: &Path, cwd: &Path) -> bool {
 /// The agents of a tab closed before it was built, never attached, end in
 /// this machine's server as a built tab's would (`SessionView::close_agent`).
 pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
-    for served in saved
-        .layout
-        .leaves()
-        .iter()
-        .filter_map(|p| p.served.as_ref())
-    {
+    for served in saved.layout.leaves().iter().filter_map(|p| p.holds()) {
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
         let here = gentle_core::remote_machines::THIS_MACHINE;
         let _ = crate::features::remote::close_session(here, served, undo, cx);

@@ -415,6 +415,28 @@ fn same_row(old: &Item, new: &Item) -> bool {
 }
 
 impl SessionView {
+    /// Older pages show, with the surface `details` were then; `None`: the
+    /// live end again.
+    #[cfg(test)]
+    pub(crate) fn read_older(&mut self, details: Option<Value>, cx: &mut Context<Self>) {
+        let shown = std::mem::take(&mut self.transcript);
+        let live = self.history.detached.take().unwrap_or(shown);
+        match details {
+            Some(details) => {
+                self.history.detached = Some(live);
+                self.transcript.items.push(Item::Custom {
+                    kind: gentle_core::genui::EVENT_MESSAGE.into(),
+                    text: String::new(),
+                    details,
+                });
+            }
+            None => self.transcript = live,
+        }
+        self.transcript.touch_all();
+        self.sync_view(cx);
+        cx.notify();
+    }
+
     /// Shell rows belong to the same live tail as incoming agent events.
     /// Paging is suspended while a shell is active, so its index stays valid.
     pub(super) fn live_transcript(&mut self) -> &mut Transcript {

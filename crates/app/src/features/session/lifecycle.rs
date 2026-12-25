@@ -854,6 +854,8 @@ impl SessionView {
                     this.genui.keep_edits_for(Some(&file), &[], cx);
                 }
                 this.show_preloaded(messages, cx);
+                // A pane has its surface before the tab is drawn without it.
+                this.sync_view(cx);
             });
         });
     }

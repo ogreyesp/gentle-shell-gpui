@@ -393,13 +393,14 @@ impl GenUi {
         }
     }
 
-    /// The conversation is saved in `file`: its panes keep that.
-    pub fn name_panes(&mut self, file: Option<&Path>, cx: &mut App) {
+    /// The conversation is saved in `file` and its agent runs in the session
+    /// `served` of this machine's server: its panes keep that.
+    pub fn name_panes(&mut self, file: Option<&Path>, served: Option<&str>, cx: &mut App) {
         self.news |= self.named.as_deref() != file;
         self.named = file.map(Path::to_path_buf);
         for apart in self.apart.values() {
             if let Host::Pane(pane) = &apart.host {
-                let _ = pane.update(cx, |pane, _| pane.saved_in(file));
+                let _ = pane.update(cx, |pane, _| pane.saved_in(file, served));
             }
         }
     }
@@ -439,6 +440,10 @@ impl GenUi {
         let now = self.conversation;
         let left = |(id, apart): (&String, &Apart)| (apart.conversation != now).then(|| id.clone());
         for id in self.apart.iter().filter_map(left).collect::<Vec<_>>() {
+            // Its agent goes on with another one.
+            if let Some(Host::Pane(pane)) = self.apart.get(&id).map(|apart| &apart.host) {
+                let _ = pane.update(cx, |pane, _| pane.serve(None));
+            }
             self.leave(&id, cx);
         }
     }

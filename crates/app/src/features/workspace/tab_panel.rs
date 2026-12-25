@@ -578,6 +578,10 @@ impl Workspace {
         let original_active = space_ref.active;
 
         self.remember_closes(space, &removals, cx);
+        let tabs = &self.spaces[space].tabs;
+        let undoable = !removals
+            .iter()
+            .all(|(index, built)| *built && self.only_lost_surfaces(&tabs[*index].leaves(), cx));
 
         // Remove from highest index to lowest so indices stay valid.
         let indices: Vec<usize> = removals.iter().map(|(i, _)| *i).collect();
@@ -592,6 +596,9 @@ impl Workspace {
             }
         }
 
+        if undoable {
+            self.announce_close(window, cx);
+        }
         self.finish_multi_tab_close(space, original_len, original_active, &removals, window, cx);
     }
 
@@ -608,7 +615,6 @@ impl Workspace {
         self.spaces[space].active =
             gentle_core::workspaces::active_after_removals(original_len, original_active, &removed);
         self.prune_tab_selection(cx);
-        self.announce_close(window, cx);
         if self.spaces[space].tabs.is_empty() {
             // Kept, the shown workspace gets a fresh agent tab.
             self.after_last_tab(space, window, cx, |this, space, window, cx| {

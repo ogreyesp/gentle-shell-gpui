@@ -201,6 +201,47 @@ impl Workspace {
         window.push_notification(note, cx);
     }
 
+    /// `closed` without the conversations something has again since: a second
+    /// agent would write the same file. A canvas comes back for another one;
+    /// `None` when nothing else is left, and the one there is shown.
+    fn without_open_ones(
+        &mut self,
+        mut closed: Closed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Closed> {
+        let mut open = None;
+        let layout = closed.layout.filter_map(&mut |slot| {
+            let mut slot = slot.clone();
+            if let Slot::Closed(saved) = &mut slot
+                && let Some(file) = saved.conversation().cloned()
+            {
+                let agent = saved.kind == PaneKind::Agent;
+                match self.holder(&file, saved.served.as_deref(), window, cx) {
+                    Ok(pane) if agent => {
+                        open = Some((pane, file, saved.served.clone()));
+                        return None;
+                    }
+                    Ok(_) => saved.session = None,
+                    Err(follow) if agent => saved.served = follow,
+                    Err(_) => {}
+                }
+            }
+            Some(slot)
+        });
+        let Some((pane, file, served)) = open else {
+            closed.layout = layout?;
+            return Some(closed);
+        };
+        let closes = |slot: &Slot| !matches!(slot, Slot::Open(_));
+        if let Some(layout) = layout.filter(|layout| layout.leaves().iter().any(closes)) {
+            closed.layout = layout;
+            return Some(closed);
+        }
+        self.show_holder(pane, file, served.as_deref(), window, cx);
+        None
+    }
+
     /// Bring back the last thing closed, where it was.
     pub(super) fn reopen_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(closed) = self.closed.pop() else {
@@ -208,6 +249,9 @@ impl Workspace {
         };
         // Its notice (if still up) would now point at the close before it.
         window.remove_notification::<Closed>(cx);
+        let Some(closed) = self.without_open_ones(closed, window, cx) else {
+            return;
+        };
         let space = closed.space;
         let Some(target) = self.spaces.get(space) else {
             return;

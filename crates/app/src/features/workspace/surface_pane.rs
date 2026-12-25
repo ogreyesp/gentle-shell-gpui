@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::features::genui::{self, SurfacePane, SurfacePaneEvent};
+use crate::features::remote;
 use crate::shared::language;
 
 #[cfg(test)]
@@ -53,9 +54,6 @@ impl Workspace {
             self.panes.insert(id, new);
             self.reveal_pane(id, window, cx);
             return;
-        }
-        if !self.tab().is_some_and(|tab| tab.state.contains(&owner)) {
-            self.reveal_pane(owner, window, cx);
         }
         match self.room_beside(owner, window) {
             Some(axis) => self.split_built_pane(owner, pane, axis, false, window, cx),
@@ -118,8 +116,6 @@ impl Workspace {
                     self.focus_active(window, cx);
                 }
                 self.schedule_save(cx);
-                // Changed while the window was drawn, it asked for no frame.
-                App::notify(cx, view.entity_id());
                 cx.notify();
             }
         }
@@ -133,27 +129,115 @@ impl Workspace {
         waiting
     }
 
-    /// The pane whose agent has the conversation `file`.
-    fn conversation_pane(&self, file: &Path, cx: &App) -> Option<PaneId> {
+    /// The pane whose agent has the conversation `file`: by that file, or by
+    /// the session `served` it runs in while its file isn't known.
+    fn conversation_pane(&self, file: &Path, served: Option<&str>, cx: &App) -> Option<PaneId> {
         self.panes.keys().copied().find(|id| {
             self.pane_agent(*id, cx).is_some_and(|agent| {
-                let agent = agent.read(cx);
-                let shown = agent.launching_session().cloned();
-                let shown = shown.or_else(|| agent.session_file());
-                shown.is_some_and(|shown| same_file(&shown, file))
+                let (own, runs_in) = agent.read(cx).conversation_here();
+                is_it(own.as_ref(), runs_in, file, served)
             })
         })
+    }
+
+    /// Whether an agent may be started on the conversation `file`, last seen
+    /// in the session `served`: every way a surface's pane leads to one asks
+    /// here. `Ok`: no, that pane has it or is to have it: its agent does, it
+    /// is a canvas saved with it and no agent open, or its tab wasn't shown
+    /// since the app opened (it is built for this). `Err`: yes, following
+    /// that session, which this machine's server runs with no tab, if any.
+    pub(super) fn holder(
+        &mut self,
+        file: &Path,
+        served: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PaneId, Option<String>> {
+        let kept = kept_session(file, served, cx);
+        let served = kept.as_deref();
+        let built = |this: &Self, cx: &App| {
+            let canvas = |id: &PaneId| {
+                let own = this.panes[id].session_file.as_ref();
+                own.is_some_and(|own| same_file(own, file) && own.exists())
+                    && this.canvas_view(*id).is_some()
+                    && this.pane_agent(*id, cx).is_none()
+            };
+            this.conversation_pane(file, served, cx)
+                .or_else(|| this.panes.keys().copied().find(canvas))
+        };
+        if let Some(id) = built(self, cx) {
+            return Ok(id);
+        }
+        let has = |tab: &Tab| {
+            let saved = tab.state.unbuilt().map(|saved| saved.layout.leaves());
+            saved.unwrap_or_default().iter().any(|pane| {
+                let runs_in = pane.holds().map(String::as_str);
+                is_it(pane.conversation(), runs_in, file, served)
+            })
+        };
+        let unbuilt = self
+            .spaces
+            .iter()
+            .enumerate()
+            .find_map(|(space, entry)| Some((space, entry.tabs.iter().position(has)?)));
+        if let Some((space, tab)) = unbuilt {
+            self.ensure_tab_built(space, tab, window, cx);
+            if let Some(id) = built(self, cx) {
+                return Ok(id);
+            }
+        }
+        // One a tab has by now goes on with another conversation.
+        Err(kept.filter(|id| !self.served_here(cx).contains(id)))
+    }
+
+    /// Show the conversation `file` in `pane`, which has it ([`Self::holder`]):
+    /// over a canvas, its agent opens on it.
+    pub(super) fn show_holder(
+        &mut self,
+        pane: PaneId,
+        file: PathBuf,
+        served: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_pane(pane, window, cx);
+        if let Some(canvas) = self.canvas_view(pane) {
+            let served = kept_session(&file, served, cx);
+            canvas.update(cx, |canvas, cx| canvas.show_agent(file, served, window, cx));
+        }
+    }
+
+    /// `agent` is about to close: the panes that wait for its conversation
+    /// keep the session it runs in too, which can go on without a tab.
+    pub(super) fn remember_served(&self, agent: &Entity<SessionView>, cx: &mut App) {
+        let (Some(file), served) = agent.read(cx).conversation_here() else {
+            return;
+        };
+        let served = served.map(str::to_string);
+        for (_, view) in self.waiting_panes(cx) {
+            if view
+                .read(cx)
+                .file()
+                .is_some_and(|own| same_file(own, &file))
+            {
+                view.update(cx, |view, _| view.serve(served.as_deref()));
+            }
+        }
     }
 
     /// Each pane that waits gets its surface from the tab that has its
     /// conversation loaded.
     pub(super) fn fill_surface_panes(&self, cx: &mut App) {
         for (_, view) in self.waiting_panes(cx) {
-            let file = view.read(cx).file().cloned();
-            let agent = file
-                .and_then(|file| self.conversation_pane(&file, cx))
+            let own = view.read(cx);
+            let agent = own
+                .file()
+                .and_then(|file| self.conversation_pane(file, own.served(), cx))
                 .and_then(|pane| self.pane_agent(pane, cx));
             if let Some(agent) = agent {
+                let (_, served) = agent.read(cx).conversation_here();
+                let served = served.map(str::to_string);
+                view.update(cx, |view, _| view.serve(served.as_deref()));
                 agent.update(cx, |agent, cx| agent.fill_surface_pane(&view, cx));
             } else {
                 view.update(cx, |view, cx| view.unloaded(cx));
@@ -177,14 +261,15 @@ impl Workspace {
         let file = saved.session.clone();
         let file = file.filter(|file| panes::may_resume(file, &saved.cwd))?;
         let title = saved.title.clone().unwrap_or_default();
-        let view = cx.new(|cx| SurfacePane::new(id, Some(file), title, cx));
+        let served = saved.served.clone();
+        let view = cx.new(|cx| SurfacePane::new(id, Some(file), served, title, cx));
         // Once it is in its tab.
         cx.defer_in(window, |this, _, cx| this.fill_surface_panes(cx));
         Some(self.register_surface_pane(&view, saved.cwd.clone(), window, cx))
     }
 
-    /// The button of a pane that waits: the tab that has its conversation, or
-    /// a new one beside the pane.
+    /// The button of a pane that waits: what has its conversation, or a new
+    /// tab for it beside the pane.
     fn open_surface_conversation(
         &mut self,
         id: PaneId,
@@ -195,33 +280,28 @@ impl Workspace {
         let Some(file) = view.read(cx).file().cloned() else {
             return;
         };
-        // The tab that has it may not have been shown since the app opened.
-        let unbuilt = self.spaces.iter().enumerate().find_map(|(space, entry)| {
-            let has = |tab: &Tab| {
-                let saved = tab.state.unbuilt().map(|saved| saved.layout.leaves());
-                saved.unwrap_or_default().iter().any(|pane| {
-                    let shown = pane.conversation();
-                    shown.is_some_and(|shown| same_file(shown, &file))
-                })
-            };
-            Some((space, entry.tabs.iter().position(has)?))
-        });
-        if self.conversation_pane(&file, cx).is_none()
-            && let Some((space, tab)) = unbuilt
-        {
-            self.ensure_tab_built(space, tab, window, cx);
-        }
-        if let Some(open) = self.conversation_pane(&file, cx) {
-            self.reveal_pane(open, window, cx);
-            return;
-        }
+        let served = view.read(cx).served().map(str::to_string);
+        let follow = match self.holder(&file, served.as_deref(), window, cx) {
+            Ok(pane) => return self.show_holder(pane, file, served.as_deref(), window, cx),
+            Err(follow) => follow,
+        };
         let cwd = self.panes[&id].cwd.clone();
         if !panes::may_resume(&file, &cwd) {
             let gone = language::text(cx, "workspace.surface.no_conversation");
             window.push_notification(Notification::warning(gone), cx);
             return;
         }
+        // A canvas whose agent is on another one by now isn't saved with it.
+        for pane in self.panes.values_mut() {
+            let own = pane.session_file.as_ref();
+            if pane.session.is_none() && own.is_some_and(|own| same_file(own, &file)) {
+                pane.session_file = None;
+            }
+        }
         let agent = self.new_agent_pane(cwd, None, Some(file), false, window, cx);
+        if let Some(agent) = self.pane_agent(agent, cx) {
+            agent.update(cx, |agent, _| agent.follow_served(follow));
+        }
         self.reveal_pane(id, window, cx);
         match self.room_beside(id, window) {
             Some(axis) => self.split_built_pane(id, agent, axis, true, window, cx),
@@ -230,12 +310,53 @@ impl Workspace {
         self.start_shown(window, cx);
     }
 
+    /// Whether `panes`, which close, are only surfaces that can't be brought
+    /// back: there is nothing to offer, and the notice would name what was
+    /// closed before.
+    pub(super) fn only_lost_surfaces(&self, panes: &[PaneId], cx: &App) -> bool {
+        panes
+            .iter()
+            .all(|id| self.surface_pane(*id).is_some() && self.saved_pane(*id, cx).is_none())
+    }
+
     /// Where a pane beside `pane`, of the shown tab, leaves both their room.
     fn room_beside(&self, pane: PaneId, window: &Window) -> Option<SplitAxis> {
         let (w, h) = self.measured_pane(pane, window)?;
         [SplitAxis::Horizontal, SplitAxis::Vertical]
             .into_iter()
             .find(|axis| fits_split(*axis, w, h))
+    }
+}
+
+/// The session of this machine's server that runs the conversation `file`: the
+/// one it lists with that file, else `served`, where it was last seen (one
+/// closed a moment ago is kept but not listed), unless it is listed with
+/// another. Whether it is still there is known when an agent starts
+/// (`remote::start_here`).
+fn kept_session(file: &Path, served: Option<&str>, cx: &App) -> Option<String> {
+    let here = remote::get(cx).and_then(|remote| {
+        let mut machines = remote.machines().iter();
+        machines.find(|machine| machine.saved.is_this_machine())
+    });
+    let mut other = false;
+    for session in here.iter().flat_map(|machine| &machine.sessions) {
+        let own = session.session_file.as_ref();
+        match own.map(|own| same_file(Path::new(own), file)) {
+            Some(true) => return Some(session.id.clone()),
+            Some(false) => other |= Some(session.id.as_str()) == served,
+            None => {}
+        }
+    }
+    served.filter(|_| !other).map(str::to_string)
+}
+
+/// Whether the conversation saved in `own`, which runs in the session
+/// `runs_in`, is `file`'s: the session `served` tells while its file isn't
+/// known.
+fn is_it(own: Option<&PathBuf>, runs_in: Option<&str>, file: &Path, served: Option<&str>) -> bool {
+    match own {
+        Some(own) => same_file(own, file),
+        None => served.is_some() && runs_in == served,
     }
 }
 
