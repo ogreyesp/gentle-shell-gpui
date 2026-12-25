@@ -711,7 +711,7 @@ impl GenUi {
     /// The pinned surface `id`, unless it is drawn somewhere else: then the
     /// side panel leaves it out, and its pin is only remembered.
     fn at_side(&self, id: &str) -> Option<&Surface> {
-        self.surface(id)
+        self.surface(id).filter(|_| !self.is_apart(id))
     }
 
     /// How many surfaces the side panel has a tab for.

@@ -533,28 +533,65 @@ fn the_session_hears_its_window(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Drawn in one window at a time, it settles in each: neither goes on asking
+/// for frames, however often it goes and comes back.
+#[gpui::test]
+fn both_windows_settle(cx: &mut TestAppContext) {
+    /// The frames `cx`'s window still asks for after a few.
+    fn asked_for(cx: &mut VisualTestContext) -> usize {
+        for _ in 0..12 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx))
+    }
+    let mut t = start(cx);
+    for (kind, spec) in [
+        ("kanban", board()),
+        ("table", json!({"columns": [{"key": "a", "label": "A"}], "rows": [{"a": 1}]})),
+        ("diagram", json!({"nodes": [{"id": "a", "label": "A"}]})),
+        ("erd", json!({"tables": [{"id": "users", "columns": ["id"]}]})),
+    ] {
+        t.show(kind, 1, kind, spec);
+        t.pin(kind, true);
+        for _ in 0..2 {
+            let mut own = t.open();
+            assert_eq!((asked_for(t.cx), asked_for(&mut own)), (0, 0), "{kind} away");
+            // Nor draws again on its own.
+            super::super::view::RENDERS.with(|renders| renders.set(0));
+            t.cx.executor().advance_clock(Duration::from_secs(3));
+            assert_eq!((asked_for(t.cx), asked_for(&mut own)), (0, 0), "{kind} later");
+            assert_eq!(super::super::view::RENDERS.with(|renders| renders.get()), 0, "{kind}");
+            click(&mut own, BACK);
+            assert_eq!((t.windows().len(), asked_for(t.cx)), (0, 0), "{kind} back");
+        }
+        t.pin(kind, false);
+    }
+}
+
 /// Each window has its keyboard: a field done with there gives it back to
 /// the surface there, though the main window drew in between.
 #[gpui::test]
 fn its_fields_leave_the_composer_its_keyboard(cx: &mut TestAppContext) {
     let mut t = start(cx);
-    t.show("map", 1, "diagram", json!({"nodes": [{"id": "a", "label": "A"}]}));
+    t.show("map", 1, "erd", json!({"tables": [{"id": "users", "columns": ["id"]}]}));
     let mut own = t.open();
     let composer = t.view.read_with(t.cx, |view, _| view.composer());
     let focus = composer.read_with(t.cx, |state, cx| gpui_kit::Focusable::focus_handle(state, cx));
     t.cx.update(|window, cx| window.focus(&focus, cx));
     t.cx.run_until_parked();
-    click(&mut own, "genui-add");
-    own.simulate_input("Cache");
+    click(&mut own, "genui-panel-add");
+    own.simulate_input("orders");
     t.view.update(t.cx, |_, cx| cx.notify());
     t.cx.run_until_parked();
     own.simulate_keystrokes("enter");
     own.run_until_parked();
     assert!(t.cx.update(|window, _| focus.is_focused(window)));
     // The surface has it: a key acts on what is selected.
-    assert!(drawn(&mut own, "genui-send"));
+    assert!(drawn(&mut own, SEND));
     own.simulate_keystrokes("backspace");
-    assert!(!drawn(&mut own, "genui-send"));
+    assert!(!drawn(&mut own, SEND));
 }
 
 /// Send and the extension's answer, through a server.
