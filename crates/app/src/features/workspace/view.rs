@@ -1623,6 +1623,7 @@ exec /bin/cat >/dev/null
                             session: None,
                             title: None,
                             served: None,
+                            surface: None,
                         }),
                         pinned: false,
                         focused: 0,
@@ -3176,7 +3177,7 @@ exec /bin/cat >/dev/null
         });
     }
 
-    fn agent_window(
+    pub(in crate::features::workspace) fn agent_window(
         cx: &mut TestAppContext,
     ) -> (
         gpui_kit::Entity<Workspace>,

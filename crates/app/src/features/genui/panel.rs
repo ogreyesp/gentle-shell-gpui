@@ -1148,7 +1148,7 @@ impl PanelView {
                             cx,
                         ))
                     })
-                    .child(super::share::window(&self.env, cx))
+                    .children(super::share::places(&self.env, cx))
                     .children((!self.env.apart).then(|| {
                         tool(
                             "genui-panel-expand",

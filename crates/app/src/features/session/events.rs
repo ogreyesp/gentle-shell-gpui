@@ -1,6 +1,7 @@
 //! What the backend sends a tab: RPC events, extension UI requests, stderr
 //! and exit, and the working-tree refreshes a turn's tool calls schedule.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::WindowExt as _;
@@ -14,7 +15,9 @@ use super::state::desktop;
 use super::state::{BackendStatus, Dialog, TurnActivity};
 use super::{SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
-use crate::features::genui::{self, DiagramEvent, Surface, TemplatesEvent, TemplatesView};
+use crate::features::genui::{
+    self, DiagramEvent, Surface, SurfacePane, TemplatesEvent, TemplatesView,
+};
 use crate::features::git;
 use crate::shared::language;
 use gentle_core::tools;
@@ -949,10 +952,59 @@ impl SessionView {
         })
     }
 
+    /// Take `surface` to a pane beside this tab's, or show the one it is in.
+    fn open_surface_pane(
+        &mut self,
+        surface: &Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = surface.id(cx);
+        if self.genui.in_pane(&id) {
+            self.genui.bring_forward(&id, cx);
+            return;
+        }
+        // From its own window, the pane shows here.
+        self.come_forward_for(surface, window, cx);
+        let file = self.launching_session().cloned();
+        let file = file.or_else(|| self.session_file());
+        let pane = cx.new(|cx| SurfacePane::new(id.clone(), file, String::new(), cx));
+        let left = self.pane_left(id.clone(), &pane, cx);
+        if self.genui.take_to_pane(&id, &pane, left, cx) {
+            cx.emit(SessionEvent::SurfacePane(pane));
+        }
+        cx.notify();
+    }
+
+    /// Give `pane`, which waits for a surface of the conversation shown here,
+    /// that surface.
+    pub fn fill_surface_pane(&mut self, pane: &Entity<SurfacePane>, cx: &mut Context<Self>) {
+        // Nothing is loaded: that says nothing of what is in it.
+        if self.transcript.items.is_empty() {
+            return;
+        }
+        let left = self.pane_left(pane.read(cx).id().to_string(), pane, cx);
+        self.genui.fill_pane(pane, left, cx);
+        self.watch_surfaces(cx);
+        cx.notify();
+    }
+
+    /// What `pane` runs when it is closed: the surface `id` is here again.
+    fn pane_left(&self, id: String, pane: &Entity<SurfacePane>, cx: &Context<Self>) -> genui::Left {
+        let (this, pane) = (cx.weak_entity(), pane.entity_id());
+        Rc::new(move |cx| {
+            let _ = this.update(cx, |this, cx| {
+                if this.genui.left_pane(&id, Some(pane), cx) {
+                    cx.notify();
+                }
+            });
+        })
+    }
+
     /// Take the surface `id` to a window of its own, or bring forward the
     /// one it is in.
     fn open_surface_window(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.genui.bring_forward(&id, cx) {
+        if !self.genui.in_pane(&id) && self.genui.bring_forward(&id, cx) {
             return;
         }
         let Some((surface, request)) = self.genui.take_apart(&id, cx) else {
@@ -1039,7 +1091,8 @@ impl SessionView {
     /// What a surface in its own window asked for shows in this tab: bring
     /// the main window and the tab forward.
     fn come_forward_for(&self, surface: &Surface, window: &Window, cx: &mut Context<Self>) {
-        if self.genui.is_apart(&surface.id(cx)) {
+        let id = surface.id(cx);
+        if self.genui.is_apart(&id) && !self.genui.in_pane(&id) {
             window.activate_window();
             cx.emit(SessionEvent::ComeForward);
         }
@@ -1069,7 +1122,12 @@ impl SessionView {
                         state.focus(window, cx);
                     }
                 });
-                self.come_forward_for(surface, window, cx);
+                // A file or a page opens beside the pane; the answer is here.
+                if self.genui.in_pane(&surface.id(cx)) {
+                    cx.emit(SessionEvent::Reveal);
+                } else {
+                    self.come_forward_for(surface, window, cx);
+                }
             }
             DiagramEvent::Expand => {
                 let id = surface.id(cx);
@@ -1099,13 +1157,18 @@ impl SessionView {
                 let id = surface.id(cx);
                 self.open_surface_window(id, cx);
             }
+            DiagramEvent::Pane => self.open_surface_pane(surface, window, cx),
             // Its window closing brings it back, however it is closed.
             DiagramEvent::Apart(false) => {
                 let id = surface.id(cx);
                 match self.genui.window_of(&id) {
                     Some(own) => genui::close_window(own, cx),
-                    // Still on its way: it isn't made.
-                    None if self.genui.came_back(&id, None, cx) => cx.notify(),
+                    // In a pane, or still on its way: that one isn't made.
+                    None if self.genui.left_pane(&id, None, cx)
+                        || self.genui.came_back(&id, None, cx) =>
+                    {
+                        cx.notify()
+                    }
                     None => {}
                 }
             }

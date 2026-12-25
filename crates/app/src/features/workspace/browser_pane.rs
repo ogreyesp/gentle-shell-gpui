@@ -15,22 +15,8 @@ impl Workspace {
         let item = BrowserPanel::pane_item(panel, cx);
         let pane = self.register_built_pane(item, self.active_cwd(cx), None, cx);
         panel.update(cx, |panel, cx| panel.set_pane(Some(pane), cx));
-        let target = self.tab().and_then(|tab| {
-            let focus = tab.focused()?;
-            let (mut width, height) = self.pane_area(window);
-            let (measured, _) = self.browser_dock_room.get();
-            if measured > 0. {
-                width = measured;
-            }
-            let scale = f32::from(window.rem_size()) / 16.;
-            let mut leaves = Vec::new();
-            leaf_sizes(
-                tab.built_tree()?,
-                width / scale,
-                height / scale,
-                &mut leaves,
-            );
-            let (_, w, h) = leaves.into_iter().find(|(id, ..)| *id == focus)?;
+        let target = self.focused_pane().and_then(|focus| {
+            let (w, h) = self.measured_pane(focus, window)?;
             Some((focus, tile_axis(w, h)?))
         });
         if let Some((focused, axis)) = target {
@@ -41,8 +27,25 @@ impl Workspace {
         self.tile_stages(window, cx);
     }
 
-    /// Take the leaf out of its actual tab (not necessarily the shown one).
-    /// Removing its last leaf removes the tab, not the workspace or the stage.
+    /// The size at 100 % of a pane of the shown tab, as the docks leave it.
+    pub(super) fn measured_pane(&self, pane: PaneId, window: &Window) -> Option<(f32, f32)> {
+        let (mut width, height) = self.pane_area(window);
+        let (measured, _) = self.browser_dock_room.get();
+        if measured > 0. {
+            width = measured;
+        }
+        let scale = f32::from(window.rem_size()) / 16.;
+        let mut leaves = Vec::new();
+        leaf_sizes(
+            self.tab()?.built_tree()?,
+            width / scale,
+            height / scale,
+            &mut leaves,
+        );
+        let (_, w, h) = leaves.into_iter().find(|(id, ..)| *id == pane)?;
+        Some((w, h))
+    }
+
     pub(super) fn detach_browser(
         &mut self,
         panel: &Entity<BrowserPanel>,
@@ -53,6 +56,18 @@ impl Workspace {
             return;
         };
         panel.update(cx, |p, cx| p.set_pane(None, cx));
+        self.take_pane_out(pane, window, cx);
+    }
+
+    /// Take the leaf out of its actual tab (not necessarily the shown one),
+    /// what it shows being somewhere else. Removing its last leaf removes the
+    /// tab, not the workspace.
+    pub(super) fn take_pane_out(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((space, index)) = self.pane_location(pane) else {
             return;
         };

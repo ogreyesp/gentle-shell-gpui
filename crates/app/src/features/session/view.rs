@@ -300,6 +300,7 @@ impl SessionView {
         let items = &self.transcript.items;
         self.genui.keep_edits_for(session.as_deref(), items, cx);
         self.genui.leave_others(cx);
+        self.genui.name_panes(session.as_deref(), cx);
         let dirty = self.transcript.take_dirty();
         if let Some(dirty) = dirty {
             if dirty.reset {
@@ -354,6 +355,9 @@ impl SessionView {
             self.genui.restore_pins(session.as_deref(), cx);
         }
         self.watch_surfaces(cx);
+        if self.genui.take_news() {
+            cx.emit(super::SessionEvent::SurfacesChanged);
+        }
         self.genui.restore_edits(&self.transcript.items, cx);
         self.keep_edits(cx);
         // A new step joins the run before it, and a turn that starts or
@@ -381,7 +385,7 @@ impl SessionView {
         self.sync_live(cx);
         // Reading a surface while this window draws takes it from the one it
         // is in: with one away, they get their data once it is drawn.
-        if self.drawing && self.genui.any_apart() {
+        if self.drawing && self.genui.any_window() {
             let this = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = this.update(cx, |this, cx| this.sync_genui_live(cx));

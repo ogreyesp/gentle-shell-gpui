@@ -1,7 +1,10 @@
-//! A surface in a window of its own, for a second monitor: the same live
-//! view the session owns, drawn there and nowhere else until that window
-//! closes ([`GenUi::came_back`]). The session opens it and hears its events
-//! as always; the window holds only the view.
+//! A surface away from its conversation: in a window of its own, for a
+//! second monitor, or in a pane of the workspace (`pane.rs`). It is the same
+//! live view the session owns, drawn there and nowhere else until that window
+//! or pane closes ([`GenUi::came_back`], [`GenUi::left_pane`]). The session
+//! opens it and hears its events as always; its host holds only the view.
+
+use std::path::Path;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -9,8 +12,9 @@ use gpui_kit::component::{TitleBar, v_flex};
 use gpui_kit::*;
 
 use super::form::TextField;
+use super::pane::{Left, SurfacePane, SurfacePaneEvent};
 use super::panel::Body;
-use super::{DiagramView, GenUi, PanelView, Surface};
+use super::{DiagramView, GenUi, PanelView, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::features::workspace::{self, ClosePane, CloseTab};
 use crate::shared::{themes, ui};
 
@@ -20,10 +24,30 @@ const SIZE: (f32, f32) = (960., 680.);
 const MIN: (f32, f32) = (360., 280.);
 const OFFSET: f32 = 48.;
 
-/// A surface that is in a window of its own.
+/// Where a surface away from its conversation is.
+enum Host {
+    /// Its window opens.
+    Opening,
+    Window(AnyWindowHandle, WeakEntity<SurfaceWindow>),
+    Pane(WeakEntity<SurfacePane>),
+}
+
+impl Host {
+    /// The surface isn't there any more: the window or the pane goes.
+    fn dismiss(&self, cx: &mut App) {
+        match self {
+            Self::Opening => {}
+            Self::Window(window, _) => close(*window, cx),
+            Self::Pane(pane) => {
+                let _ = pane.update(cx, |pane, cx| pane.gone(cx));
+            }
+        }
+    }
+}
+
+/// A surface that is in a window of its own, or in a pane.
 pub(super) struct Apart {
-    /// `None` while it opens.
-    window: Option<(AnyWindowHandle, WeakEntity<SurfaceWindow>)>,
+    host: Host,
     /// Which request it was opened for: one called off and made again before
     /// its window came is another.
     request: u64,
@@ -165,51 +189,106 @@ pub fn close(window: AnyWindowHandle, cx: &mut App) {
 }
 
 impl GenUi {
-    /// Whether `id` is in a window of its own (or on its way there).
+    /// Whether `id` is in a window of its own (or on its way there), or in
+    /// a pane.
     pub fn is_apart(&self, id: &str) -> bool {
         self.apart.contains_key(id)
     }
 
-    /// Whether any surface is, so the main window doesn't draw them all.
-    pub fn any_apart(&self) -> bool {
-        !self.apart.is_empty()
+    pub fn in_pane(&self, id: &str) -> bool {
+        let apart = self.apart.get(id);
+        apart.is_some_and(|apart| matches!(apart.host, Host::Pane(_)))
+    }
+
+    /// Whether any surface is in a window, so the main one doesn't draw them
+    /// all.
+    pub fn any_window(&self) -> bool {
+        self.apart.keys().any(|id| !self.in_pane(id))
     }
 
     /// The window `id` is in, once it is open.
     pub fn window_of(&self, id: &str) -> Option<AnyWindowHandle> {
-        Some(self.apart.get(id)?.window.as_ref()?.0)
-    }
-
-    /// Bring the window of `id` forward; whether it is in one.
-    pub fn bring_forward(&self, id: &str, cx: &mut App) -> bool {
-        if let Some(window) = self.window_of(id) {
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, _| window.activate_window());
-            });
+        match &self.apart.get(id)?.host {
+            Host::Window(window, _) => Some(*window),
+            Host::Opening | Host::Pane(_) => None,
         }
-        self.is_apart(id)
     }
 
-    /// `id` leaves the places it is drawn in for the window about to open.
-    /// With the number of this request.
-    pub fn take_apart(&mut self, id: &str, cx: &mut App) -> Option<(Surface, u64)> {
+    /// Bring the window or the pane of `id` forward; whether it is in one.
+    pub fn bring_forward(&self, id: &str, cx: &mut App) -> bool {
+        let Some(apart) = self.apart.get(id) else {
+            return false;
+        };
+        match &apart.host {
+            Host::Opening => {}
+            Host::Window(window, _) => {
+                let window = *window;
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                });
+            }
+            Host::Pane(pane) => {
+                let _ = pane.update(cx, |_, cx| cx.emit(SurfacePaneEvent::Reveal));
+            }
+        }
+        true
+    }
+
+    /// `id` leaves the places it is drawn in, the host it had included, for
+    /// `host`.
+    fn go_apart(&mut self, id: &str, host: Host, cx: &mut App) -> Option<Surface> {
         let surface = self.surface(id).cloned()?;
         self.requests += 1;
-        let expanded = self.expanded.as_deref() == Some(id);
+        let pane = matches!(host, Host::Pane(_));
+        let was = self.apart.remove(id);
+        // From one host to the other, it still goes back where it was first.
+        let expanded = was.as_ref().map_or_else(
+            || self.expanded.as_deref() == Some(id),
+            |apart| apart.expanded,
+        );
+        if let Some(was) = was {
+            was.host.dismiss(cx);
+        }
         self.apart.insert(
             id.to_string(),
             Apart {
-                window: None,
+                host,
                 request: self.requests,
                 conversation: self.conversation,
                 expanded,
             },
         );
-        if expanded {
+        if self.expanded.as_deref() == Some(id) {
             self.set_expanded(None, cx);
         }
-        surface.set_apart(true, cx);
+        surface.set_apart(true, pane, cx);
+        Some(surface)
+    }
+
+    /// `id` goes to the window about to open. With the number of this
+    /// request.
+    pub fn take_apart(&mut self, id: &str, cx: &mut App) -> Option<(Surface, u64)> {
+        let surface = self.go_apart(id, Host::Opening, cx)?;
         Some((surface, self.requests))
+    }
+
+    /// `id` goes to `pane`, which calls `left` when it is closed. Whether it
+    /// can: it is here, and not a page.
+    pub fn take_to_pane(
+        &mut self,
+        id: &str,
+        pane: &Entity<SurfacePane>,
+        left: Left,
+        cx: &mut App,
+    ) -> bool {
+        if matches!(self.surface(id), None | Some(Surface::Html(_))) {
+            return false;
+        }
+        let Some(surface) = self.go_apart(id, Host::Pane(pane.downgrade()), cx) else {
+            return false;
+        };
+        pane.update(cx, |pane, cx| pane.show(surface, left, cx));
+        true
     }
 
     /// Whether the window asked for with `request` hasn't been called off.
@@ -231,7 +310,7 @@ impl GenUi {
         let Some(apart) = apart.filter(|apart| apart.request == request) else {
             return false;
         };
-        apart.window = Some((window, host));
+        apart.host = Host::Window(window, host);
         true
     }
 
@@ -239,41 +318,118 @@ impl GenUi {
     /// comes): the surface is drawn where it was again. Whether anything
     /// changed: another window can be the one it is in by now.
     pub fn came_back(&mut self, id: &str, window: Option<WindowId>, cx: &mut App) -> bool {
-        let own = |apart: &Apart| apart.window.as_ref().map(|(own, _)| own.window_id());
-        if self.apart.get(id).is_none_or(|apart| own(apart) != window) {
+        let own = match self.apart.get(id).map(|apart| &apart.host) {
+            None | Some(Host::Pane(_)) => return false,
+            Some(Host::Opening) => None,
+            Some(Host::Window(own, _)) => Some(own.window_id()),
+        };
+        if own != window {
             return false;
         }
+        self.return_here(id, cx);
+        true
+    }
+
+    /// `pane`, where `id` was, is closed (`None`: it goes now, asked from the
+    /// conversation or its header). Whether it was there.
+    pub fn left_pane(&mut self, id: &str, pane: Option<EntityId>, cx: &mut App) -> bool {
+        let Some(Host::Pane(own)) = self.apart.get(id).map(|apart| &apart.host) else {
+            return false;
+        };
+        match pane {
+            Some(pane) if pane != own.entity_id() => return false,
+            Some(_) => {}
+            None => {
+                let _ = own.update(cx, |own, cx| own.gone(cx));
+            }
+        }
+        self.return_here(id, cx);
+        true
+    }
+
+    fn return_here(&mut self, id: &str, cx: &mut App) {
         let expanded = self.apart.remove(id).is_some_and(|apart| apart.expanded);
         if let Some(surface) = self.surface(id) {
-            surface.set_apart(false, cx);
+            surface.set_apart(false, false, cx);
         }
         let pinned = self.pins.iter().any(|pin| pin == id);
         if expanded && !pinned && self.expanded.is_none() {
             self.set_expanded(Some(id.to_string()), cx);
         }
-        true
     }
 
-    /// Close the window of `id`: the surface, or its conversation, is gone.
+    /// Close the window or the pane of `id`: the surface is gone.
     pub(super) fn drop_apart(&mut self, id: &str, cx: &mut App) {
-        if let Some((window, _)) = self.apart.remove(id).and_then(|apart| apart.window) {
-            close(window, cx);
+        if let Some(apart) = self.apart.remove(id) {
+            apart.host.dismiss(cx);
         }
+        self.settle_back(id, cx);
+    }
+
+    /// The conversation of `id` leaves this tab: its window closes, and its
+    /// pane waits for it.
+    fn leave(&mut self, id: &str, cx: &mut App) {
+        match self.apart.remove(id).map(|apart| apart.host) {
+            Some(Host::Pane(pane)) => {
+                let _ = pane.update(cx, |pane, cx| pane.wait(cx));
+            }
+            Some(host) => host.dismiss(cx),
+            None => {}
+        }
+        self.settle_back(id, cx);
+    }
+
+    fn settle_back(&self, id: &str, cx: &mut App) {
         if let Some(surface) = self.surface(id) {
-            surface.set_apart(false, cx);
+            surface.set_apart(false, false, cx);
         }
     }
 
-    /// Close every window: the session's tab is closed, or its folder
-    /// changes.
+    /// Every surface away leaves with its conversation: the session's tab is
+    /// closed, or its folder changes.
     pub fn close_windows(&mut self, cx: &mut App) {
         for id in self.apart.keys().cloned().collect::<Vec<_>>() {
-            self.drop_apart(&id, cx);
+            self.leave(&id, cx);
+        }
+    }
+
+    /// The conversation is saved in `file`: its panes keep that.
+    pub fn name_panes(&mut self, file: Option<&Path>, cx: &mut App) {
+        self.news |= self.named.as_deref() != file;
+        self.named = file.map(Path::to_path_buf);
+        for apart in self.apart.values() {
+            if let Host::Pane(pane) = &apart.host {
+                let _ = pane.update(cx, |pane, _| pane.saved_in(file));
+            }
+        }
+    }
+
+    /// Whether a pane that waits may find its surface here since the last
+    /// call: the conversation, or a surface of it, came or went.
+    pub fn take_news(&mut self) -> bool {
+        std::mem::take(&mut self.news)
+    }
+
+    /// `pane` waits for a surface of this conversation, which is loaded: give
+    /// it, or say why not. Closed by the agent, or in another place by now,
+    /// the pane goes.
+    pub fn fill_pane(&mut self, pane: &Entity<SurfacePane>, left: Left, cx: &mut App) {
+        let id = pane.read(cx).id().to_string();
+        match id.as_str() {
+            TODO_SURFACE => self.open_todo(cx),
+            TODO_BOARD => self.open_todo_board(cx),
+            _ => {}
+        }
+        let page = matches!(self.surface(&id), Some(Surface::Html(_)));
+        if self.bring_forward(&id, cx) || page || self.ended.contains(&id) {
+            pane.update(cx, |pane, cx| pane.gone(cx));
+        } else if !self.older && !self.take_to_pane(&id, pane, left, cx) {
+            pane.update(cx, |pane, cx| pane.missing(cx));
         }
     }
 
     /// The session shows its conversation number `conversation` from now on.
-    /// The windows of another one's surfaces close with the next
+    /// The windows and panes of another one's surfaces are left with the next
     /// [`Self::leave_others`].
     pub fn turn_to(&mut self, conversation: u64) {
         self.conversation = conversation;
@@ -283,22 +439,26 @@ impl GenUi {
         let now = self.conversation;
         let left = |(id, apart): (&String, &Apart)| (apart.conversation != now).then(|| id.clone());
         for id in self.apart.iter().filter_map(left).collect::<Vec<_>>() {
-            self.drop_apart(&id, cx);
+            self.leave(&id, cx);
         }
     }
 
     /// `id` has another view (the agent shows it as another kind): its
     /// window draws that one. A page has no window yet.
     pub(super) fn renew_apart(&mut self, id: &str, cx: &mut App) {
-        let Some(apart) = self.apart.get(id) else {
+        if !self.is_apart(id) {
             return;
-        };
+        }
         let surface = self.surface(id).cloned();
         let Some(surface) = surface.filter(|s| !matches!(s, Surface::Html(_))) else {
             return self.drop_apart(id, cx);
         };
-        surface.set_apart(true, cx);
-        if let Some((window, host)) = apart.window.clone() {
+        surface.set_apart(true, self.in_pane(id), cx);
+        let host = self.apart.get(id).map(|apart| &apart.host);
+        if let Some(Host::Pane(pane)) = host {
+            let _ = pane.update(cx, |pane, cx| pane.renew(surface, cx));
+        } else if let Some(Host::Window(window, host)) = host {
+            let window = *window;
             let focus = surface.focus(cx);
             let _ = host.update(cx, |host, cx| {
                 host.surface = surface;

@@ -332,7 +332,7 @@ impl DiagramView {
                         DiagramView::source,
                         cx,
                     ))
-                    .child(super::share::window(&self.env, cx))
+                    .children(super::share::places(&self.env, cx))
                     .children((!self.env.apart).then(|| {
                         tool(
                             "genui-expand",
@@ -1357,13 +1357,18 @@ pub(super) fn expanded_row(surface: super::Surface, title: &str, cx: &App) -> An
     .into_any_element()
 }
 
-/// The surface is in a window of its own.
-pub(super) fn apart_row(surface: super::Surface, title: &str, cx: &App) -> AnyElement {
+/// The surface is in a window of its own, or in a `pane`.
+pub(super) fn apart_row(surface: super::Surface, title: &str, pane: bool, cx: &App) -> AnyElement {
+    let (icon, place) = if pane {
+        (IconName::Columns2, "genui.surface.pane")
+    } else {
+        (IconName::PictureInPicture2, "genui.surface.window")
+    };
     row(
-        IconName::PictureInPicture2,
+        icon,
         ui::info(),
         title.to_string(),
-        Some(language::text(cx, "genui.surface.window")),
+        Some(language::text(cx, place)),
     )
     .child(
         ActionButton::new("genui-window-here")

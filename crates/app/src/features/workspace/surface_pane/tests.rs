@@ -1,0 +1,622 @@
+//! A surface in a pane: the way there and back, the pane beside its
+//! session, and what comes back when the app starts again.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use serde_json::{Value, json};
+
+use super::super::view::tests::agent_window;
+use super::super::{PaneId, Workspace};
+use crate::features::session::SessionView;
+use crate::shared::pane::{PaneTree, SplitAxis};
+
+const PANE: &str = "genui-pane";
+const WINDOW: &str = "genui-window";
+const BACK: &str = "genui-window-back";
+const HERE: &str = "genui-window-here";
+const CARD: &str = "genui-card-one";
+
+struct Test {
+    ws: Entity<Workspace>,
+    cx: VisualTestContext,
+    session: Entity<SessionView>,
+    agent: PaneId,
+}
+
+fn start(cx: &mut TestAppContext) -> Test {
+    let (ws, cx, session, agent) = agent_window(cx);
+    cx.simulate_resize(size(px(1500.), px(900.)));
+    cx.run_until_parked();
+    Test {
+        ws,
+        cx,
+        session,
+        agent,
+    }
+}
+
+fn board(version: u64) -> Value {
+    json!({"id": "plan", "version": version, "kind": "kanban", "title": "Plan",
+        "inserted": version == 1, "spec": {"columns": ["Todo", "Done"], "cards": [
+            {"id": "one", "title": "One", "column": "todo", "ref": "Cargo.toml"}]}})
+}
+
+impl Test {
+    /// The agent of the conversation shows `details`.
+    fn show(&mut self, details: Value) {
+        self.session.update_in(&mut self.cx, |view, window, cx| {
+            view.show_surface(details, window, cx)
+        });
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..2 {
+            self.cx.run_until_parked();
+            self.cx.update(|window, _| window.refresh());
+        }
+        self.cx.run_until_parked();
+    }
+
+    /// With no notice over what a test clicks.
+    fn click(&mut self, selector: &'static str) {
+        self.cx.update(|window, cx| window.clear_notifications(cx));
+        self.settle();
+        let at = self.cx.debug_bounds(selector).expect(selector).center();
+        self.cx.simulate_click(at, Modifiers::none());
+        self.settle();
+    }
+
+    fn drawn(&mut self, selector: &'static str) -> bool {
+        self.settle();
+        self.cx.debug_bounds(selector).is_some()
+    }
+
+    /// The panes of the shown tab, in reading order.
+    fn leaves(&mut self) -> Vec<PaneId> {
+        self.settle();
+        self.ws.read_with(&self.cx, |ws, _| {
+            ws.tab().map(|tab| tab.leaves()).unwrap_or_default()
+        })
+    }
+
+    /// The one pane without a session, wherever it is.
+    fn pane(&mut self) -> PaneId {
+        self.settle();
+        self.ws.read_with(&self.cx, |ws, _| {
+            let others = ws.panes.iter().filter(|(_, pane)| pane.session.is_none());
+            let others: Vec<PaneId> = others.map(|(id, _)| *id).collect();
+            assert_eq!(others.len(), 1, "one pane for the surface");
+            others[0]
+        })
+    }
+
+    fn panes(&mut self) -> usize {
+        self.settle();
+        self.ws.read_with(&self.cx, |ws, _| ws.panes.len())
+    }
+
+    fn windows(&mut self) -> usize {
+        self.settle();
+        self.cx.windows().len()
+    }
+
+    fn close(&mut self, pane: PaneId) {
+        self.ws.update_in(&mut self.cx, |ws, window, cx| {
+            ws.reveal_pane(pane, window, cx);
+            ws.close_pane(pane, window, cx)
+        });
+        self.settle();
+    }
+
+    fn focused(&mut self) -> Option<PaneId> {
+        self.settle();
+        self.ws.read_with(&self.cx, |ws, _| ws.focused_pane())
+    }
+
+    fn own_window(&mut self) -> VisualTestContext {
+        self.settle();
+        let main = self.cx.update(|window, _| window.window_handle());
+        let own = self.cx.windows().into_iter().find(|w| *w != main);
+        VisualTestContext::from_window(own.expect("its window"), &self.cx)
+    }
+}
+
+/// The tool takes the surface to a pane on the right of its session; the
+/// conversation says so, and each way back closes the pane.
+#[gpui::test]
+fn a_surface_goes_to_a_pane_and_back(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    for back in [HERE, BACK] {
+        t.click(PANE);
+        let pane = t.pane();
+        assert_eq!(t.leaves(), [t.agent, pane]);
+        assert_eq!(t.focused(), Some(pane));
+        t.ws.read_with(&t.cx, |ws, cx| {
+            let tree = ws.tab().unwrap().built_tree().unwrap();
+            let axis = match tree {
+                PaneTree::Split { axis, .. } => *axis,
+                _ => panic!("a split"),
+            };
+            assert_eq!(axis, SplitAxis::Horizontal);
+            assert_eq!(ws.pane_title(pane), "Plan");
+            assert!(ws.pane_agent(pane, cx).is_none(), "never the agent's own");
+        });
+        // Drawn there only, with no Pin or Expand.
+        let here = t.cx.debug_bounds(HERE).expect("where it went");
+        assert!(t.cx.debug_bounds(CARD).unwrap().left() > here.right());
+        assert!(!t.drawn("genui-pin") && !t.drawn("genui-panel-expand") && !t.drawn(PANE));
+        t.click(back);
+        assert_eq!(t.leaves(), [t.agent], "{back}");
+        assert_eq!(t.panes(), 1);
+        assert!(t.drawn(CARD) && !t.drawn(HERE));
+        assert_eq!(t.focused(), Some(t.agent));
+    }
+}
+
+/// On the right with room for both, else below, else a tab of its own.
+#[gpui::test]
+fn the_pane_goes_where_it_fits(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    for (width, height, expected) in [
+        (1100., 900., Some(SplitAxis::Horizontal)),
+        (900., 900., Some(SplitAxis::Vertical)),
+        (900., 380., None),
+    ] {
+        t.cx.simulate_resize(size(px(width), px(height)));
+        let panel = t
+            .session
+            .read_with(&t.cx, |view, _| view.surface_panel("plan"));
+        panel.update(&mut t.cx, |_, cx| {
+            cx.emit(crate::features::genui::DiagramEvent::Pane)
+        });
+        let pane = t.pane();
+        t.ws.read_with(&t.cx, |ws, _| {
+            let axis = match ws.tab().unwrap().built_tree().unwrap() {
+                PaneTree::Split { axis, .. } => Some(*axis),
+                PaneTree::Leaf(leaf) => {
+                    assert_eq!(*leaf, pane);
+                    assert_eq!(ws.space().unwrap().tabs.len(), 2);
+                    None
+                }
+            };
+            assert_eq!(axis, expected, "{width} x {height}");
+        });
+        t.close(pane);
+        assert_eq!((t.leaves(), t.panes()), (vec![t.agent], 1));
+        // Its notice covers nothing of the next.
+        t.cx.update(|window, cx| window.clear_notifications(cx));
+    }
+}
+
+/// Pinned or expanded, it leaves there and returns there; from the pane it
+/// goes on to a window and from the window to a pane, one at a time.
+#[gpui::test]
+fn it_is_in_one_place_at_a_time(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    t.click("genui-pin");
+    assert!(t.drawn("genui-pinned"));
+    t.click(PANE);
+    let pane = t.pane();
+    assert!(!t.drawn("genui-pinned") && t.drawn(HERE) && t.drawn(CARD));
+    t.close(pane);
+    assert!(t.drawn("genui-pinned") && t.drawn(CARD));
+    t.click("genui-unpin-here");
+
+    t.click("genui-panel-expand");
+    assert!(!t.drawn("genui-pinned"));
+    t.click(PANE);
+    assert!(t.drawn(HERE), "the conversation is back");
+    t.click(BACK);
+    assert!(t.drawn(CARD) && !t.drawn(HERE), "expanded again");
+    t.click(PANE);
+
+    // On to a window, where the pane was goes.
+    t.click(WINDOW);
+    assert_eq!((t.windows(), t.panes(), t.leaves()), (2, 1, vec![t.agent]));
+    assert!(!t.drawn(CARD));
+    let mut own = t.own_window();
+    assert!(own.debug_bounds(CARD).is_some() && own.debug_bounds(WINDOW).is_none());
+    // And from it to a pane, which comes forward with its session's tab.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.switch_workspace(1, window, cx);
+        ws.open_docs(window, cx);
+    });
+    own.update(|window, _| window.activate_window());
+    own.run_until_parked();
+    let at = own.debug_bounds(PANE).expect("the tool").center();
+    own.simulate_click(at, Modifiers::none());
+    assert_eq!((t.windows(), t.panes()), (1, 2));
+    let pane = t.pane();
+    assert_eq!(t.leaves(), [t.agent, pane]);
+    assert!(t.cx.update(|window, _| window.is_window_active()));
+    assert!(t.ws.read_with(&t.cx, |ws, _| ws.current == 0 && ws.overlay.is_none()));
+    assert!(t.drawn(CARD));
+    // Back where it was before both.
+    t.click(BACK);
+    assert_eq!((t.windows(), t.panes()), (1, 1));
+    assert!(t.drawn(CARD) && !t.drawn(HERE));
+}
+
+/// Closing the pane is Back here: the agent goes on, asked nothing, with
+/// what was being done in it.
+#[gpui::test]
+fn closing_the_pane_leaves_the_agent_alone(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    t.click(PANE);
+    t.click("genui-card-one");
+    t.cx.simulate_keystrokes("alt-right");
+    t.settle();
+    assert!(t.drawn("genui-panel-send"), "a change to send");
+    let (pane, session) = (t.pane(), t.session.clone());
+    t.session.update(&mut t.cx, |view, cx| view.run_a_turn(cx));
+    t.close(pane);
+    assert!(!t.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!((t.leaves(), t.panes()), (vec![t.agent], 1));
+    assert!(t.drawn(CARD) && t.drawn("genui-panel-send"));
+    t.ws.read_with(&t.cx, |ws, cx| {
+        assert!(ws.pane_agent(t.agent, cx) == Some(session.clone()));
+        assert!(session.read(cx).is_running());
+    });
+}
+
+/// Asking about a card brings its session forward from wherever the pane
+/// is; the pane alone in a workspace asks there too.
+#[gpui::test]
+fn asking_in_the_pane_brings_the_session_forward(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    t.click(PANE);
+    let pane = t.pane();
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.drop_pane_on_workspace(pane, 1, window, cx);
+        ws.switch_workspace(1, window, cx);
+    });
+    assert_eq!(t.leaves(), [pane]);
+    t.click(CARD);
+    t.click("genui-card-ask");
+    assert_eq!(t.leaves(), [t.agent]);
+    let composer = t.session.read_with(&t.cx, |view, _| view.composer());
+    assert!(composer.read_with(&t.cx, |c, _| c.value().contains("“One”")));
+    let keyboard = composer.read_with(&t.cx, gpui_kit::Focusable::focus_handle);
+    assert!(t.cx.update(|window, _| keyboard.is_focused(window)));
+}
+
+/// The task board, from the island: its button shows the pane it is in.
+#[gpui::test]
+fn the_task_board_goes_to_a_pane_too(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.session
+        .update(&mut t.cx, |view, cx| view.plan_tasks(&["Ship"], cx));
+    t.click("todo-island-board");
+    assert!(t.drawn("genui-pinned"));
+    t.click(PANE);
+    let pane = t.pane();
+    assert!(!t.drawn("genui-pinned") && t.drawn("genui-card-ship"));
+    t.session
+        .update(&mut t.cx, |view, cx| view.plan_tasks(&["Read"], cx));
+    assert!(t.drawn("genui-card-read") && !t.drawn("genui-card-ship"));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.focus_pane(t.agent, window, cx)
+    });
+    t.click("todo-island-board");
+    assert_eq!((t.focused(), t.panes()), (Some(pane), 2));
+    t.close(pane);
+    assert!(t.drawn("genui-pinned") && t.drawn("genui-card-read"));
+}
+
+const NOTE: &str = "surface-pane-note";
+const OPEN: &str = "surface-pane-open";
+
+/// A session file of its own; nothing reads what is in it here.
+fn file(dir: &crate::TestDir, name: &str) -> PathBuf {
+    let file = dir.0.join(name);
+    std::fs::write(&file, "").unwrap();
+    file
+}
+
+fn closed(version: u64) -> Value {
+    json!({"id": "plan", "version": version, "kind": "kanban", "title": "Plan",
+        "spec": {}, "closed": true})
+}
+
+impl Test {
+    /// The conversation is saved in `file`, with the board in a pane.
+    fn saved_with_pane(&mut self, file: &Path) -> PaneId {
+        self.session.update(&mut self.cx, |view, cx| {
+            view.saved_in(Some(file.into()), cx)
+        });
+        self.show(board(1));
+        self.click(PANE);
+        self.pane()
+    }
+
+    /// The agent the shown tab has now.
+    fn agent_now(&mut self) -> Entity<SessionView> {
+        self.settle();
+        let session = self.ws.read_with(&self.cx, |ws, _| ws.active_session());
+        session.expect("an agent")
+    }
+
+    fn agents(&mut self) -> usize {
+        self.settle();
+        self.ws.read_with(&self.cx, |ws, _| ws.sessions().len())
+    }
+
+    /// The surface is drawn in the pane, not in the conversation.
+    fn assert_in_pane(&mut self, pane: PaneId) {
+        assert!(self.drawn(CARD) && !self.drawn(NOTE), "in the pane");
+        assert!(self.drawn(HERE), "the conversation says where it is");
+        assert_eq!(self.pane(), pane);
+    }
+}
+
+/// With its session behind another tab, or in another workspace, the pane
+/// follows the agent: a version, another kind, and a close, after which it is
+/// shown again in the conversation.
+#[gpui::test]
+fn the_pane_follows_the_agent_with_its_tab_behind(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    for space in [0, 1] {
+        t.show(board(1));
+        t.click(PANE);
+        let pane = t.pane();
+        t.ws.update_in(&mut t.cx, |ws, window, cx| {
+            if space == 0 {
+                ws.move_pane_to_new_tab(pane, None, window, cx);
+            } else {
+                ws.drop_pane_on_workspace(pane, 1, window, cx);
+                ws.switch_workspace(1, window, cx);
+            }
+        });
+        assert_eq!(t.leaves(), [pane]);
+        t.show(
+            json!({"id": "plan", "version": 2, "kind": "checklist", "title": "Steps",
+            "spec": {"items": ["First"]}}),
+        );
+        assert!(t.drawn("genui-item-first") && !t.drawn(CARD));
+        let title = t.ws.read_with(&t.cx, |ws, _| ws.pane_title(pane));
+        assert_eq!(title, "Steps");
+        // The keyboard goes on in the new view.
+        t.cx.update(|window, cx| {
+            let focus = &t.ws.read(cx).panes[&pane].item.focus;
+            assert!(focus.contains_focused(window, cx) && !focus.is_focused(window));
+        });
+        t.show(closed(3));
+        assert_eq!(t.panes(), 1, "the agent closed it");
+        t.ws.update_in(&mut t.cx, |ws, window, cx| {
+            ws.reveal_pane(t.agent, window, cx)
+        });
+        t.show(board(4));
+        assert!(t.drawn(CARD) && !t.drawn(HERE));
+        assert_eq!(t.leaves(), [t.agent]);
+        t.show(closed(5));
+    }
+    // A page can't be in a pane: it is back in the conversation.
+    t.show(board(1));
+    t.click(PANE);
+    t.show(
+        json!({"id": "plan", "version": 2, "kind": "html", "title": "Page",
+        "spec": {"html": "<p>hi</p>"}}),
+    );
+    assert_eq!((t.panes(), t.drawn(HERE)), (1, false));
+}
+
+/// Its session's tab is closed: the pane says so, and its button opens the
+/// conversation again beside it, with the surface in the pane.
+#[gpui::test]
+fn the_pane_waits_for_its_closed_session(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    let pane = t.saved_with_pane(&saved);
+    t.session = t.agent_now();
+    t.close(t.agent);
+    assert_eq!((t.leaves(), t.agents()), (vec![pane], 0));
+    assert!(t.drawn(NOTE) && !t.drawn(CARD));
+    let title = t.ws.read_with(&t.cx, |ws, _| ws.pane_title(pane));
+    assert_eq!(title, "Plan");
+
+    t.click(OPEN);
+    let leaves = t.leaves();
+    assert_eq!((leaves.len(), leaves[1]), (2, pane), "beside it");
+    t.session = t.agent_now();
+    assert_eq!(
+        t.session.read_with(&t.cx, |view, _| view.session_file()),
+        Some(saved.clone())
+    );
+    // Until the conversation loads, the note stays, with its button.
+    assert!(t.drawn(NOTE) && t.drawn(OPEN));
+    t.show(board(1));
+    t.assert_in_pane(pane);
+    // Loaded, what isn't in it is a note as well, whose button goes there.
+    t.click(HERE);
+    assert_eq!(t.panes(), 1);
+}
+
+/// The same closed tab brought back by Reopen closed.
+#[gpui::test]
+fn reopening_the_session_fills_its_pane(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    let pane = t.saved_with_pane(&saved);
+    t.close(t.agent);
+    assert!(t.drawn(NOTE));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.reopen_closed(window, cx));
+    t.session = t.agent_now();
+    t.show(board(1));
+    t.assert_in_pane(pane);
+}
+
+/// A conversation with no file can't be opened again: the pane goes with it.
+#[gpui::test]
+fn the_pane_goes_with_a_session_never_saved(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    t.click(PANE);
+    // Not the last tab there, which asks about the workspace.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.open_agent_tab(ws.root(), window, cx)
+    });
+    let agent = t.agent;
+    let own = std::mem::replace(
+        &mut t.session,
+        t.ws.read_with(&t.cx, |ws, _| ws.active_session().unwrap()),
+    );
+    drop(own);
+    t.close(agent);
+    assert_eq!((t.panes(), t.agents()), (1, 1));
+}
+
+/// The tab turns to another conversation (a resume, a new one): the pane
+/// waits for its own, wherever that one shows next.
+#[gpui::test]
+fn the_pane_waits_while_its_tab_shows_another_conversation(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let (first, second) = (file(&dir, "a.jsonl"), file(&dir, "b.jsonl"));
+    let mut t = start(cx);
+    let pane = t.saved_with_pane(&first);
+    for other in [Some(second), None] {
+        t.session
+            .update(&mut t.cx, |view, cx| view.turn_to(other, cx));
+        // The same id is another surface there.
+        t.show(
+            json!({"id": "plan", "version": 1, "kind": "checklist", "title": "Else",
+            "inserted": true, "spec": {"items": ["First"]}}),
+        );
+        assert!(t.drawn(NOTE) && t.drawn("genui-item-first") && !t.drawn(HERE));
+        t.session
+            .update(&mut t.cx, |view, cx| view.turn_to(Some(first.clone()), cx));
+        assert!(t.drawn(NOTE), "nothing loaded yet");
+        t.show(board(1));
+        t.assert_in_pane(pane);
+    }
+    // Its button goes to the tab that has it, though the surface isn't in
+    // the part that is loaded.
+    t.session
+        .update(&mut t.cx, |view, cx| view.turn_to(Some(first.clone()), cx));
+    t.show(
+        json!({"id": "other", "version": 1, "kind": "checklist", "title": "Other",
+        "inserted": true, "spec": {"items": ["First"]}}),
+    );
+    assert!(t.drawn(NOTE));
+    let missing = t.cx.debug_bounds(OPEN).unwrap().size;
+    t.click(OPEN);
+    assert_eq!((t.agents(), t.focused()), (1, Some(t.agent)));
+    // With that tab gone, it is about a conversation to open again.
+    t.close(t.agent);
+    assert_ne!(t.cx.debug_bounds(OPEN).unwrap().size, missing);
+    t.click(OPEN);
+    t.session = t.agent_now();
+    t.agent = t.focused().unwrap();
+    // The agent closed it meanwhile: nothing to wait for.
+    t.show(closed(2));
+    assert_eq!(t.leaves(), [t.agent]);
+}
+
+/// A fork leaves the pane with the original conversation, in its tab.
+#[gpui::test]
+fn a_fork_leaves_the_pane_with_the_original(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let (original, forked) = (file(&dir, "a.jsonl"), file(&dir, "b.jsonl"));
+    let mut t = start(cx);
+    let pane = t.saved_with_pane(&original);
+    t.session.update(&mut t.cx, |view, cx| {
+        view.turn_to(None, cx);
+        cx.emit(crate::features::session::SessionEvent::ForkCreated {
+            original: original.clone(),
+        });
+        view.saved_in(Some(forked), cx);
+    });
+    t.show(board(1));
+    assert!(t.drawn(CARD) && !t.drawn(HERE), "the fork has its own");
+    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.reveal_pane(pane, window, cx));
+    let leaves = t.leaves();
+    assert_eq!((leaves.len(), leaves[1]), (2, pane));
+    assert!(t.drawn(NOTE));
+    t.session =
+        t.ws.read_with(&t.cx, |ws, _| ws.panes[&leaves[0]].session.clone().unwrap());
+    t.show(board(1));
+    t.assert_in_pane(pane);
+}
+
+/// Reopen closed brings back the pane, with the surface in it again, unless
+/// it went somewhere else since.
+#[gpui::test]
+fn a_closed_pane_can_be_brought_back(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    let pane = t.saved_with_pane(&saved);
+    let reopen = |t: &mut Test| {
+        t.ws.update_in(&mut t.cx, |ws, window, cx| ws.reopen_closed(window, cx));
+        t.settle();
+    };
+    t.close(pane);
+    assert!(!t.drawn(HERE));
+    reopen(&mut t);
+    let pane = t.pane();
+    assert_eq!(t.leaves(), [t.agent, pane]);
+    t.assert_in_pane(pane);
+
+    t.close(pane);
+    t.click(PANE);
+    let another = t.pane();
+    reopen(&mut t);
+    t.assert_in_pane(another);
+}
+
+/// The task board isn't in the conversation: its pane comes back as well.
+#[gpui::test]
+fn the_task_boards_pane_comes_back(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let saved = file(&dir, "a.jsonl");
+    let mut t = start(cx);
+    t.session.update(&mut t.cx, |view, cx| {
+        view.saved_in(Some(saved.clone()), cx);
+        view.plan_tasks(&["Ship"], cx)
+    });
+    t.show(board(1));
+    t.click("todo-island-board");
+    let tool = t.cx.debug_bounds("genui-pinned").unwrap();
+    assert!(tool.contains(&t.cx.debug_bounds(PANE).unwrap().center()));
+    t.click(PANE);
+    let pane = t.pane();
+    t.close(pane);
+    t.click("genui-unpin-app:todo-board");
+    assert!(!t.drawn("genui-card-ship"));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.reopen_closed(window, cx));
+    assert!(t.drawn("genui-card-ship") && t.panes() == 2);
+}
+
+/// A pane that can't be brought back (its conversation has no file) closes
+/// without a word: the notice would name what was closed before it.
+#[gpui::test]
+fn closing_it_never_offers_to_reopen_something_else(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.open_agent_tab(ws.root(), window, cx);
+        ws.close_pane(ws.focused_pane().unwrap(), window, cx);
+    });
+    t.show(board(1));
+    t.click(PANE);
+    let pane = t.pane();
+    let notes = |t: &mut Test| {
+        t.settle();
+        t.cx.update(|window, cx| window.notifications(cx).len())
+    };
+    t.cx.update(|window, cx| window.clear_notifications(cx));
+    t.cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    assert_eq!(notes(&mut t), 0);
+    t.close(pane);
+    assert_eq!(notes(&mut t), 0);
+    assert!(t.drawn(CARD) && t.panes() == 1);
+}
