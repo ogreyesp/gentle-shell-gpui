@@ -1760,6 +1760,7 @@ done
                     session: None,
                     title: Some("kept".into()),
                     served: Some("kept".into()),
+                    surface: None,
                 }),
                 pinned: false,
                 focused: 0,

@@ -1111,7 +1111,8 @@ impl SessionView {
     /// The tab turns to another conversation, saved in `file`.
     #[cfg(test)]
     pub(crate) fn turn_to(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.conversation += 1;
+        let asked = self.identity.ask(false);
+        self.identity.answered(asked, true);
         self.reset_conversation();
         self.saved_in(file, cx);
         cx.notify();
