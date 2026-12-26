@@ -258,8 +258,11 @@ pub struct SessionView {
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
     /// The next start only follows `served` again (it already runs there),
-    /// instead of starting it again.
+    /// instead of starting it again. Kept until it is followed.
     attach_served: bool,
+    /// The session the last start was refused, as another tab follows it:
+    /// not this tab's to save or end, but the one its retry follows.
+    refused_session: Option<String>,
     /// The conversation file of `served` on this machine, as its server
     /// listed it: shown at the next start while the agent wakes.
     served_file: Option<PathBuf>,
@@ -633,6 +636,7 @@ impl SessionView {
             awaiting_workspace_snapshot: false,
             served: None,
             attach_served: false,
+            refused_session: None,
             served_file: None,
             keep_running: false,
             end_remote: false,
@@ -857,6 +861,7 @@ impl SessionView {
     /// first start of a tab restored from the saved workspace.
     pub fn follow_served(&mut self, served: Option<String>) {
         self.attach_served = served.is_some();
+        self.refused_session = None;
         self.served = served;
     }
 
@@ -1331,14 +1336,19 @@ impl SessionView {
         if remote.is_some_and(|at| at.machine != gentle_core::remote_machines::THIS_MACHINE) {
             return (None, None);
         }
-        let launching = self.launching_session().cloned();
         let served = remote.map(|at| at.session.as_str());
-        (
-            launching
-                .or_else(|| self.session_file())
-                .or_else(|| self.failed_session().cloned()),
-            self.served().or(served),
-        )
+        (self.conversation_file(), self.served().or(served))
+    }
+
+    /// The tab's conversation file, also while a start is on its way to it,
+    /// after that start failed, or before the first one.
+    fn conversation_file(&self) -> Option<PathBuf> {
+        let pending = self.backend.pending_session.clone();
+        pending
+            .or_else(|| self.launching_session().cloned())
+            .or_else(|| self.session_file.clone())
+            .or_else(|| self.failed_session().cloned())
+            .or_else(|| self.served_file.clone())
     }
 
     /// Put the tab in the middle of a resume launch of `path`, as `start`
