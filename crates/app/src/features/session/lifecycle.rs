@@ -166,6 +166,7 @@ impl SessionView {
     fn needs_new_agent(&mut self) {
         if self.refused_session.is_none() && self.conversation_file().is_some() {
             self.attach_served = false;
+            self.owes_new_agent = true;
         }
     }
 
@@ -181,10 +182,11 @@ impl SessionView {
 
     /// Whether the next start only follows the tab's server session: this
     /// machine's server still runs it, or the last start was to follow it and
-    /// never got there. Restarting its agent would end its jobs and helpers.
+    /// never got there. Restarting its agent would end its jobs and helpers,
+    /// so only a tab that is owed a new one does.
     fn follows_again(&self, cx: &App) -> bool {
-        crate::features::remote::serves(self.served.as_deref(), cx)
-            || self.attach_served && !self.listed_failed(cx)
+        let served = crate::features::remote::serves(self.served.as_deref(), cx);
+        !self.owes_new_agent && (served || self.attach_served && !self.listed_failed(cx))
     }
 
     /// The "stopped" card's Restart: a backend that exited or could not
@@ -215,6 +217,7 @@ impl SessionView {
         if self.backend.started {
             // Nor is its server session followed there: it starts again.
             self.attach_served = false;
+            self.owes_new_agent = true;
             self.served_file = None;
             self.start(window, cx);
         } else {
@@ -726,6 +729,7 @@ impl SessionView {
                         // Refused, it is another tab's: closing this one
                         // must not end it, and trying again only follows it.
                         this.attach_served = followed.is_err();
+                        this.owes_new_agent = false;
                         (this.served, this.refused_session) = match &followed {
                             Ok(_) => (Some(id), None),
                             Err(_) => (None, Some(id)),
@@ -2643,7 +2647,7 @@ done"#;
     }
 
     /// A retry follows the session its server still runs, instead of
-    /// restarting it: one never reached, and one that asked for a restart.
+    /// restarting it, when no setting nor folder changed meanwhile.
     #[cfg(unix)]
     #[gpui::test]
     fn a_retry_follows_the_session_its_server_still_runs(cx: &mut gpui::TestAppContext) {
@@ -2932,6 +2936,48 @@ done"#;
             view.update_in(cx, change);
             let restarts = format!("restart running {}", file.display());
             assert_eq!(first_asked(&server, cx), restarts);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A changed setting or folder whose restart failed is still owed: tried
+    /// again, the server restarts its agent instead of the tab following it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_restart_that_failed_is_a_restart_when_tried_again(cx: &mut gpui::TestAppContext) {
+        use crate::features::remote::{MachineState, set_this_machine};
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let dir = temp_dir("restart-owed");
+        let name = "a_restart_that_failed_is_a_restart_when_tried_again";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("one.jsonl");
+        for moves in [false, true] {
+            for again in [
+                super::SessionView::retry_start,
+                super::SessionView::restart_stopped,
+            ] {
+                cx.update(|_, cx| set_this_machine(MachineState::Refused("down.".into()), cx));
+                view.update_in(cx, |view, window, cx| {
+                    view.follow_served(Some("running".into()));
+                    view.backend.pending_session = Some(file.clone());
+                    view.start(window, cx);
+                    match moves {
+                        true => view.change_cwd(dir.clone(), window, cx),
+                        false => view.reload_models(window, cx),
+                    }
+                });
+                fails_with(&view, "down.", cx);
+                let server = serve(vec![SessionInfo::named("running", "running")], cx);
+                view.update_in(cx, again);
+                let restarts = match moves {
+                    true => "restart running".to_string(),
+                    false => format!("restart running {}", file.display()),
+                };
+                assert_eq!(first_asked(&server, cx), restarts);
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -260,6 +260,9 @@ pub struct SessionView {
     /// The next start only follows `served` again (it already runs there),
     /// instead of starting it again. Kept until it is followed.
     attach_served: bool,
+    /// A changed setting or folder still owes the tab a new agent: until it
+    /// has one, no retry only follows `served`.
+    owes_new_agent: bool,
     /// The session the last start was refused, as another tab follows it:
     /// not this tab's to save or end, but the one its retry follows.
     refused_session: Option<String>,
@@ -636,6 +639,7 @@ impl SessionView {
             awaiting_workspace_snapshot: false,
             served: None,
             attach_served: false,
+            owes_new_agent: false,
             refused_session: None,
             served_file: None,
             keep_running: false,
@@ -861,6 +865,7 @@ impl SessionView {
     /// first start of a tab restored from the saved workspace.
     pub fn follow_served(&mut self, served: Option<String>) {
         self.attach_served = served.is_some();
+        self.owes_new_agent = false;
         self.refused_session = None;
         self.served = served;
     }
