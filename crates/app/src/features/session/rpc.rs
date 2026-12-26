@@ -1,7 +1,7 @@
 //! Requests a tab makes of its backend: the request/response plumbing, the
 //! state it reads back, and the commands the UI and window run.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1233,6 +1233,12 @@ impl SessionView {
         if starting {
             self.models.provisional = Provisional::Off;
             self.backend.startup.state_answered(None);
+            // Moved on to another conversation: the title kept is not its.
+            let told = snapshot["state"]["sessionFile"].as_str().map(Path::new);
+            let kept = self.session_file.as_ref().zip(told);
+            if kept.is_some_and(|(kept, told)| kept.file_name() != told.file_name()) {
+                self.restored_title = None;
+            }
             self.apply_session_file(&snapshot["state"], cx);
             let shown = std::mem::replace(&mut self.backend.preload, Preload::Off);
             if let Some(messages) = all {
@@ -1268,7 +1274,10 @@ impl SessionView {
         self.refresh_stats(cx);
         if starting {
             self.refresh_model_default(cx);
-            self.run_pending_actions(cx);
+            // Kept for the new agent, when one is due.
+            if !self.backend.restart_pending {
+                self.run_pending_actions(cx);
+            }
         }
     }
 

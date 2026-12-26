@@ -648,6 +648,27 @@ impl Machine {
         self.closed.iter().map(|(id, _)| id.as_str())
     }
 
+    /// Whether it still has its session `id`, one closed with undo too.
+    pub(crate) fn has_session(&self, id: &str) -> bool {
+        self.sessions.iter().any(|session| session.id == id)
+            || self.closed_sessions().any(|closed| closed == id)
+    }
+
+    /// Whether an agent of its session `id` has the conversation `file` open:
+    /// awake, and listed on it (a session file's name is unique) or closed
+    /// with undo, which lists none.
+    pub(crate) fn runs(&self, id: &str, file: &Path) -> bool {
+        use pi_rpc::remote::relay::Activity;
+        let on = |session: &SessionInfo| {
+            let own = session.session_file.as_ref().map(Path::new);
+            own.is_some_and(|own| own.file_name() == file.file_name())
+                && !session.hibernated
+                && session.activity != Some(Activity::Error)
+        };
+        self.sessions.iter().any(|s| s.id == id && on(s))
+            || self.closed.iter().any(|(own, asleep)| own == id && !asleep)
+    }
+
     /// Its sessions are as it listed them on this connection: connected,
     /// and its list arrived (not one kept from before it was lost).
     pub(crate) fn sessions_known(&self) -> bool {
@@ -3333,10 +3354,7 @@ pub fn start_here(
         .clone()
         .ok_or("this machine's server isn't connected")?;
     let (answer, answered) = async_channel::bounded(1);
-    let listed = served.filter(|served| {
-        machine.sessions.iter().any(|s| s.id == *served)
-            || machine.closed.iter().any(|(closed, _)| closed == served)
-    });
+    let listed = served.filter(|served| machine.has_session(served));
     let sent = match listed {
         Some(session) if attach => {
             let _ = answer.try_send(Ok(session.to_string()));

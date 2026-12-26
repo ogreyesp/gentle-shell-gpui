@@ -66,6 +66,7 @@ impl SessionView {
         for incoming in batch {
             self.handle(incoming, window, cx);
             if self.backend.restart_pending
+                && !self.awaiting_workspace_snapshot
                 && !self.transcript.running
                 && self.extension.dialogs.is_empty()
             {

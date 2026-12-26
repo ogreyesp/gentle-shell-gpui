@@ -518,6 +518,47 @@ fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppConte
     });
 }
 
+/// The conversation chosen in Sessions is the tab's, to save and to start
+/// again, from the answer on, before its agent names its file. One whose file
+/// isn't found leaves the tab's as it was until then, as before.
+#[gpui::test]
+fn resume_on_a_served_workspace_keeps_the_selected_file(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let (left, chosen) = (dir.0.join("1_a.jsonl"), dir.0.join("2_b.jsonl"));
+    for found in [true, false] {
+        std::fs::write(&left, "").unwrap();
+        if found {
+            std::fs::write(&chosen, "").unwrap();
+        } else {
+            std::fs::remove_file(&chosen).unwrap();
+        }
+        let (view, cx) = super::tab_in(cx, PathBuf::from(FOLDER));
+        view.update(cx, |view, _| view.follow_served(Some("7".into())));
+        let mut played = Played::attach(&view, cx);
+        view.update(cx, |view, cx| view.workspace_linked(cx));
+        let answer = |message: &Value| {
+            if message["command"]["type"] == "get_state" {
+                return Vec::new();
+            }
+            let mut replies = studio(message);
+            if message["type"] == "attach" {
+                replies[0]["state"] = json!({"sessionFile": left});
+            }
+            replies
+        };
+        played.play(&view, cx, &answer, |cx| probed(&view, cx));
+        let saved =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.conversation_here().0);
+        assert_eq!(saved(cx), Some(left.clone()));
+        let (screen, asked) = resume(&view, cx);
+        played.play(&view, cx, &answer, |cx| lists(&screen, 2, cx));
+        screen.update(cx, |screen, cx| screen.press_open("b", cx));
+        played.play(&view, cx, &answer, |_| !asked.borrow().is_empty());
+        let now = if found { &chosen } else { &left };
+        assert_eq!(saved(cx), Some(now.clone()));
+    }
+}
+
 #[gpui::test]
 fn resume_omitted_history_is_reported_once_even_when_no_message_fits(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Item, NoticeLevel};

@@ -97,8 +97,9 @@ impl SessionView {
             return;
         }
         if self.transcript.items.is_empty() {
-            self.needs_new_agent();
-            self.start_again(window, cx);
+            if self.needs_new_agent() {
+                self.start_again(window, cx);
+            }
         } else {
             let waiting = language::text(cx, "session.lifecycle.reload_models");
             self.restart_when_idle(&waiting, window, cx);
@@ -162,12 +163,18 @@ impl SessionView {
     /// The next start has to bring a new agent (a setting or its version
     /// changed), not only follow the one that runs. A session another tab
     /// follows isn't this one's to restart, and one whose file isn't known
-    /// here would come back empty.
-    fn needs_new_agent(&mut self) {
-        if self.refused_session.is_none() && self.conversation_file().is_some() {
+    /// here would come back empty. One not followed yet is followed first,
+    /// and restarted once idle (`apply_batch`): only then is it known which
+    /// conversation it is on, and whether a turn runs. Whether to start now.
+    fn needs_new_agent(&mut self) -> bool {
+        let following = self.awaiting_workspace_snapshot && self.backend.is_ready();
+        if following || self.attach_served && self.refused_session.is_none() {
+            self.backend.restart_pending = true;
+        } else if self.refused_session.is_none() && self.conversation_file().is_some() {
             self.attach_served = false;
             self.owes_new_agent = true;
         }
+        !following
     }
 
     /// Start a tab that shows nothing yet again: on the conversation its last
@@ -182,11 +189,14 @@ impl SessionView {
 
     /// Whether the next start only follows the tab's server session: this
     /// machine's server still runs it, or the last start was to follow it and
-    /// never got there. Restarting its agent would end its jobs and helpers,
-    /// so only a tab that is owed a new one does.
+    /// never got there, or the tab knows nothing else of its conversation.
+    /// Restarting its agent would end its jobs and helpers, so only a tab
+    /// that is owed a new one does.
     fn follows_again(&self, cx: &App) -> bool {
         let served = crate::features::remote::serves(self.served.as_deref(), cx);
-        !self.owes_new_agent && (served || self.attach_served && !self.listed_failed(cx))
+        let only = self.served.is_some() && self.conversation_file().is_none();
+        let follows = self.attach_served || only;
+        !self.owes_new_agent && (served || follows && !self.listed_failed(cx))
     }
 
     /// The "stopped" card's Restart: a backend that exited or could not
@@ -214,11 +224,11 @@ impl SessionView {
         self.session_file = None;
         self.restored_title = None;
         self.genui.close_windows(cx);
+        // Nor is its server session followed there: it starts again.
+        self.attach_served = false;
+        self.owes_new_agent = true;
+        self.served_file = None;
         if self.backend.started {
-            // Nor is its server session followed there: it starts again.
-            self.attach_served = false;
-            self.owes_new_agent = true;
-            self.served_file = None;
             self.start(window, cx);
         } else {
             self.sync_chrome(cx);
@@ -356,8 +366,9 @@ impl SessionView {
             self.note(note, cx);
             return;
         }
-        self.needs_new_agent();
-        self.in_window(cx, |this, window, cx| this.restart_backend(window, cx));
+        if self.needs_new_agent() {
+            self.in_window(cx, |this, window, cx| this.restart_backend(window, cx));
+        }
     }
 
     /// Switch this session to `mode`. When the backend offers
@@ -408,8 +419,9 @@ impl SessionView {
         if !self.backend.started {
             // A tab not started yet starts in the saved mode anyway.
         } else if self.transcript.items.is_empty() {
-            self.needs_new_agent();
-            self.start_again(window, cx);
+            if self.needs_new_agent() {
+                self.start_again(window, cx);
+            }
         } else {
             let waiting = mode_switch(cx, mode);
             self.restart_when_idle(&waiting, window, cx);
@@ -455,14 +467,12 @@ impl SessionView {
             self.backend.restart_pending = true;
             self.transcript.notice(NoticeLevel::Info, waiting.into());
             cx.notify();
-        } else {
-            self.needs_new_agent();
+        } else if self.needs_new_agent() {
             self.restart_backend(window, cx);
         }
     }
 
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.backend.restart_pending = false;
         // A start still in flight, or that failed, is tried again on the
         // conversation it was to resume.
         self.backend.pending_session = self.conversation_file();
@@ -489,6 +499,8 @@ impl SessionView {
         // tab is awake from here on, and its server lists it so right after.
         self.asleep = false;
         self.waking = None;
+        // Only following its session brings no new agent: one is still due.
+        self.backend.restart_pending &= self.attach_served;
         self.backend.after_setup = false;
         self._after_setup = Task::ready(());
         self.shutdown_backend();
@@ -562,8 +574,19 @@ impl SessionView {
         // one starts in Normal.
         let resume = self.backend.pending_session.take();
         // A session of this machine's server shows its file while it wakes,
-        // though it is not resumed from it (it already runs there).
-        let mut launched = resume.clone().or(self.served_file.take());
+        // and is resumed from it only when it no longer runs there.
+        let resume = resume.or(self.served_file.take());
+        let mut launched = resume.clone();
+        // A conversation gets its path before its first message, and its file
+        // with it. One that isn't there had messages, and is said instead of
+        // opened empty, when the tab was saved with a title; a canvas saves
+        // none, so when its folder isn't there either.
+        let titled = self.restored_title.is_some();
+        let in_canvas = self.canvas.is_some();
+        let lost = move |file: &PathBuf| {
+            let away = || !file.parent().is_some_and(|folder| folder.exists());
+            !file.exists() && (titled || in_canvas && away())
+        };
         self.backend.launching_session = launched.clone();
         match launched.as_ref() {
             Some(path) => self.preload_session(path.clone(), cx),
@@ -637,6 +660,7 @@ impl SessionView {
                     let resolved = std::time::Instant::now();
                     // A conversation listed from this computer's view of the
                     // backend's home reads there as the backend's path.
+                    let missing = resume.clone().filter(|file| here && lost(file));
                     let resume = resume.map(|path| {
                         let path = path.to_string_lossy();
                         runs_on.path(&path).unwrap_or_else(|| path.into_owned())
@@ -644,10 +668,10 @@ impl SessionView {
                     // What this machine's server adds to its own launch for
                     // the tab.
                     let launch = here.then(|| served_launch(&env, &files));
-                    anyhow::Ok((spec, runs_on, resume, resolved, launch))
+                    anyhow::Ok((spec, runs_on, resume, missing, resolved, launch))
                 })
                 .await;
-            let (mut spec, runs_on, resume, resolved, launch) = match built {
+            let (mut spec, runs_on, resume, missing, resolved, launch) = match built {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -685,6 +709,27 @@ impl SessionView {
                             this.backend.launching_session = launched.clone();
                             this.backend.wanted_session = launched.clone();
                         }
+                        let has = |of: &dyn Fn(&crate::features::remote::Machine, &str) -> bool| {
+                            this_server(cx)
+                                .zip(served.as_deref())
+                                .is_some_and(|(m, id)| of(m, id))
+                        };
+                        if let Some(file) = missing
+                            && !(attach && has(&|server, id| server.runs(id, &file)))
+                        {
+                            // Its server would start it without the file: once
+                            // that is back, it is what opens.
+                            this.follow_served(None);
+                            let why = language::text(cx, "session.lifecycle.file_missing");
+                            return Err(why.replace("{path}", &file.display().to_string()));
+                        }
+                        if attach
+                            && served.is_some()
+                            && resume.is_none()
+                            && !has(&|server, id| server.has_session(id))
+                        {
+                            return Err(language::text(cx, "session.lifecycle.session_missing"));
+                        }
                         crate::features::remote::start_here(
                             served.as_deref(),
                             attach,
@@ -693,10 +738,11 @@ impl SessionView {
                             resume.as_deref(),
                             cx,
                         )
+                        .map_err(|why| local_agent_error(ServerTrouble::Down(&why)))
                     });
                     let started = match asked {
                         Err(_) => return,
-                        Ok(Err(why)) => Err(local_agent_error(ServerTrouble::Down(&why))),
+                        Ok(Err(why)) => Err(why),
                         Ok(Ok(answer)) => match answer.recv().await {
                             Ok(started) => started
                                 .map_err(|why| local_agent_error(ServerTrouble::Refused(&why))),
@@ -1068,11 +1114,15 @@ async fn this_machine_up(
     }
 }
 
+/// This machine, as its server says it is.
+fn this_server(cx: &App) -> Option<&crate::features::remote::Machine> {
+    let mut machines = crate::features::remote::get(cx)?.machines().iter();
+    machines.find(|machine| machine.saved.is_this_machine())
+}
+
 /// The conversation file this machine's server lists its session `served` with.
 fn listed_file(served: Option<&str>, cx: &App) -> Option<PathBuf> {
-    let mut machines = crate::features::remote::get(cx)?.machines().iter();
-    let here = machines.find(|machine| machine.saved.is_this_machine())?;
-    let mut sessions = here.sessions.iter();
+    let mut sessions = this_server(cx)?.sessions.iter();
     let session = sessions.find(|session| Some(session.id.as_str()) == served)?;
     session.session_file.as_ref().map(PathBuf::from)
 }
@@ -2027,7 +2077,7 @@ mod tests {
     /// Restart on a stopped local tab follows its session again while this
     /// machine's server still runs it (a fresh snapshot); restarting its
     /// agent would end its jobs and helpers. A session whose agent failed
-    /// restarts, and one the server no longer lists opens anew, as before.
+    /// restarts, and one the server no longer lists isn't replaced by another.
     #[cfg(unix)]
     #[gpui::test]
     fn restart_follows_again_a_session_this_machine_s_server_still_runs(
@@ -2095,19 +2145,23 @@ mod tests {
                 asked
                     .iter()
                     .any(|sent: &String| sent.starts_with("attach") || sent == "open")
+                    || view.read_with(cx, |view, _| {
+                        matches!(view.backend.status, super::BackendStatus::Failed(_))
+                    })
             });
             asked
         };
 
         assert_eq!(restart("running"), ["attach running"]);
         assert_eq!(restart("failed"), ["restart failed", "attach failed"]);
-        assert_eq!(restart("gone"), ["open"]);
+        assert!(restart("gone").is_empty(), "another one was opened");
+        fails_with(&view, "can't be found", cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A reopened tab (⇧⌘T) follows again the session its server keeps
     /// running hidden after the tab closed, which no list shows; once the
-    /// server stopped it, the tab opens its conversation anew.
+    /// server stopped it, a tab that knows nothing else of it says so.
     #[cfg(unix)]
     #[gpui::test]
     fn a_reopened_tab_follows_again_the_closed_session_its_server_keeps(
@@ -2171,6 +2225,9 @@ mod tests {
                 asked
                     .iter()
                     .any(|sent: &String| sent.starts_with("attach") || sent == "open")
+                    || view.read_with(cx, |view, _| {
+                        matches!(view.backend.status, super::BackendStatus::Failed(_))
+                    })
             });
             asked
         };
@@ -2180,7 +2237,8 @@ mod tests {
             ..SessionInfo::named("closed", "closed")
         };
         assert_eq!(reopen("closed", vec![closed]), ["attach closed"]);
-        assert_eq!(reopen("closed", Vec::new()), ["open"]);
+        assert!(reopen("closed", Vec::new()).is_empty(), "another opened");
+        fails_with(&view, "can't be found", cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2548,6 +2606,71 @@ done"#;
         received
     }
 
+    /// This machine's server from here on, its session `running` on the
+    /// conversation `file` and, when `busy`, in the middle of a turn: it
+    /// answers each attach with that. What it is asked, as [`serve`], or
+    /// `bash` for a command, and where it says more.
+    #[cfg(unix)]
+    fn serve_running(
+        file: &std::path::Path,
+        busy: bool,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (
+        std::sync::mpsc::Receiver<String>,
+        std::os::unix::net::UnixStream,
+    ) {
+        use crate::features::remote::{get, reconnect};
+        use gentle_core::remote_machines::THIS_MACHINE;
+        use pi_rpc::remote::relay::{self, SessionInfo};
+        use std::io::{BufRead as _, Write as _};
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            "this machine".into(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let (says, mut answers) = (theirs.try_clone().unwrap(), theirs.try_clone().unwrap());
+        let file = file.display().to_string();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                let message: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                let text = |key: &str| message[key].as_str().unwrap_or_default().to_string();
+                let state = serde_json::json!({"sessionId": "running", "sessionFile": file,
+                    "isStreaming": busy});
+                let answer = match text("type").as_str() {
+                    "list" => relay::sessions(&[SessionInfo {
+                        session_file: Some(file.clone()),
+                        ..SessionInfo::named("running", "running")
+                    }]),
+                    "attach" => {
+                        relay::snapshot("running", serde_json::json!([]), state, Vec::new())
+                    }
+                    _ => serde_json::json!({"type": "ignored"}),
+                };
+                if ["attach", "restart", "open"].contains(&text("type").as_str()) {
+                    let asked = [text("type"), text("session"), text("resume")];
+                    let _ = sent.send(asked.join(" ").trim_end().to_string());
+                }
+                if message["command"]["type"] == "bash" {
+                    let _ = sent.send("bash".into());
+                }
+                let _ = writeln!(answers, "{answer}");
+            }
+        });
+        cx.update(|_, cx| {
+            reconnect(THIS_MACHINE, Some(connection), &serde_json::json!({}), cx);
+        });
+        let listed = within(|| {
+            cx.run_until_parked();
+            cx.update(|_, cx| get(cx).unwrap().machines()[0].sessions_known())
+        });
+        assert!(listed, "its sessions never came");
+        (received, says)
+    }
+
     /// The first thing `server` is asked from now on.
     #[cfg(unix)]
     fn first_asked(
@@ -2908,40 +3031,114 @@ done"#;
     }
 
     /// A setting changed, or Gentle Shell updated, before a tab reached the
-    /// session its server runs: its agent starts again, on its conversation.
+    /// session its server runs, also with that server down: the tab follows
+    /// it and then its agent starts again, on the conversation it is on by
+    /// then and never on one it left.
     #[cfg(unix)]
     #[gpui::test]
     fn a_change_before_a_tab_follows_its_session_restarts_it(cx: &mut gpui::TestAppContext) {
         use crate::features::remote::{MachineState, set_this_machine};
-        use pi_rpc::remote::relay::SessionInfo;
 
         let dir = temp_dir("change-served");
         let name = "a_change_before_a_tab_follows_its_session_restarts_it";
         let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
             return;
         };
-        let file = dir.join("one.jsonl");
+        let now = dir.join("two.jsonl");
         for change in [
             super::SessionView::reload_models,
             super::SessionView::restart_for_update,
         ] {
-            cx.update(|_, cx| set_this_machine(MachineState::Refused("down.".into()), cx));
-            view.update_in(cx, |view, window, cx| {
-                view.follow_served(Some("running".into()));
-                view.backend.pending_session = Some(file.clone());
-                view.start(window, cx);
-            });
-            fails_with(&view, "down.", cx);
-            let server = serve(vec![SessionInfo::named("running", "running")], cx);
-            view.update_in(cx, change);
-            let restarts = format!("restart running {}", file.display());
-            assert_eq!(first_asked(&server, cx), restarts);
+            // Saved with a file, or only with its session.
+            for saved in [Some(dir.join("one.jsonl")), None] {
+                for down in [true, false] {
+                    cx.update(|_, cx| set_this_machine(MachineState::Refused("down.".into()), cx));
+                    view.update_in(cx, |view, window, cx| {
+                        view.session_file = None;
+                        // The title of the one saved, not of where it is now.
+                        view.set_restored_title(saved.as_ref().map(|_| "One".into()), cx);
+                        view.follow_served(Some("running".into()));
+                        view.backend.pending_session = saved.clone();
+                        view.backend.pending_prompt = Some("!true".into());
+                        view.start(window, cx);
+                    });
+                    fails_with(&view, "down.", cx);
+                    if down {
+                        view.update_in(cx, change);
+                        fails_with(&view, "down.", cx);
+                    }
+                    let (server, _says) = serve_running(&now, false, cx);
+                    let again = if down {
+                        super::SessionView::retry_start
+                    } else {
+                        change
+                    };
+                    view.update_in(cx, again);
+                    assert_eq!(first_asked(&server, cx), "attach running");
+                    let restarts = format!("restart running {}", now.display());
+                    assert_eq!(first_asked(&server, cx), restarts);
+                    // Once: the agent it follows then is the new one, and what
+                    // was to be sent goes to it.
+                    assert_eq!(first_asked(&server, cx), "attach running");
+                    assert_eq!(first_asked(&server, cx), "bash");
+                    cx.run_until_parked();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    cx.run_until_parked();
+                    assert!(server.try_recv().is_err(), "it started again twice");
+                }
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The turn its server is running when a tab with a changed setting
+    /// follows it ends first.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_change_before_a_tab_follows_its_session_waits_for_its_turn(cx: &mut gpui::TestAppContext) {
+        use std::io::Write as _;
+
+        let dir = temp_dir("change-turn");
+        let name = "a_change_before_a_tab_follows_its_session_waits_for_its_turn";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("one.jsonl");
+        view.update_in(cx, |view, window, cx| {
+            view.follow_served(Some("running".into()));
+            view.backend.pending_session = Some(file.clone());
+            view.start(window, cx);
+        });
+        fails_with(&view, "down.", cx);
+        // Followed, and which conversation it is on not told yet.
+        let running = pi_rpc::remote::relay::SessionInfo::named("running", "running");
+        let silent = serve(vec![running], cx);
+        view.update_in(cx, |view, window, cx| view.retry_start(window, cx));
+        assert_eq!(first_asked(&silent, cx), "attach running");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| view.reload_models(window, cx));
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(silent.try_recv().is_err(), "started again on a guess");
+
+        let (server, mut says) = serve_running(&file, true, cx);
+        assert_eq!(first_asked(&server, cx), "attach running");
+        let follows = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.is_running())
+        });
+        assert!(follows, "the turn is not shown");
+        assert!(server.try_recv().is_err(), "the turn was cut");
+        let settled = serde_json::json!({"type": "agent_settled"});
+        writeln!(says, "{}", pi_rpc::remote::relay::event("running", settled)).unwrap();
+        let restarts = format!("restart running {}", file.display());
+        assert_eq!(first_asked(&server, cx), restarts);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A changed setting or folder whose restart failed is still owed: tried
-    /// again, the server restarts its agent instead of the tab following it.
+    /// again, the server restarts its agent instead of the tab only following
+    /// it.
     #[cfg(unix)]
     #[gpui::test]
     fn a_restart_that_failed_is_a_restart_when_tried_again(cx: &mut gpui::TestAppContext) {
@@ -2954,6 +3151,7 @@ done"#;
             return;
         };
         let file = dir.join("one.jsonl");
+        // A tab that had followed it knows its conversation: at once.
         for moves in [false, true] {
             for again in [
                 super::SessionView::retry_start,
@@ -2966,7 +3164,10 @@ done"#;
                     view.start(window, cx);
                     match moves {
                         true => view.change_cwd(dir.clone(), window, cx),
-                        false => view.reload_models(window, cx),
+                        false => {
+                            view.attach_served = false;
+                            view.reload_models(window, cx);
+                        }
                     }
                 });
                 fails_with(&view, "down.", cx);
@@ -2978,6 +3179,188 @@ done"#;
                 };
                 assert_eq!(first_asked(&server, cx), restarts);
             }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab that remembers only a session its server no longer lists says
+    /// that its conversation can't be found, and follows it once it is
+    /// listed. Another folder starts a new one there, as before.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_whose_session_is_gone_says_so(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let dir = temp_dir("session-gone");
+        let name = "a_tab_whose_session_is_gone_says_so";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let server = serve(Vec::new(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.follow_served(Some("one".into()));
+            view.start(window, cx);
+        });
+        for again in [
+            super::SessionView::retry_start,
+            super::SessionView::restart_stopped,
+            super::SessionView::reload_models,
+        ] {
+            fails_with(&view, "can't be found", cx);
+            view.read_with(cx, |view, _| assert_eq!(view.served(), Some("one")));
+            view.update_in(cx, again);
+        }
+        fails_with(&view, "can't be found", cx);
+        assert!(server.try_recv().is_err(), "another one was opened");
+
+        let server = serve(vec![SessionInfo::named("one", "one")], cx);
+        view.update_in(cx, |view, window, cx| view.restart_stopped(window, cx));
+        assert_eq!(first_asked(&server, cx), "attach one");
+
+        let server = serve(Vec::new(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.follow_served(Some("one".into()));
+            view.start(window, cx);
+        });
+        fails_with(&view, "can't be found", cx);
+        view.update_in(cx, |view, window, cx| {
+            view.change_cwd(dir.clone(), window, cx)
+        });
+        assert_eq!(first_asked(&server, cx), "open");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A restored tab whose conversation file isn't there says so, naming it,
+    /// and opens it once it is back; an agent that still runs it is followed,
+    /// as before.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_whose_file_is_not_there_says_so_and_opens_it_once_back(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let dir = temp_dir("file-gone");
+        let name = "a_tab_whose_file_is_not_there_says_so_and_opens_it_once_back";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("disk").join("one.jsonl");
+        let said = file.display().to_string();
+        let start = |cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                view.session_file = None;
+                view.set_restored_title(Some("Saved conversation".into()), cx);
+                view.follow_served(Some("one".into()));
+                view.backend.pending_session = Some(file.clone());
+                view.start(window, cx);
+            });
+        };
+        let asleep = SessionInfo {
+            session_file: Some(said.clone()),
+            hibernated: true,
+            ..SessionInfo::named("one", "one")
+        };
+        // Its server gone, or with an agent that would wake without the file,
+        // or that started afresh without it.
+        for listed in [
+            Vec::new(),
+            vec![asleep.clone()],
+            vec![SessionInfo::named("one", "one")],
+        ] {
+            for again in [
+                super::SessionView::retry_start,
+                super::SessionView::restart_stopped,
+            ] {
+                let server = serve(listed.clone(), cx);
+                start(cx);
+                fails_with(&view, &said, cx);
+                view.update_in(cx, again);
+                fails_with(&view, &said, cx);
+                view.read_with(cx, |view, _| {
+                    assert_eq!(view.conversation_here().0, Some(file.clone()));
+                });
+                assert!(server.try_recv().is_err(), "another one was opened");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, "").unwrap();
+                view.update_in(cx, again);
+                assert_eq!(first_asked(&server, cx), format!("open  {said}"));
+                std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+            }
+        }
+        let awake = SessionInfo {
+            hibernated: false,
+            ..asleep
+        };
+        let server = serve(vec![awake], cx);
+        start(cx);
+        assert_eq!(first_asked(&server, cx), "attach one");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A conversation that never had a message has a path and no file: it
+    /// opens empty, in a tab without a title and in a canvas whose folder of
+    /// conversations is there. A canvas's whose folder isn't is said.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_conversation_never_written_opens_empty(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("never-written");
+        let name = "a_conversation_never_written_opens_empty";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("never.jsonl");
+        for canvas in [false, true] {
+            let server = serve(Vec::new(), cx);
+            view.update_in(cx, |view, window, cx| {
+                if canvas {
+                    view.set_canvas(dir.join("canvas.json"));
+                }
+                view.follow_served((!canvas).then(|| "one".into()));
+                match canvas {
+                    true => view.backend.pending_session = Some(file.clone()),
+                    false => view.keep_unwritten(Some(file.clone())),
+                }
+                view.start(window, cx);
+            });
+            let opens = format!("open  {}", file.display());
+            assert_eq!(first_asked(&server, cx), opens, "canvas: {canvas}");
+        }
+        let file = dir.join("disk").join("one.jsonl");
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_session = Some(file.clone());
+            view.start(window, cx);
+        });
+        fails_with(&view, &file.display().to_string(), cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab moved to another folder before it started leaves there the
+    /// session and the file it was to show.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_moved_before_it_starts_leaves_its_conversation(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let dir = temp_dir("moved-early");
+        let name = "a_tab_moved_before_it_starts_leaves_its_conversation";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        for (listed, asks) in [
+            (Vec::new(), "open"),
+            (vec![SessionInfo::named("one", "one")], "restart one"),
+        ] {
+            let server = serve(listed, cx);
+            view.update_in(cx, |view, window, cx| {
+                view.backend.started = false;
+                view.follow_served(Some("one".into()));
+                view.served_file = Some(dir.join("one.jsonl"));
+                view.change_cwd(elsewhere.clone(), window, cx);
+                assert_eq!(view.conversation_here().0, None);
+                view.start(window, cx);
+            });
+            assert_eq!(first_asked(&server, cx), asks);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

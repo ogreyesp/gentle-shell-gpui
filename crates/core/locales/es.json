@@ -1429,6 +1429,8 @@
   "session.lifecycle.reload_models": "Se guardó un inicio de sesión nuevo; esta pestaña recarga sus modelos cuando termina el turno actual.",
   "session.lifecycle.updated": "Gentle Shell se actualizó; esta pestaña pasa a esa versión cuando termina el turno actual.",
   "session.lifecycle.reload": "Gentle Shell se recarga en esta pestaña cuando termina el turno actual.",
+  "session.lifecycle.file_missing": "No se encuentra esta conversación: su archivo no está en {path}. Si está en un disco que no está conectado, conéctalo e inténtalo de nuevo.",
+  "session.lifecycle.session_missing": "No se encuentra esta conversación: el gentle-shell-server de esta máquina ya no tiene su sesión y aquí no se conoce su archivo. Inténtalo de nuevo o búscala en Sesiones.",
   "session.lifecycle.mode_not_saved": "No se pudo guardar el modo de permisos:",
   "session.lifecycle.mode_switch.prefix": "Los permisos pasan a",
   "session.lifecycle.mode_switch.suffix": "cuando termina el turno actual.",

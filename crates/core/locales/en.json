@@ -1429,6 +1429,8 @@
   "session.lifecycle.reload_models": "New sign-in saved; this tab reloads its models when the current turn ends.",
   "session.lifecycle.updated": "Gentle Shell was updated; this tab switches to it when the current turn ends.",
   "session.lifecycle.reload": "Gentle Shell reloads in this tab when the current turn ends.",
+  "session.lifecycle.file_missing": "This conversation can't be found: its file isn't at {path}. If it is on a disk that isn't connected, connect it and try again.",
+  "session.lifecycle.session_missing": "This conversation can't be found: this machine's gentle-shell-server no longer has its session, and its file isn't known here. Try again, or look for it in Sessions.",
   "session.lifecycle.mode_not_saved": "Could not save the permission mode:",
   "session.lifecycle.mode_switch.prefix": "Permissions switch to",
   "session.lifecycle.mode_switch.suffix": "when the current turn ends.",

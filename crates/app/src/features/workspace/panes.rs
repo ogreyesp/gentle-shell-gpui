@@ -288,7 +288,7 @@ impl Workspace {
             SessionEvent::ChromeChanged => {
                 let (file, conversation) = {
                     let session = session.read(cx);
-                    (session.session_file(), session.conversation())
+                    (session.conversation_here().0, session.conversation())
                 };
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
@@ -909,10 +909,14 @@ impl Workspace {
             PaneKind::Browser => return None,
             PaneKind::Surface => return self.restore_surface_pane(saved, window, cx),
             PaneKind::Agent => {
-                let resume = saved
-                    .session
-                    .clone()
-                    .filter(|path| may_resume(path, &saved.cwd));
+                // Kept too when its file isn't there: `SessionView::start` says
+                // what is made of that.
+                let (resume, unwritten) = match saved.session.clone() {
+                    Some(path) if saved.title.is_none() && !may_resume(&path, &saved.cwd) => {
+                        (None, Some(path))
+                    }
+                    session => (session, None),
+                };
                 // Started once its tab is shown (see `start_shown`).
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
@@ -920,6 +924,7 @@ impl Workspace {
                     session.update(cx, |s, cx| {
                         s.set_restored_title(title, cx);
                         s.follow_served(served);
+                        s.keep_unwritten(unwritten);
                     });
                 }
                 if let Some(pane) = self.panes.get_mut(&id) {
@@ -953,8 +958,8 @@ impl Workspace {
                 let id = self.new_factory_pane_at(PaneKind::Canvas, path, &root, window, cx)?;
                 // Its agent works in the folder it had and picks up its
                 // conversation the next time it opens (or says its folder
-                // is gone, as an agent tab does).
-                let resume = saved.session.clone().filter(|p| p.exists());
+                // or its file is gone, as an agent tab does).
+                let resume = saved.session.clone();
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.cwd = saved.cwd.clone();
                     pane.session_file = resume.clone();
@@ -3006,6 +3011,115 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             assert_eq!(workspace.saved_pane(id, cx), Some(expected));
         });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tab and a canvas are saved with their conversation while its agent
+    /// starts and once that failed, also when its file isn't there: a disk
+    /// not connected.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_restored_pane_keeps_a_conversation_it_cannot_reach(cx: &mut TestAppContext) {
+        use crate::features::canvas::CanvasView;
+        use crate::features::remote::{MachineState, load, set_this_machine};
+        use gpui_kit::Focusable as _;
+
+        if crate::features::workspace::isolated_with_shell(
+            "features::workspace::panes::tests::a_restored_pane_keeps_a_conversation_it_cannot_reach",
+            false,
+        ) {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("gs-restore-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let there = root.join("conversation.jsonl");
+        std::fs::write(&there, "").unwrap();
+        let away = root.join("disk").join("conversation.jsonl");
+        let saved = |kind: PaneKind, session: &PathBuf| SavedPane {
+            kind,
+            cwd: root.clone(),
+            path: (kind == PaneKind::Canvas).then(|| root.join("canvas.json")),
+            session: Some(session.clone()),
+            served: None,
+            surface: None,
+            title: (kind == PaneKind::Agent).then(|| "Saved conversation".into()),
+        };
+        let panes = [
+            saved(PaneKind::Agent, &away),
+            // Never written: kept too, though nothing says it is missed.
+            SavedPane {
+                title: None,
+                ..saved(PaneKind::Agent, &root.join("never.jsonl"))
+            },
+            saved(PaneKind::Canvas, &there),
+            saved(PaneKind::Canvas, &away),
+        ];
+        cx.executor().allow_parking();
+        let space = Space::new("shop".into(), root.clone());
+        let tabs = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let shown = tabs.clone();
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            load(None, None, false, cx);
+            set_this_machine(MachineState::Connecting, cx);
+            let mut factories = PaneFactories::get(cx);
+            factories.canvas = Some(Rc::new(|path, window, cx| {
+                let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                PaneItem {
+                    kind: PaneKind::Canvas,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "Canvas".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            for saved in panes {
+                let id = workspace
+                    .restore_pane_in_space(0, &saved, window, cx)
+                    .unwrap();
+                assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+                if let Some(canvas) = workspace.canvas_view(id) {
+                    let file = saved.session.clone().unwrap();
+                    canvas.update(cx, |canvas, cx| canvas.show_agent(file, None, window, cx));
+                }
+                let session = workspace.pane_agent(id, cx).unwrap();
+                session.update(cx, |session, cx| session.ensure_started(window, cx));
+                shown.borrow_mut().push((cx.entity(), session, id, saved));
+            }
+        });
+        let check = |when: &str, cx: &mut TestAppContext| {
+            for (workspace, session, id, saved) in tabs.borrow().iter() {
+                // What it shows changes: the window hears of its file again.
+                session.update(cx, |session, cx| {
+                    let title = Some(format!("{when} {}", session.title()));
+                    session.set_restored_title(title, cx)
+                });
+                cx.run_until_parked();
+                workspace.read_with(cx, |workspace, cx| {
+                    let now = workspace.saved_pane(*id, cx).unwrap();
+                    assert_eq!(now.session, saved.session, "{when}: {:?}", saved.kind);
+                    // What a canvas saves once its agent is closed.
+                    assert_eq!(workspace.panes[id].session_file, saved.session, "{when}");
+                });
+            }
+        };
+        check("starting", cx);
+        cx.update(|cx| set_this_machine(MachineState::Refused("down.".into()), cx));
+        let began = std::time::Instant::now();
+        let settled = |cx: &TestAppContext| {
+            let tabs = tabs.borrow();
+            tabs.iter().all(|(_, session, ..)| {
+                session.read_with(cx, |session, _| session.backend_settled())
+            })
+        };
+        while !settled(cx) {
+            assert!(began.elapsed().as_secs() < 10, "it never failed");
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        check("failed", cx);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

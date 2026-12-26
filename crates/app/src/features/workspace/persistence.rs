@@ -301,8 +301,8 @@ impl Workspace {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
             path: pane.path.clone(),
-            // A canvas keeps its floating agent's conversation.
-            session: match &pane.session {
+            // A canvas keeps its floating agent's conversation, open or not.
+            session: match self.pane_agent(id, cx) {
                 Some(session) => session.read(cx).conversation_here().0,
                 None if pane.item.kind == PaneKind::Canvas => pane.session_file.clone(),
                 None => None,

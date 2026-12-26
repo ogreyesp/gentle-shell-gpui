@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use gentle_core::sessions::file_session_id;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::DesktopMethod;
 
@@ -73,11 +74,20 @@ impl SessionView {
     /// replaced it under this tab, exactly as Pi's own `switch_session` does:
     /// the conversation is forgotten, the channel re-probed (its event
     /// sequence restarted at 1) and everything re-read, `sessionFile`
-    /// included, so resume-on-restart follows the new session.
+    /// included, so resume-on-restart follows the new session. Until that is
+    /// told, its file is the one named by its id beside the one left, when
+    /// there is one: neither the listing nor the answer carries a path.
     pub(super) fn apply_reads(&mut self, applied: Applied, cx: &mut Context<Self>) {
-        if applied.switched {
+        if let Some(id) = &applied.switched {
             let switched = self.identity.ask(false);
             self.identity.answered(switched, true);
+            let left = self.session_file.as_ref();
+            let folder = left.and_then(|left| std::fs::read_dir(left.parent()?).ok());
+            let chosen = folder.into_iter().flatten().flatten().map(|e| e.path());
+            let mut chosen = chosen.filter(|file| file_session_id(file) == Some(id));
+            if let Some(chosen) = chosen.next() {
+                self.session_file = Some(chosen);
+            }
             self.reset_conversation();
             self.reset_desktop_channel();
             self.refresh_state(cx);

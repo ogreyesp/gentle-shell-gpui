@@ -267,7 +267,8 @@ pub struct SessionView {
     /// not this tab's to save or end, but the one its retry follows.
     refused_session: Option<String>,
     /// The conversation file of `served` on this machine, as its server
-    /// listed it: shown at the next start while the agent wakes.
+    /// listed it: shown at the next start while the agent wakes. Also that of
+    /// a restored conversation without messages ([`Self::keep_unwritten`]).
     served_file: Option<PathBuf>,
     /// "Leave running in background": closing the tab only detaches from
     /// its server's session, which then lists detached.
@@ -868,6 +869,12 @@ impl SessionView {
         self.owes_new_agent = false;
         self.refused_session = None;
         self.served = served;
+    }
+
+    /// The restored tab's conversation never had a message: the next start
+    /// opens it, empty, in `file`, where it was to be written.
+    pub fn keep_unwritten(&mut self, file: Option<PathBuf>) {
+        self.served_file = file;
     }
 
     /// Whether the tab follows another machine's session.
