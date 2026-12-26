@@ -19,9 +19,7 @@ use pi_rpc::desktop_rpc::{DesktopAgent, DesktopJob, JobExitCode};
 use super::SessionView;
 use super::state::desktop;
 use super::state::desktop::output::{Failure, JobWatch, ThreadWatch};
-use super::view::{
-    DiagramEnv, ensure_markdown_block, shown_markdown, sync_markdown_block, thought_text,
-};
+use super::view::{ensure_markdown_block, shown_markdown, sync_markdown_block, thought_text};
 use crate::shared::language;
 use crate::shared::ui;
 use crate::shared::ui::ScrollArea as _;
@@ -2064,7 +2062,6 @@ impl SessionView {
             .borrow_mut()
             .blocks
             .retain(|(ix, _), _| window.contains(ix));
-        let env = DiagramEnv::read(cx);
         let mut jobs = Vec::new();
         let mut column = v_flex()
             .debug_selector(|| "agent-thread".into())
@@ -2089,7 +2086,7 @@ impl SessionView {
             column = column.child(match item {
                 ThreadItem::Text { text } => {
                     let key = (first + ix, 0);
-                    let (shown, drawn) = shown_markdown(&self.diagrams, &env, text, &mut jobs);
+                    let (shown, drawn) = shown_markdown(&self.diagrams, text, &mut jobs, cx);
                     let state = {
                         let mut cache = self.agents_panel.thread_markdown.borrow_mut();
                         ensure_markdown_block(&mut cache.blocks, key, (&shown, drawn), cx);

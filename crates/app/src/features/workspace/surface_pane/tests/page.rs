@@ -130,6 +130,47 @@ fn a_page_goes_to_a_pane_and_back_as_it_runs(cx: &mut TestAppContext) {
     assert!(t.running().is_none());
 }
 
+/// Away from the conversation the page has all the room of its place, over
+/// the conversation the height it prefers: its spec's, then what it says.
+#[gpui::test]
+fn a_page_fills_the_place_it_is_in(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let mut tall = page(1, "<p>hi</p>");
+    tall["spec"]["height"] = json!(420);
+    t.show(tall);
+    t.asks(DiagramEvent::Expand);
+    t.live();
+    let height = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        f32::from(cx.debug_bounds(PAGE).unwrap().size.height)
+    };
+    for preferred in [420., 300.] {
+        assert_eq!(height(&mut t.cx), preferred);
+        t.click(PANE);
+        let place = t.cx.debug_bounds("workspace-sibling-pane").unwrap();
+        let filled = height(&mut t.cx);
+        // But for its header and its footer.
+        assert!(filled > f32::from(place.size.height) - 110., "{filled}");
+        if WINDOWS {
+            t.click(WINDOW);
+            assert!(height(&mut t.own_window()) > 680. - 150.);
+            t.click(HERE);
+        } else {
+            t.click(BACK);
+        }
+        t.says(
+            r#"{"jsonrpc":"2.0","method":"ui/notifications/size-changed","params":{"height":300}}"#,
+        );
+    }
+    // Said away from the conversation, it is for when it is back.
+    t.click(PANE);
+    let filled = height(&mut t.cx);
+    t.says(r#"{"jsonrpc":"2.0","method":"ui/notifications/size-changed","params":{"height":200}}"#);
+    assert_eq!(height(&mut t.cx), filled);
+    t.click(BACK);
+    assert_eq!(height(&mut t.cx), 200.);
+}
+
 /// Whatever is over the pane hides the page, which would be drawn above it,
 /// and so does its tab going behind; it shows again after.
 #[gpui::test]

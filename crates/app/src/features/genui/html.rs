@@ -15,7 +15,8 @@
 //! the policy from its spec (no network by default). What it asks goes
 //! through the bridge: `ui/message` and `ui/update-model-context` become
 //! `/gentle-ui:event` commands, `ui/open-link` asks the user first and
-//! opens the in-app browser, `ui/notifications/size-changed` sizes the page.
+//! opens the in-app browser, `ui/notifications/size-changed` sizes the page
+//! over the conversation.
 
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
@@ -1027,13 +1028,15 @@ impl HtmlView {
             }))
     }
 
-    /// The page at its preferred height (what it reports, else the spec's,
-    /// else all the room), or the link question in its place.
+    /// The page, or the link question in its place: over the conversation at
+    /// its preferred height (what it reports, else the spec's, else all the
+    /// room), in a pane or a window of its own in all of it.
     fn render_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let area = self.area.clone();
         let height = self
             .content_height
-            .or(self.spec.as_ref().and_then(|s| s.height.map(|h| h as f32)));
+            .or(self.spec.as_ref().and_then(|s| s.height.map(|h| h as f32)))
+            .filter(|_| !self.env.apart);
         let view = cx.entity();
         let page = div()
             .debug_selector(|| "genui-html-page".into())

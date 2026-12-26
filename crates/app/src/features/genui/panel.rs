@@ -1078,10 +1078,11 @@ impl PanelView {
                     }),
             )
             // A diagram of an answer has only this one.
-            .children(
-                (!mermaid)
-                    .then(|| ui::chip(format!("v{}", self.version), ui::info()).flex_shrink_0()),
-            )
+            .children((!mermaid).then(|| {
+                ui::chip(format!("v{}", self.version), ui::info())
+                    .debug_selector(|| "genui-version".into())
+                    .flex_shrink_0()
+            }))
             .child(
                 div()
                     .flex_1()

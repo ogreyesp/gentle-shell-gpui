@@ -27,7 +27,8 @@ use crate::shared::{backdrop, language, ui};
 /// The canvas' height in the conversation card (px at 100 %): with the
 /// header and footer, the diagram card's 460.
 pub(super) const CANVAS_HEIGHT: f32 = 384.;
-/// The smallest zoom of a picture ([`Canvas::picture`]).
+/// The smallest zoom of a picture ([`Canvas::picture`]) that is seen whole
+/// before it.
 const PICTURE_ZOOM: f32 = 0.05;
 const MINIMAP_W: f32 = 168.;
 const MINIMAP_H: f32 = 108.;
@@ -56,6 +57,8 @@ pub(super) struct Canvas {
     pub edit: Option<CanvasEdit>,
     /// The smallest zoom, and the smallest of the automatic fit.
     least: (f32, f32),
+    /// See [`Canvas::picture`].
+    picture: bool,
 }
 
 /// A text field over the canvas: `target` says what it renames (the kind
@@ -82,6 +85,7 @@ impl Canvas {
             minimap_drag: false,
             edit: None,
             least: (MIN_ZOOM, READABLE_ZOOM),
+            picture: false,
         }
     }
 
@@ -89,6 +93,7 @@ impl Canvas {
     pub fn picture() -> Self {
         Self {
             least: (PICTURE_ZOOM, PICTURE_ZOOM),
+            picture: true,
             ..Self::new()
         }
     }
@@ -126,6 +131,17 @@ impl Canvas {
         }
     }
 
+    /// The zoom at which all of `content` is in sight.
+    fn whole_zoom(&self, rem: Pixels) -> f32 {
+        let size = self.bounds.get().size;
+        let (w, h) = (f32::from(size.width), f32::from(size.height));
+        let content = self.content.inflate(24.);
+        if content.w <= 0. || content.h <= 0. {
+            return 1.;
+        }
+        (w / content.w).min(h / content.h) / (f32::from(rem) / 16.)
+    }
+
     /// The pan and zoom fitting `content`, at most 100 % and at least
     /// `floor`; past the floor the view starts at the content's top-left.
     fn fit_target(&self, floor: f32, rem: Pixels) -> Option<(Point<f32>, f32)> {
@@ -136,12 +152,7 @@ impl Canvas {
         }
         let content = self.content.inflate(24.);
         let unit = f32::from(rem) / 16.;
-        let zoom = if content.w <= 0. || content.h <= 0. {
-            1.
-        } else {
-            (w / content.w).min(h / content.h) / unit
-        }
-        .clamp(floor, 1.);
+        let zoom = self.whole_zoom(rem).clamp(floor, 1.);
         let s = zoom * unit;
         let axis = |view: f32, start: f32, length: f32| {
             if length * s <= view {
@@ -171,6 +182,10 @@ impl Canvas {
             tweening = !done;
         }
         let size = self.bounds.get().size;
+        if self.picture && size.width > px(1.) && size.height > px(1.) {
+            let least = self.whole_zoom(rem).min(PICTURE_ZOOM);
+            self.least = (least, least);
+        }
         let refit = self.fitted_for.is_none()
             || (!self.touched && self.tween.is_none() && self.fitted_for != Some(size));
         if refit

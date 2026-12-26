@@ -162,8 +162,7 @@ fn bytes(source: &Source, format: Format, palette: &Palette) -> Result<Vec<u8>, 
             Format::Svg => "svg",
             _ => "source",
         };
-        let text = source.spec[part].as_str();
-        return Ok(text.ok_or("the diagram isn't drawn")?.into());
+        return Ok(source.spec[part].as_str().unwrap_or_default().into());
     }
     let text = export::render(&source.kind, &source.title, &source.spec, format, palette)?;
     if format != Format::Png {
@@ -204,6 +203,11 @@ fn save_dir(root: Option<&Path>) -> PathBuf {
 /// [`DiagramEvent::Request`]).
 pub fn run<V: EventEmitter<DiagramEvent>>(action: Action, source: Source, cx: &mut Context<V>) {
     let notice = match action {
+        Action::Copy(Format::Svg) | Action::Save(Format::Svg)
+            if source.kind == "mermaid" && source.spec["svg"].is_null() =>
+        {
+            Err(language::text(cx, "genui.mermaid.undrawn"))
+        }
         // Drawing a large chart as a PNG takes a while: the bytes are made
         // on a background thread, in the theme's colors of the moment.
         Action::Copy(format) | Action::Save(format) => {

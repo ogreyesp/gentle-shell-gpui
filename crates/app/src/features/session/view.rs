@@ -207,19 +207,17 @@ fn markdown_texts(item: &Item) -> Vec<(usize, std::borrow::Cow<'_, str>)> {
     }
 }
 
-/// What the renderer needs to know from the app, read once per sync.
-pub(super) struct DiagramEnv {
-    dark: bool,
-    cli: Option<std::path::PathBuf>,
-}
-
-impl DiagramEnv {
-    pub(super) fn read(cx: &App) -> Self {
-        Self {
-            dark: crate::features::files::mermaid_dark(cx),
-            cli: crate::features::files::diagram_renderer_cli(cx),
+/// Whether `item` is all there and has a Mermaid diagram, which a pane may
+/// wait for.
+fn brings_diagram(item: &Item) -> bool {
+    let written = !matches!(
+        item,
+        Item::Assistant {
+            streaming: true,
+            ..
         }
-    }
+    );
+    written && (markdown_texts(item).iter()).any(|(_, text)| has_mermaid(text))
 }
 
 /// `text` as the conversation shows it: Mermaid blocks drawn as images once
@@ -227,14 +225,16 @@ impl DiagramEnv {
 /// drawn, and the diagrams still to draw, added to `jobs`.
 pub(super) fn shown_markdown<'a>(
     diagrams: &crate::features::files::MermaidDiagrams,
-    env: &DiagramEnv,
     text: &'a str,
     jobs: &mut Vec<crate::features::files::MermaidJob>,
+    cx: &App,
 ) -> (std::borrow::Cow<'a, str>, usize) {
     if !has_mermaid(text) {
         return (text.into(), 0);
     }
-    let prepared = diagrams.prepare(text, env.dark, env.cli.as_ref());
+    use crate::features::files::{diagram_renderer_cli, mermaid_dark};
+    let cli = diagram_renderer_cli(cx);
+    let prepared = diagrams.prepare(text, mermaid_dark(cx), cli.as_ref());
     jobs.extend(prepared.jobs);
     let drawn = prepared.text.matches("](mermaid:").count();
     (prepared.text.into(), drawn)
@@ -374,6 +374,11 @@ impl SessionView {
             self.genui.set_older(self.history.is_detached());
             self.genui
                 .sync(&self.transcript.items, from, dirty.reset, cx);
+            // Only what changed: the panes look through the rest, once.
+            let mut changed = self.transcript.items.iter().skip(from);
+            if changed.any(brings_diagram) {
+                self.genui.note_news();
+            }
             let session = self.session_file();
             self.genui.restore_pins(session.as_deref(), cx);
         }
@@ -439,7 +444,6 @@ impl SessionView {
         if self.markdown.is_empty() {
             return;
         }
-        let env = DiagramEnv::read(cx);
         let mut jobs = Vec::new();
         let items = self.transcript.items.get(from..).unwrap_or_default();
         for (item_ix, item) in (from..).zip(items) {
@@ -447,7 +451,7 @@ impl SessionView {
                 if !self.markdown.contains_key(&(item_ix, block_ix)) {
                     continue;
                 }
-                let (shown, drawn) = shown_markdown(&self.diagrams, &env, &text, &mut jobs);
+                let (shown, drawn) = shown_markdown(&self.diagrams, &text, &mut jobs, cx);
                 sync_markdown_block(&mut self.markdown, (item_ix, block_ix), (&shown, drawn), cx);
             }
         }
@@ -456,7 +460,6 @@ impl SessionView {
 
     /// Make the Markdown of item `ix` the first time it shows.
     fn ensure_markdown(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let env = DiagramEnv::read(cx);
         let mut jobs = Vec::new();
         match self.transcript.items.get(ix) {
             Some(Item::Assistant { blocks, .. }) => {
@@ -464,7 +467,7 @@ impl SessionView {
                     if let Block::Text(text) = block
                         && !self.markdown.contains_key(&(ix, block_ix))
                     {
-                        let shown = shown_markdown(&self.diagrams, &env, text, &mut jobs);
+                        let shown = shown_markdown(&self.diagrams, text, &mut jobs, cx);
                         ensure_markdown_block(
                             &mut self.markdown,
                             (ix, block_ix),
@@ -478,7 +481,7 @@ impl SessionView {
                 if markdown_custom(kind) && !self.markdown.contains_key(&(ix, 0)) =>
             {
                 let text = custom_markdown(kind, text);
-                let shown = shown_markdown(&self.diagrams, &env, &text, &mut jobs);
+                let shown = shown_markdown(&self.diagrams, &text, &mut jobs, cx);
                 ensure_markdown_block(&mut self.markdown, (ix, 0), (&shown.0, shown.1), cx);
             }
             _ => {}

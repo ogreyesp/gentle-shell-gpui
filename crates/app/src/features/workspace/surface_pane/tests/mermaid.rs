@@ -100,6 +100,61 @@ fn only_drawn_diagrams_have_tools(cx: &mut TestAppContext) {
     assert!(!t.drawn(row(0)) && t.drawn(row(1)));
 }
 
+/// The titles that say what a diagram is follow the language of the app: its
+/// pane's and its window's.
+#[gpui::test]
+fn its_titles_follow_the_language(cx: &mut TestAppContext) {
+    let speak = |t: &mut Test, code: &str| {
+        t.ws.update_in(&mut t.cx, |ws, window, cx| {
+            crate::shared::language::use_for_test(code, cx);
+            // As the workspace hears of it: before the diagram does.
+            ws.refresh_language(window, cx);
+            cx.refresh_windows();
+        });
+        t.settle();
+    };
+    let mut t = drawing(cx, &[FLOW]);
+    t.click(tool(0, "pane"));
+    let pane = t.pane();
+    assert_eq!(t.title(pane), "Flowchart");
+    speak(&mut t, "es");
+    assert_eq!(t.title(pane), "Diagrama de flujo");
+    t.click(WINDOW);
+    let mut own = t.own_window();
+    assert_eq!(own.window_title().as_deref(), Some("Diagrama de flujo"));
+    speak(&mut t, "en");
+    assert_eq!(own.window_title().as_deref(), Some("Flowchart"));
+}
+
+/// The rows of an answer are named for a screen reader, with their number
+/// where there are several.
+#[gpui::test]
+fn the_rows_say_which_diagram_they_are(cx: &mut TestAppContext) {
+    let mut t = drawing(cx, &[FLOW, SEQUENCE]);
+    t.cx.simulate_accessibility_activation();
+    let groups = |t: &mut Test| {
+        t.settle();
+        let tree = t.cx.update(|window, _| window.debug_a11y_tree_json());
+        let tree: Value = serde_json::from_str(&tree.unwrap()).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap().values();
+        let mut names: Vec<String> = nodes
+            .filter(|node| {
+                let id = node["element_id"].as_str().unwrap_or_default();
+                id.contains("answer-diagram") && node["aria"]["role"] == "Group"
+            })
+            .map(|node| node["aria"]["label"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let both = ["1. Flowchart", "2. Sequence · Sign in"];
+    assert_eq!(groups(&mut t), both);
+    t.click(tool(1, "pane"));
+    assert_eq!(groups(&mut t), both, "also the one that is away");
+    t.loads(&[FLOW]);
+    assert_eq!(groups(&mut t), ["Flowchart"], "one alone has no number");
+}
+
 const SOURCE: &str = "mermaid-source";
 const INSTALL: &str = "mermaid-install";
 const REFUSED: &str = "mermaid-refused";
@@ -173,6 +228,66 @@ fn its_pane_waits_for_its_answer(cx: &mut TestAppContext) {
     assert!(t.drawn(NOTE), "nothing loaded yet");
     t.loads(&[SEQUENCE, FLOW]);
     t.assert_diagram_in_pane(pane, 1);
+}
+
+/// Missing from the loaded part, it is in its pane once the agent wrote it
+/// again. The answers are looked through when one ends, not at each piece.
+#[gpui::test]
+fn a_diagram_written_again_is_in_its_pane(cx: &mut TestAppContext) {
+    let dir = crate::TestDir::new();
+    let (saved, other) = (file(&dir, "a.jsonl"), file(&dir, "b.jsonl"));
+    let mut t = drawing(cx, &[SEQUENCE, FLOW]);
+    t.session
+        .update(&mut t.cx, |view, cx| view.saved_in(Some(saved.clone()), cx));
+    t.click(tool(1, "pane"));
+    let pane = t.pane();
+    t.turn_to(Some(&other));
+    t.turn_to(Some(&saved));
+    t.loads(&[SEQUENCE]);
+    assert!(t.drawn(NOTE) && !t.drawn(PICTURE));
+
+    let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = looks.clone();
+    t.cx.update(|_, cx| {
+        cx.subscribe(&t.session, move |_, event, _| {
+            let news = crate::features::session::SessionEvent::SurfacesChanged;
+            if std::mem::discriminant(event) == std::mem::discriminant(&news) {
+                seen.set(seen.get() + 1);
+            }
+        })
+        .detach()
+    });
+    let hear = |t: &mut Test, event: Value| {
+        t.session.update_in(&mut t.cx, |view, window, cx| {
+            view.hear_agent(event, window, cx)
+        });
+        t.settle();
+    };
+    let update = |event: Value| json!({"type": "message_update", "assistantMessageEvent": event});
+    let end = |text: &str| {
+        json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+        "content": [{"type": "text", "text": text}]}})
+    };
+    let text = answer(&[FLOW]) + "That is all.";
+    for text in ["No diagram here.", text.as_str()] {
+        hear(
+            &mut t,
+            json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        );
+        hear(
+            &mut t,
+            update(json!({"type": "text_start", "contentIndex": 0})),
+        );
+        for piece in text.split_inclusive(' ') {
+            let delta = json!({"type": "text_delta", "contentIndex": 0, "delta": piece});
+            hear(&mut t, update(delta));
+        }
+        assert_eq!(looks.get(), 0, "nothing ended with a diagram");
+        assert!(t.drawn(NOTE));
+        hear(&mut t, end(text));
+    }
+    t.assert_diagram_in_pane(pane, 0);
+    assert_eq!(looks.get(), 1);
 }
 
 /// Closed, its pane is brought back as the others; a window of its own goes
