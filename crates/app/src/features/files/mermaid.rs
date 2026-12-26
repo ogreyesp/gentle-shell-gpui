@@ -366,14 +366,20 @@ static FONT: LazyLock<Option<(String, PathBuf)>> = LazyLock::new(|| {
 /// matter (a title, a config) that comes first, so it goes after one.
 fn with_init(source: &str, init: &str) -> String {
     let directive = format!("%%{{init: {{{init}}}}}%%");
-    let text = source.trim_start();
-    let mut end = 0;
-    for (n, line) in text.split_inclusive('\n').enumerate() {
+    let lines = source.split_inclusive('\n');
+    // The blank lines before it, which the renderer doesn't take.
+    let blank = |line: &&str| line.trim().is_empty();
+    let start: usize = lines.clone().take_while(blank).map(str::len).sum();
+    let mut end = start;
+    let mut open = false;
+    for line in lines.skip_while(blank) {
         end += line.len();
-        match (n, line.trim_end() == "---") {
-            (0, false) => break,
-            (1.., true) => return format!("{}{directive}\n{}", &text[..end], &text[end..]),
-            _ => {}
+        match (open, line.trim() == "---") {
+            (false, false) => break,
+            (true, true) => {
+                return format!("{}{directive}\n{}", &source[start..end], &source[end..]);
+            }
+            _ => open = true,
         }
     }
     format!("{directive}\n{source}")
@@ -491,6 +497,12 @@ mod tests {
                 format!("{}{init}{plain}", front.trim_start())
             );
         }
+        // In a list item every line keeps its indent.
+        let front = "   ---\n   title: Buy\n   ---\n";
+        assert_eq!(
+            with(&format!("\n{front}   {plain}")),
+            format!("{front}{init}   {plain}")
+        );
         // One that never closes isn't a front matter.
         let open = "---\ntitle: Buy\n";
         assert_eq!(with(open), format!("{init}{open}"));
