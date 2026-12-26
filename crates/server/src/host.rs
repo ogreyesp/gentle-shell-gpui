@@ -705,8 +705,9 @@ struct Session {
     /// A client closed it with an undo window: its agent runs on, listed
     /// `closed` and not saved, until the close is undone by an attach or
     /// its window ends ([`Server::close_later`]). Dropping it (an undo, a
-    /// newer close, the session gone) ends that close's timer at once.
-    closed: Option<mpsc::Sender<()>>,
+    /// newer close, the session gone) ends that close's timer at once. With
+    /// how long that window is.
+    closed: Option<(mpsc::Sender<()>, Duration)>,
     /// What the list last said it was doing and when activity last changed,
     /// work was started or continued, or the agent was started (Unix ms).
     activity: Activity,
@@ -1582,7 +1583,8 @@ impl Server {
     }
 
     /// Ask session `id`'s agent for its conversation file, on a thread of
-    /// its own, and save it when it changed, however late the answer.
+    /// its own, and save it when it changed, however late the answer: the
+    /// thread ends with the agent, at the latest.
     fn remember_file_later(self: &Arc<Self>, id: &str) {
         let server = Arc::downgrade(self);
         let id = id.to_string();
@@ -1604,13 +1606,14 @@ impl Server {
         }
     }
 
-    /// A client left session `id`: with nobody following it, its agent is
-    /// asked now, so an `open` later knows what it runs.
-    fn remember_left(self: &Arc<Self>, id: &str) {
+    /// A client stopped following: the agents nobody follows are asked now,
+    /// so an `open` later knows what they run.
+    fn ask_unfollowed(self: &Arc<Self>) {
         let mut state = self.state.lock().unwrap();
-        if !followed(&state.clients, id)
-            && let Some(session) = state.session(id)
-        {
+        let State {
+            sessions, clients, ..
+        } = &mut *state;
+        for session in sessions.iter_mut().filter(|s| !followed(clients, &s.id)) {
             self.ask_if_unsure(session);
         }
     }
@@ -1618,9 +1621,6 @@ impl Server {
     /// [`Self::remember_file_later`], waiting `deadline` for the answer here.
     fn remember_file(&self, id: &str, deadline: Duration) {
         let asked = Instant::now();
-        if let Some(session) = self.state.lock().unwrap().session(id) {
-            session.work.asked = Some(asked);
-        }
         let Some(AgentState { file, name, .. }) = self.read_agent_state(id, deadline) else {
             return;
         };
@@ -1916,18 +1916,12 @@ impl Server {
         }
         // Its sign-in helpers stop with it.
         self.logins.detach(number);
-        let left = {
-            let mut state = self.state.lock().unwrap();
-            let left = state.client(number).map(|client| {
-                let attached = client.attached.iter();
-                attached.map(|a| a.session.clone()).collect::<Vec<_>>()
-            });
-            state.clients.retain(|client| client.number != number);
-            left.unwrap_or_default()
-        };
-        for session in &left {
-            self.remember_left(session);
-        }
+        self.state
+            .lock()
+            .unwrap()
+            .clients
+            .retain(|client| client.number != number);
+        self.ask_unfollowed();
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -2741,15 +2735,15 @@ impl Server {
                     // and stops when the window ends, or, asleep, it has
                     // none and is unlisted then.
                     let (pending, cancelled) = mpsc::channel();
+                    let window = Duration::from_secs(secs);
                     if let Some(found) = state.session(&session) {
-                        found.awaited.retain(|client| *client != number);
-                        found.closed = Some(pending);
+                        found.closed = Some((pending, window));
                     }
                     state.persist(&self.saved_path());
                     state.announce();
                     drop(state);
                     eprintln!("session {session}: closed, undoable for {secs} s");
-                    self.close_later(&session, cancelled, Duration::from_secs(secs));
+                    self.close_later(&session, cancelled, window);
                 } else if let Some(process) = process {
                     if let Some(found) = state.session(&session) {
                         found.closing = true;
@@ -3822,8 +3816,9 @@ impl Server {
 
     /// The lock to hold while an agent may start on `file`, however spelled.
     fn file_lock(&self, file: &str) -> Arc<Mutex<()>> {
-        let file = dunce::canonicalize(file).unwrap_or_else(|_| file.into());
+        let file = real(file);
         let mut opening = self.opening.lock().unwrap();
+        // Those nobody holds or waits for.
         opening.retain(|_, lock| Arc::strong_count(lock) > 1);
         opening.entry(file).or_default().clone()
     }
@@ -3866,7 +3861,7 @@ impl Server {
                 };
                 let as_asked = session.cwd == cwd
                     && launch.is_none_or(|l| *l == session.launch.clone().unwrap_or_default());
-                let spared = as_asked || session.awaited(clients) || session.awake_since > asked;
+                let spared = as_asked || session.awaited(clients) || followed(clients, &id);
                 (session.closing, as_asked, spared)
             };
             let give = !ending && (spared || self.works(&id));
@@ -3875,8 +3870,14 @@ impl Server {
                 continue;
             };
             if give && session.available() {
-                // A close with `undo` is undone when the client attaches.
                 session.awaited.push(number);
+                // Closed with `undo`: undone when the client attaches, which
+                // it has the whole window again to do.
+                if let Some((close, window)) = &mut session.closed {
+                    let (pending, cancelled) = mpsc::channel();
+                    *close = pending;
+                    self.close_later(&id, cancelled, *window);
+                }
                 let launch = launch.or(session.launch.as_ref()).cloned();
                 if as_asked {
                     session.next_start = None;
@@ -3911,36 +3912,36 @@ impl Server {
         asked: Instant,
         but: &[String],
     ) -> Option<(String, Arc<Mutex<()>>, String)> {
-        let unsure = |state: &mut State| {
+        let waiting = |state: &mut State| {
             let State {
                 sessions, clients, ..
             } = state;
-            let free = sessions.iter_mut().filter(|s| s.free(clients, asked));
-            // Counted, so all are asked at once.
-            let waited = free.filter(|s| !s.closing).filter_map(|session| {
-                self.ask_if_unsure(session);
-                let since = session.unsure().then_some(session.work.asked)??;
-                (since.elapsed() < ANSWER_WAIT).then_some(())
-            });
-            waited.count() > 0
+            let mut waiting = false;
+            for session in sessions {
+                if !session.closing && session.free(clients, asked) {
+                    self.ask_if_unsure(session);
+                    let since = session.work.asked;
+                    waiting |=
+                        session.unsure() && since.is_some_and(|at| at.elapsed() < ANSWER_WAIT);
+                }
+            }
+            waiting
         };
         let state = self.state.lock().unwrap();
         let waited = self
             .file_said
-            .wait_timeout_while(state, ANSWER_WAIT, unsure);
+            .wait_timeout_while(state, ANSWER_WAIT, waiting);
         let (state, _) = waited.unwrap();
         let free = state
             .sessions
             .iter()
             .filter(|session| session.free(&state.clients, asked) && !but.contains(&session.id));
-        let free = free.filter_map(|session| {
-            let known = session.session_file.clone()?;
-            Some((session.id.clone(), session.wake.clone(), known))
-        });
-        let free: Vec<_> = free.collect();
+        let free: Vec<_> = free
+            .filter_map(|s| Some((s.id.clone(), s.wake.clone(), s.session_file.clone()?)))
+            .collect();
         drop(state);
-        free.into_iter()
-            .find(|(_, _, known)| same_file(known, file))
+        let file = real(file);
+        free.into_iter().find(|(_, _, known)| real(known) == file)
     }
 
     /// Whether ending session `id`'s agent now could lose work: a run, a
@@ -3948,14 +3949,15 @@ impl Server {
     /// way, messages queued or activity just now. One that doesn't answer may
     /// be working. The caller holds its wake lock.
     fn works(&self, id: &str) -> bool {
-        match self.state.lock().unwrap().session(id) {
-            Some(session) if session.awake() => {
-                if session.unsure() {
-                    // Asked already, and waited for.
-                    return true;
-                }
+        {
+            let mut state = self.state.lock().unwrap();
+            let Some(session) = state.session(id).filter(|session| session.awake()) else {
+                return false;
+            };
+            if session.unsure() {
+                // Asked already, and waited for.
+                return true;
             }
-            _ => return false,
         }
         let Some(now) = self.read_agent_state(id, FILE_DEADLINE) else {
             return true;
@@ -4645,60 +4647,48 @@ impl Server {
             .ok_or(NOT_ATTACHED)?;
         client.attached.remove(at);
         drop(state);
-        self.remember_left(session);
+        self.ask_unfollowed();
         Ok(Some(wire::detached(session, "the client detached")))
     }
 
     /// Stop session `id`'s agent once `after` passes, unless its close was
     /// undone meanwhile (an attach, a restart), replaced, or overtaken by a
     /// close without undo. Undone or replaced, the close's sender is
-    /// dropped, which wakes this timer to end at once. While a client it was
-    /// given to is still to attach ([`Self::kept_running`]), its window starts
-    /// again.
+    /// dropped, which wakes this timer to end at once.
     fn close_later(self: &Arc<Self>, id: &str, cancelled: mpsc::Receiver<()>, after: Duration) {
         let server = Arc::downgrade(self);
         let id = id.to_string();
         std::thread::spawn(move || {
-            loop {
-                if !matches!(
-                    cancelled.recv_timeout(after),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    return;
-                }
-                let Some(server) = server.upgrade() else {
-                    return;
-                };
-                let mut state = server.state.lock().unwrap();
-                // Still its close: undone or replaced since, the sender is gone.
-                let current = matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Empty));
-                let State {
-                    sessions, clients, ..
-                } = &mut *state;
-                let session = sessions.iter_mut().find(|session| session.id == id);
-                let pending = session.filter(|s| current && !s.closing);
-                if pending.as_ref().is_some_and(|s| s.awaited(clients)) {
-                    continue;
-                }
-                let Some((asleep, process)) = pending.map(|session| {
-                    // An agent that stopped on its own, or none at all because
-                    // it hibernated, leaves nothing for the close to stop.
-                    if session.ended.is_some() || session.process.is_none() {
-                        return (true, None);
-                    }
-                    session.closing = true;
-                    (false, session.process.clone())
-                }) else {
-                    return;
-                };
-                eprintln!("session {id}: closed");
-                drop(state);
-                if asleep {
-                    server.unlist(&id);
-                } else if let Some(process) = process {
-                    process.shutdown(STOP_GRACE);
-                }
+            if !matches!(
+                cancelled.recv_timeout(after),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
                 return;
+            }
+            let Some(server) = server.upgrade() else {
+                return;
+            };
+            let mut state = server.state.lock().unwrap();
+            // Still its close: undone or replaced since, the sender is gone.
+            let current = matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Empty));
+            let pending = state.session(&id).filter(|s| current && !s.closing);
+            let Some((asleep, process)) = pending.map(|session| {
+                // An agent that stopped on its own, or none at all because
+                // it hibernated, leaves nothing for the close to stop.
+                if session.ended.is_some() || session.process.is_none() {
+                    return (true, None);
+                }
+                session.closing = true;
+                (false, session.process.clone())
+            }) else {
+                return;
+            };
+            eprintln!("session {id}: closed");
+            drop(state);
+            if asleep {
+                server.unlist(&id);
+            } else if let Some(process) = process {
+                process.shutdown(STOP_GRACE);
             }
         });
     }
@@ -4889,10 +4879,9 @@ fn end(process: &PiProcess) {
     }
 }
 
-/// Whether two paths name one conversation file, however they are spelled,
-/// as the app compares them.
-fn same_file(a: &str, b: &str) -> bool {
-    a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+/// The conversation file `file` names, however it is spelled.
+fn real(file: &str) -> PathBuf {
+    dunce::canonicalize(file).unwrap_or_else(|_| file.into())
 }
 
 /// `cwd` as typed, `~` expanded, if it is a folder.
@@ -5897,6 +5886,66 @@ mod tests {
         assert_eq!(session.activity, Activity::Error);
         assert!(session.work.pending.is_empty());
         assert!(session.work.records.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_file_is_asked_again_when_given_up_and_the_last_asked_for_counts() {
+        let server = test_server("file-said", None);
+        work_fixture(&server);
+        // It never answers the first `get_state`, and the third comes before
+        // the second.
+        let said = |id: u8, file: &str| {
+            format!(
+                r#"echo '{{"type":"response","id":"gs-{id}","command":"get_state","success":true,"data":{{"sessionFile":"{file}"}}}}';"#
+            )
+        };
+        let script = format!(
+            r#"read a; read b; echo '{{"type":"second"}}'; read c; {}sleep .3; {}cat"#,
+            said(3, "/new"),
+            said(2, "/old")
+        );
+        let (process, _incoming) = PiProcess::spawn(&LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+            cwd: "/".into(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        })
+        .unwrap();
+        let commanded = || {
+            let mut state = server.state.lock().unwrap();
+            let session = state.session("work").unwrap();
+            session.process = Some(process.clone());
+            session.work.commanded = Some(Instant::now());
+        };
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        commanded();
+        server.remember_file("work", Duration::from_millis(10));
+        server.ask_unfollowed();
+        wait("not asked again", &|| process.traffic().0 == 1);
+        commanded();
+        server.ask_unfollowed();
+        // Both threads that asked are done.
+        wait("not answered", &|| Arc::strong_count(&server) == 1);
+        let file = server
+            .state
+            .lock()
+            .unwrap()
+            .session("work")
+            .unwrap()
+            .session_file
+            .clone();
+        assert_eq!(file.as_deref(), Some("/new"));
+        process.shutdown(Duration::ZERO);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
     }
 
     #[test]
