@@ -20,6 +20,13 @@ fn page(version: u64, html: &str) -> Value {
         "inserted": version == 1, "spec": {"html": html}})
 }
 
+/// Another surface of the conversation, a board.
+fn other(version: u64) -> Value {
+    let mut other = board(version);
+    other["id"] = json!("other");
+    other
+}
+
 /// The view that would show the page, from when it was made on.
 struct Live(gpui_kit::Entity<WebSurface>);
 
@@ -36,6 +43,10 @@ impl Live {
 
     fn shows(&self, t: &mut Test) -> bool {
         self.at(t).1
+    }
+
+    fn rests(&self, t: &Test) -> bool {
+        self.0.read_with(&t.cx, |page, _| page.resting)
     }
 }
 
@@ -66,7 +77,25 @@ impl Test {
     }
 
     fn asks(&mut self, event: DiagramEvent) {
-        self.html().update(&mut self.cx, |_, cx| cx.emit(event));
+        self.surface_event("plan", event);
+    }
+
+    fn page(&self, id: &str) -> gpui_kit::Entity<HtmlView> {
+        self.session
+            .read_with(&self.cx, |view, _| view.surface_page(id))
+    }
+
+    /// `event` from the surface `id`, of any kind.
+    fn surface_event(&mut self, id: &str, event: DiagramEvent) {
+        self.session
+            .update(&mut self.cx, |view, cx| view.surface_event(id, event, cx));
+        self.settle();
+    }
+
+    /// Longer than a page has to say goodbye.
+    fn wait(&mut self) {
+        self.settle();
+        self.cx.executor().advance_clock(Duration::from_secs(1));
         self.settle();
     }
 
@@ -93,7 +122,7 @@ fn opened(cx: &mut TestAppContext) -> (Test, Live) {
 }
 
 /// The page itself goes to the pane and comes back, never loaded again, by
-/// every way; from its card, it is only a card again.
+/// every way; from its card, it is only a card again, and goes on unseen.
 #[gpui::test]
 fn a_page_goes_to_a_pane_and_back_as_it_runs(cx: &mut TestAppContext) {
     let (mut t, live) = opened(cx);
@@ -119,15 +148,184 @@ fn a_page_goes_to_a_pane_and_back_as_it_runs(cx: &mut TestAppContext) {
         assert!(t.never_reloaded(&live), "{back}");
     }
     t.click(OPENED);
-    t.cx.executor().advance_clock(Duration::from_secs(1));
-    assert!(t.running().is_none(), "collapsed as always");
     t.click(PANE);
-    let live = t.live();
-    assert!(live.shows(&mut t));
+    assert_eq!(live.at(&mut t), (Some(main), true, 1));
     t.click(BACK);
-    t.cx.executor().advance_clock(Duration::from_secs(1));
+    t.wait();
     assert!(!t.drawn(PAGE) && t.drawn(PANE));
-    assert!(t.running().is_none());
+    assert!(t.never_reloaded(&live) && !live.shows(&mut t));
+}
+
+/// Collapsed by any way, the page is hidden and silent, and opens again as it
+/// was left: from its card, in a pane, after its window.
+#[gpui::test]
+fn a_collapsed_page_goes_on_as_it_was_left(cx: &mut TestAppContext) {
+    let (mut t, live) = opened(cx);
+    for back in ["the tool", "Esc in the page", "Esc", "a pin"] {
+        match back {
+            "the tool" => t.click(OPENED),
+            "Esc in the page" => t.says(r#"{"gentle":"escape"}"#),
+            "Esc" => t.session.update_in(&mut t.cx, |view, window, cx| {
+                let composer = gpui_kit::Focusable::focus_handle(&view.composer(), cx);
+                window.focus(&composer, cx);
+                window.dispatch_action(Box::new(crate::features::session::Abort), cx);
+            }),
+            _ => t.asks(DiagramEvent::Pin(true)),
+        }
+        t.wait();
+        assert!(!t.drawn(OPENED), "{back}");
+        assert!(!live.shows(&mut t) && live.rests(&t), "{back}");
+        // Esc there is nobody's.
+        t.says(r#"{"gentle":"escape"}"#);
+        // What it is given meanwhile reaches it.
+        t.asks(DiagramEvent::Expand);
+        assert!(live.shows(&mut t) && !live.rests(&t), "{back}");
+        assert!(t.never_reloaded(&live), "{back}");
+    }
+    t.asks(DiagramEvent::Pin(false));
+    t.click(OPENED);
+    if WINDOWS {
+        t.click(WINDOW);
+        assert!(live.shows(&mut t) && !live.rests(&t));
+        t.click(HERE);
+        t.wait();
+        let main = t.main().window_id();
+        assert_eq!(live.at(&mut t), (Some(main), false, 1));
+        t.asks(DiagramEvent::Expand);
+        assert_eq!(live.at(&mut t), (Some(main), true, 1));
+        assert!(t.never_reloaded(&live));
+    }
+}
+
+/// What ends a page kept out of sight: the agent's close or another html, the
+/// page asking for it, its conversation or its tab going. New data doesn't.
+#[gpui::test]
+fn what_ends_a_page_kept_out_of_sight(cx: &mut TestAppContext) {
+    let (mut t, live) = opened(cx);
+    t.click(OPENED);
+    let mut data = page(2, "<p>hi</p>");
+    data["spec"]["data"] = json!({"rows": 2});
+    t.show(data);
+    t.wait();
+    assert!(t.never_reloaded(&live), "new data reaches it");
+    t.show(page(3, "<p>new</p>"));
+    t.wait();
+    assert!(t.running().is_none(), "another html");
+
+    let again = |t: &mut Test| {
+        t.asks(DiagramEvent::Expand);
+        let live = t.live();
+        t.click(OPENED);
+        t.wait();
+        assert!(t.running().is_some() && live.rests(t));
+        live
+    };
+    let live = again(&mut t);
+    let close = r#"{"jsonrpc":"2.0","method":"ui/notifications/request-teardown"}"#;
+    // Not another surface's place.
+    t.show(other(1));
+    t.surface_event("other", DiagramEvent::Expand);
+    t.says(close);
+    t.wait();
+    assert!(t.running().is_none(), "it asked, out of sight");
+    assert!(
+        t.drawn("genui-card-one") && !t.drawn(HERE),
+        "the other stays"
+    );
+    drop(live);
+    t.surface_event("other", DiagramEvent::Collapse);
+    t.asks(DiagramEvent::Expand);
+    t.says(close);
+    t.wait();
+    assert!(t.running().is_none() && !t.drawn(OPENED), "it asked, open");
+
+    let gone = again(&mut t).0.downgrade();
+    t.show(closed(4));
+    assert!(gone.upgrade().is_none(), "the agent closed it");
+    t.show(page(1, "<p>hi</p>"));
+
+    again(&mut t);
+    let html = t.html();
+    t.session
+        .update(&mut t.cx, |view, cx| view.turn_to(None, cx));
+    t.show(page(1, "<p>hi</p>"));
+    t.wait();
+    assert!(html.read_with(&t.cx, |page, _| page.running().is_none()));
+
+    again(&mut t);
+    let html = t.html();
+    let agent = t.agent;
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.open_agent_tab(ws.root(), window, cx);
+        ws.close_pane(agent, window, cx)
+    });
+    t.wait();
+    assert!(html.read_with(&t.cx, |page, _| page.running().is_none()));
+}
+
+/// Three pages at most are kept out of sight, whatever their tabs: the one
+/// left first goes, and opens again from the start.
+#[gpui::test]
+fn the_page_left_first_makes_room_for_the_fourth(cx: &mut TestAppContext) {
+    const IDS: [&str; 4] = ["a", "b", "c", "d"];
+    let mut t = start(cx);
+    for id in IDS {
+        let mut shown = page(1, "<p>hi</p>");
+        shown["id"] = json!(id);
+        t.show(shown);
+    }
+    let run = |t: &mut Test| {
+        t.wait();
+        IDS.map(|id| {
+            t.page(id)
+                .read_with(&t.cx, |page, _| page.running().is_some())
+        })
+    };
+    // From one to the next, and back to the first.
+    for id in ["a", "b", "c", "a"] {
+        t.surface_event(id, DiagramEvent::Expand);
+    }
+    assert_eq!(run(&mut t), [true, true, true, false]);
+    // Open, it doesn't count.
+    t.surface_event("d", DiagramEvent::Expand);
+    assert_eq!(run(&mut t), [true; 4]);
+    t.surface_event("d", DiagramEvent::Collapse);
+    assert_eq!(run(&mut t), [true, false, true, true]);
+    t.surface_event("b", DiagramEvent::Expand);
+    let (_, loads) = t
+        .page("b")
+        .read_with(&t.cx, |page, _| page.running())
+        .unwrap();
+    assert_eq!(loads, 2, "from the start");
+}
+
+/// Out of sight a page is heard as one in a tab behind is: what it says goes
+/// to its agent, and a link still waits for the person.
+#[gpui::test]
+fn a_page_out_of_sight_is_heard_as_one_behind(cx: &mut TestAppContext) {
+    let (mut t, live) = opened(cx);
+    let sent = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+    let (html, count) = (t.html(), sent.clone());
+    t.cx.update(|_, cx| {
+        cx.subscribe(&html, move |_, event: &DiagramEvent, _| {
+            let (said, opened) = count.get();
+            match event {
+                DiagramEvent::Send(_) => count.set((said + 1, opened)),
+                DiagramEvent::OpenWeb(_) => count.set((said, opened + 1)),
+                _ => {}
+            }
+        })
+        .detach()
+    });
+    t.click(OPENED);
+    t.says(
+        r#"{"jsonrpc":"2.0","id":1,"method":"ui/message","params":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
+    );
+    t.says(r#"{"jsonrpc":"2.0","id":2,"method":"ui/open-link","params":{"url":"https://example.com"}}"#);
+    assert_eq!(sent.get(), (1, 0));
+    t.asks(DiagramEvent::Expand);
+    assert!(!live.shows(&mut t), "the question is in its place");
+    assert!(t.never_reloaded(&live));
 }
 
 /// Away from the conversation the page has all the room of its place, over
@@ -277,27 +475,117 @@ fn the_page_hides_under_what_covers_its_pane(cx: &mut TestAppContext) {
     assert!(live.shows(&mut t) && t.never_reloaded(&live));
 }
 
-/// What the page's own header opens over it hides it: a tool's name, the
-/// Export menu. So does a card floating over the pane.
+fn away(t: &mut Test) {
+    t.cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+    t.cx.executor().advance_clock(Duration::from_secs(2));
+}
+
+/// The name of each tool of the header is read whole, off the page, which
+/// goes on showing: expanded, in a pane and in its window, at any size.
 #[gpui::test]
-fn the_page_hides_under_its_tools_and_a_card(cx: &mut TestAppContext) {
+fn the_names_of_its_tools_are_read_beside_the_page(cx: &mut TestAppContext) {
+    let (mut t, live) = opened(cx);
+    t.clear_notes();
+    let mut places = vec![
+        ("", vec!["genui-pin", "genui-export", PANE, OPENED]),
+        (PANE, vec!["genui-export", BACK]),
+    ];
+    if WINDOWS {
+        places[0].1.push(WINDOW);
+        places[1].1.push(WINDOW);
+        places.push((WINDOW, vec!["genui-export", PANE, BACK]));
+    }
+    for (place, tools) in places {
+        if !place.is_empty() {
+            t.click(place);
+        }
+        let mut at = match place {
+            WINDOW => t.own_window(),
+            _ => VisualTestContext::from_window(t.main(), &t.cx),
+        };
+        for (tool, rem) in tools.iter().flat_map(|tool| [(tool, 24.), (tool, 16.)]) {
+            at.update(|window, _| window.set_rem_size(px(rem)));
+            t.settle();
+            at.run_until_parked();
+            let bounds = at.debug_bounds(tool).expect(tool);
+            at.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+            at.executor().advance_clock(Duration::from_secs(2));
+            let what = format!("{tool} at {rem} after {place:?}");
+            assert!(live.shows(&mut t), "{what}");
+            let html = t.html();
+            let name = html.read_with(&t.cx, |page, _| page.tool_name());
+            let name = name.unwrap_or_else(|| panic!("the name of {what}"));
+            let page = html.read_with(&t.cx, |page, _| page.page_bounds()).unwrap();
+            let window = at.update(|window, _| window.viewport_size());
+            assert!(
+                !name.intersects(&page) && !name.intersects(&bounds),
+                "{what}"
+            );
+            assert!(name.left() >= px(0.) && name.top() >= px(0.), "{what}");
+            assert!(name.right() <= window.width && name.bottom() <= window.height);
+            at.simulate_mouse_move(page.center(), None, Modifiers::none());
+            at.executor().advance_clock(Duration::from_secs(2));
+            t.settle();
+            assert!(html.read_with(&t.cx, |page, _| page.tool_name().is_none()));
+        }
+    }
+}
+
+/// The Export menu of another surface, in the conversation beside it, opens
+/// over the page: it hides until the menu closes, or goes with its card.
+#[gpui::test]
+fn the_page_hides_under_the_menus_beside_it(cx: &mut TestAppContext) {
     let (mut t, live) = opened(cx);
     t.click(PANE);
-    t.clear_notes();
-    let away = |t: &mut Test| {
-        t.cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
-        t.cx.executor().advance_clock(Duration::from_secs(2));
-    };
+    t.show(other(1));
     away(&mut t);
     assert!(live.shows(&mut t));
-    for tool in [BACK, "genui-export"] {
-        let at = t.cx.debug_bounds(tool).unwrap().center();
-        t.cx.simulate_mouse_move(at, None, Modifiers::none());
-        t.cx.executor().advance_clock(Duration::from_secs(2));
-        assert!(!live.shows(&mut t), "under the name of {tool}");
-        away(&mut t);
-        assert!(live.shows(&mut t), "after the name of {tool}");
+    // Of the two Export tools, the one beside the only Pin.
+    let pin = t.cx.debug_bounds("genui-pin").unwrap();
+    let export = point(pin.right() + pin.size.width / 2. + px(2.), pin.center().y);
+    for close in ["Esc", "its card goes"] {
+        t.cx.simulate_click(export, Modifiers::none());
+        assert!(!live.shows(&mut t), "open, then {close}");
+        match close {
+            "Esc" => t.cx.simulate_keystrokes("escape"),
+            _ => {
+                let mut gone = closed(2);
+                gone["id"] = json!("other");
+                t.show(gone);
+            }
+        }
+        assert!(live.shows(&mut t), "{close}");
     }
+    // The conversation's own: the model picker, over a page in either place.
+    for place in ["a pane", "expanded"] {
+        for open in [true, false] {
+            t.session.update_in(&mut t.cx, |view, window, cx| {
+                view.set_model_picker(open, window, cx)
+            });
+            assert_eq!(live.shows(&mut t), !open, "{place}");
+        }
+        if place == "a pane" {
+            t.click(BACK);
+        }
+    }
+    assert!(t.never_reloaded(&live));
+}
+
+/// The Export menu of the page's own header hides it, and so does a card
+/// floating over the pane.
+#[gpui::test]
+fn the_page_hides_under_its_menu_and_a_card(cx: &mut TestAppContext) {
+    let (mut t, live) = opened(cx);
+    t.clear_notes();
+    let at = t.cx.debug_bounds("genui-export").unwrap().center();
+    t.cx.simulate_click(at, Modifiers::none());
+    away(&mut t);
+    assert!(!live.shows(&mut t), "under the menu, expanded");
+    t.cx.simulate_keystrokes("escape");
+    assert!(live.shows(&mut t), "the menu is closed");
+    t.click(PANE);
+    away(&mut t);
+    assert!(live.shows(&mut t));
     let at = t.cx.debug_bounds("genui-export").unwrap().center();
     t.cx.simulate_click(at, Modifiers::none());
     away(&mut t);

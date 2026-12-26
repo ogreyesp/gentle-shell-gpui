@@ -163,6 +163,13 @@ impl Surface {
         }
     }
 
+    /// Its conversation goes: a page kept out of sight goes too.
+    fn let_go(&self, cx: &mut App) {
+        if let Self::Html(view) = self {
+            view.update(cx, |view, cx| view.let_go(cx));
+        }
+    }
+
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
         match self {
             Self::Diagram(view) => Some(view.read(cx).focus.clone()),
@@ -340,6 +347,8 @@ pub struct GenUi {
     requests: u64,
     /// The conversation shown, by the session's count of them.
     conversation: u64,
+    /// It is another since the last [`Self::leave_others`].
+    turned: bool,
     /// The items are older pages: they don't tell what is there now.
     older: bool,
     /// The file the panes were last told of ([`Self::name_panes`]).
@@ -769,6 +778,11 @@ impl GenUi {
             Surface::Html(view) => Some(view),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn emit(&self, id: &str, event: DiagramEvent, cx: &mut App) {
+        self.surface(id).expect(id).emit(event, cx);
     }
 
     /// The ids pinned to the side panel, in pin order.

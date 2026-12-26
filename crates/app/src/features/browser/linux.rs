@@ -274,6 +274,14 @@ impl NativeView {
         let _ = self.webview.clear_all_browsing_data();
     }
 
+    /// Hidden by `conceal`, WebKit already slows the page down as a tab
+    /// behind; its sound stops here.
+    pub(super) fn rest(&self, resting: bool) {
+        use webkit2gtk::WebViewExt as _;
+        use wry::WebViewExtUnix as _;
+        self.webview.webview().set_is_muted(resting);
+    }
+
     /// Hide the view now; the next `place` shows it again.
     pub(super) fn conceal(&mut self) {
         let _ = self.webview.set_visible(false);

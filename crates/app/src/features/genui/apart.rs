@@ -410,15 +410,23 @@ impl GenUi {
         if let Some(surface) = self.surface(id) {
             surface.set_apart(false, false, cx);
             surface.set_expanded(false, cx);
+            surface.let_go(cx);
         }
         self.drop_returned(id);
     }
 
-    /// Every surface away leaves with its conversation: the session's tab is
-    /// closed, or its folder changes.
+    /// Every surface away leaves with its conversation, and the pages kept out
+    /// of sight go: the session's tab is closed, or its folder changes.
     pub fn close_windows(&mut self, cx: &mut App) {
         for id in self.apart.keys().cloned().collect::<Vec<_>>() {
             self.leave(&id, cx);
+        }
+        self.let_pages_go(cx);
+    }
+
+    fn let_pages_go(&self, cx: &mut App) {
+        for surface in self.surfaces.values() {
+            surface.let_go(cx);
         }
     }
 
@@ -468,6 +476,7 @@ impl GenUi {
     /// The windows and panes of another one's surfaces are left with the next
     /// [`Self::leave_others`].
     pub fn turn_to(&mut self, conversation: u64) {
+        self.turned |= self.conversation != conversation;
         self.conversation = conversation;
     }
 
@@ -476,6 +485,9 @@ impl GenUi {
         let left = |(id, apart): (&String, &Apart)| (apart.conversation != now).then(|| id.clone());
         for id in self.apart.iter().filter_map(left).collect::<Vec<_>>() {
             self.leave(&id, cx);
+        }
+        if std::mem::take(&mut self.turned) {
+            self.let_pages_go(cx);
         }
     }
 

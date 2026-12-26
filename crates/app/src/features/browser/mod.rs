@@ -677,22 +677,70 @@ impl CardGeometry {
         control: impl IntoElement,
         label: impl Into<SharedString>,
     ) -> Stateful<Div> {
+        self.named(control, label.into(), None)
+    }
+
+    /// [`Self::tipped`], with the tooltip off the page under the header, which
+    /// goes on showing ([`off_the_page`]).
+    pub(crate) fn tipped_off_the_page(
+        self: &Rc<Self>,
+        control: impl IntoElement,
+        label: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        self.named(control, label.into(), Some(Rc::default()))
+    }
+
+    fn named(
+        self: &Rc<Self>,
+        control: impl IntoElement,
+        label: SharedString,
+        beside: Option<Rc<Cell<Bounds<Pixels>>>>,
+    ) -> Stateful<Div> {
         let geometry = self.clone();
-        let label = label.into();
         let selector = label.clone();
+        let measured = beside.clone().map(|tool| {
+            canvas(move |bounds, _, _| tool.set(bounds), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+        });
         div()
             .id(label.clone())
             .debug_selector(move || selector.to_string())
+            .relative()
             .child(control)
+            .children(measured)
             .tooltip(move |window, cx| {
-                let tip = ui::tooltip(label.clone()).build(window, cx);
+                let tip = ui::tooltip(label.clone());
+                let tip = match beside {
+                    Some(_) => tip.m_0(),
+                    None => tip,
+                };
+                let tip = tip.build(window, cx);
                 cx.new(|_| HeaderTooltip {
                     tip,
                     geometry: geometry.clone(),
+                    beside: beside.as_ref().map(|tool| tool.get()),
                 })
                 .into()
             })
     }
+}
+
+/// Where the name of `tool`, of `size`, doesn't touch the page under the
+/// header, whose native view would cut it: above the tool, or beside it in the
+/// header's row where the window has no room above.
+fn off_the_page(tool: Bounds<Pixels>, size: Size<Pixels>) -> Point<Pixels> {
+    let gap = px(4.);
+    let above = tool.top() - gap - size.height;
+    if above >= px(0.) {
+        return point(tool.center().x - size.width / 2., above);
+    }
+    let left = tool.left() - gap - size.width;
+    let x = match left >= px(0.) {
+        true => left,
+        false => tool.right() + gap,
+    };
+    point(x, tool.center().y - size.height / 2.)
 }
 
 /// Keep GPUI's tooltip placement and lifetime; measure the element it actually
@@ -700,14 +748,28 @@ impl CardGeometry {
 struct HeaderTooltip {
     tip: AnyView,
     geometry: Rc<CardGeometry>,
+    /// The tool it names, to be placed by it instead ([`off_the_page`]).
+    beside: Option<Bounds<Pixels>>,
 }
 
 impl Render for HeaderTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().relative().child(self.tip.clone()).child(
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tip = div().relative().child(self.tip.clone()).child(
             self.geometry
                 .measure(|g, bounds| g.tooltip.set(Some(bounds))),
-        )
+        );
+        let Some(tool) = self.beside else {
+            return tip.into_any_element();
+        };
+        let size = div()
+            .child(self.tip.clone())
+            .into_any_element()
+            .layout_as_root(AvailableSpace::min_size(), window, cx);
+        anchored()
+            .position(off_the_page(tool, size))
+            .snap_to_window()
+            .child(tip)
+            .into_any_element()
     }
 }
 
@@ -2030,6 +2092,17 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert!(!panel.read_with(cx, |panel, _| panel.is_maximized()));
         assert_eq!(passed_on.get(), 1);
+    }
+
+    #[test]
+    fn a_name_goes_above_its_tool_or_beside_it_in_its_row() {
+        use gpui_kit::{Bounds, point, px, size};
+        let tool = |x: f32, y: f32| Bounds::new(point(px(x), px(y)), size(px(22.), px(22.)));
+        let name = size(px(100.), px(26.));
+        let at = |tool| super::off_the_page(tool, name);
+        assert_eq!(at(tool(300., 30.)), point(px(261.), px(0.)));
+        assert_eq!(at(tool(300., 29.)), point(px(196.), px(27.)));
+        assert_eq!(at(tool(50., 7.)), point(px(76.), px(5.)));
     }
 
     #[gpui::test]

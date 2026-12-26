@@ -131,6 +131,20 @@ impl SessionView {
             && !self.slash_matches(&text).is_empty()
     }
 
+    /// Whether a menu of the composer (the model's, the effort's…) or a link's
+    /// is up: they can reach over the pane beside.
+    pub fn picker_open(&self) -> bool {
+        let live = &self.live;
+        live.model_picker
+            || live.profile_picker
+            || live.effort_picker
+            || live.permission_picker
+            || live.review_picker
+            || live.history_picker
+            || live.link_menu.is_some()
+            || self.usage.context_details_open
+    }
+
     pub(super) fn render_slash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let text = self.composer.read(cx).value().to_string();
         if self.live.slash_dismissed.as_deref() == Some(text.as_str()) {

@@ -5,7 +5,7 @@
 //! screen or a dialog covers the window, and it only exists while the
 //! surface is shown: a hidden page costs no web process. A page an agent
 //! drives keeps running out of sight, until the agent leaves it alone for
-//! [`PARKED_PAGE_IDLE`].
+//! [`PARKED_PAGE_IDLE`]; a collapsed HTML surface rests ([`WebSurface::rest`]).
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -59,6 +59,8 @@ pub struct WebSurface {
     live: bool,
     /// A screen covers the window: the native view must not show over it.
     covered: bool,
+    /// Kept out of sight for later, see [`Self::rest`].
+    pub(crate) resting: bool,
     /// Not on screen (the card is in the tray, the tab isn't active): no
     /// native view exists, unless it is live.
     hidden: bool,
@@ -116,6 +118,7 @@ impl WebSurface {
             profile: Profile::Shared,
             live: false,
             covered: false,
+            resting: false,
             hidden: false,
             view: None,
             window: None,
@@ -333,6 +336,16 @@ impl WebSurface {
         }
     }
 
+    /// Keep the page, which its owner covers, out of sight for later: it runs
+    /// on without a sound, as slowly as a browser's hidden tab. Or bring it
+    /// back (`false`).
+    pub fn rest(&mut self, resting: bool) {
+        self.resting = resting;
+        if let Some(view) = &self.view {
+            view.rest(resting);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_covered(&self) -> bool {
         self.covered
@@ -531,6 +544,9 @@ impl WebSurface {
                                 // one is placed by the next frame.
                                 if !shown {
                                     view.place(window, bounds, false);
+                                }
+                                if surface.resting {
+                                    view.rest(true);
                                 }
                                 surface.view = Some(view);
                                 surface.window = Some(handle.window_id());

@@ -1188,6 +1188,17 @@ impl SessionView {
         self.genui.page(id).expect(id).clone()
     }
 
+    /// `event` from the surface `id`.
+    #[cfg(test)]
+    pub(crate) fn surface_event(
+        &self,
+        id: &str,
+        event: crate::features::genui::DiagramEvent,
+        cx: &mut App,
+    ) {
+        self.genui.emit(id, event, cx);
+    }
+
     /// The surface `id` asks for a page.
     #[cfg(test)]
     pub(crate) fn surface_opens_web(&mut self, id: &str, cx: &mut Context<Self>) {

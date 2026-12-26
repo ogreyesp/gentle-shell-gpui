@@ -2,9 +2,10 @@
 //! that speaks MCP Apps (`gentle_core::genui::apps`), so the same page works
 //! in any MCP Apps host.
 //!
-//! In the conversation it is a compact card; the live page only runs in the
+//! In the conversation it is a compact card; the live page only shows in the
 //! expanded view, in a pane or in a window of its own (`apart.rs`), and goes
-//! from one to another as it runs. A native web view is drawn above
+//! from one to another as it runs. Collapsed, it is kept out of sight, as it
+//! was left, for the next time ([`KEPT`]). A native web view is drawn above
 //! everything GPUI draws and isn't clipped by it, so one inside a scrolling
 //! list would cover the composer, menus and dialogs and stick out of the
 //! list's edges; those have a fixed place, and hide the page whenever
@@ -35,7 +36,7 @@ use gpui_kit::*;
 use serde_json::{Value, json};
 
 use super::diagram::{DiagramEvent, SendState};
-use crate::features::browser::{Sandbox, SandboxPage, WebSurface, sandbox_url};
+use crate::features::browser::{CardGeometry, Sandbox, SandboxPage, WebSurface, sandbox_url};
 use crate::shared::{language, ui};
 
 /// The relay document the page runs in.
@@ -44,6 +45,9 @@ const HOST_PAGE: &str = include_str!("html-host.html");
 const CONTEXT_QUIET: Duration = Duration::from_millis(800);
 /// How long a closing page may take to answer `ui/resource-teardown`.
 const TEARDOWN_WAIT: Duration = Duration::from_millis(500);
+/// How many collapsed pages the app keeps out of sight, each a process of the
+/// web view's: past these, the one left first is closed.
+const KEPT: usize = 3;
 /// The card's height in the conversation (px at 100 %).
 pub(super) const CARD_HEIGHT: f32 = 104.;
 
@@ -75,6 +79,12 @@ enum Sending {
     Answered,
 }
 
+/// The collapsed pages that still run, the one left first first.
+#[derive(Default)]
+struct Kept(Vec<WeakEntity<HtmlView>>);
+
+impl Global for Kept {}
+
 pub struct HtmlView {
     id: String,
     title: String,
@@ -89,10 +99,12 @@ pub struct HtmlView {
     obscured: bool,
     /// A card floats over the page, in a pane.
     under_card: bool,
-    /// Its own toolbar opened something over it, away from the conversation.
+    /// An Export menu of its window is over it, or a name of its own toolbar.
     under_tools: bool,
-    /// The page, while expanded (and while it closes).
+    /// The page, from when it is first expanded until it is closed.
     live: Option<Entity<WebSurface>>,
+    /// The page asked to be closed: it isn't kept when it collapses.
+    ending: bool,
     /// Waiting for the page's answer to `ui/resource-teardown`.
     closing: bool,
     pages: Arc<Mutex<Pages>>,
@@ -118,7 +130,8 @@ pub struct HtmlView {
     area: Rc<Cell<Bounds<Pixels>>>,
     _ipc: Task<()>,
     pub(super) env: super::share::Env,
-    over: super::share::Over,
+    /// Where it is drawn, and the names of its tools.
+    over: Rc<CardGeometry>,
     /// The toolbar and what is around the page, away from the conversation:
     /// the page's keys go to the web view.
     pub(super) focus: FocusHandle,
@@ -151,6 +164,7 @@ impl HtmlView {
             under_card: false,
             under_tools: false,
             live: None,
+            ending: false,
             closing: false,
             pages: Arc::default(),
             loads: 0,
@@ -187,6 +201,12 @@ impl HtmlView {
     #[cfg(test)]
     pub(crate) fn running(&self) -> Option<(Entity<WebSurface>, u64)> {
         Some((self.live.clone()?, self.loads))
+    }
+
+    /// Where the name of a tool of its header is drawn.
+    #[cfg(test)]
+    pub(crate) fn tool_name(&self) -> Option<Bounds<Pixels>> {
+        self.over.tooltip.get()
     }
 
     /// The page posts `message`.
@@ -239,25 +259,72 @@ impl HtmlView {
             }
         } else if self.live.is_some() && !self.closing {
             self.content_height = None;
-            self.load(cx);
+            if self.expanded {
+                self.load(cx);
+            } else {
+                self.close(cx);
+            }
         }
         cx.notify();
     }
 
     pub fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        let ending = std::mem::take(&mut self.ending);
         if self.expanded == expanded {
             return;
         }
         self.expanded = expanded;
-        if expanded {
+        self.env.over_page = expanded;
+        if !expanded {
+            if ending {
+                self.close(cx);
+            } else {
+                self.keep(cx);
+            }
+        } else {
             if self.closing {
                 self.drop_live();
             }
-            self.load(cx);
-        } else {
-            self.close(cx);
+            match &self.live {
+                Some(live) => {
+                    live.update(cx, |page, _| page.rest(false));
+                    self.sync_cover(cx);
+                }
+                None => self.load(cx),
+            }
         }
         cx.notify();
+    }
+
+    /// Whether the page runs out of sight.
+    fn is_kept(&self) -> bool {
+        self.live.is_some() && !self.expanded && !self.closing
+    }
+
+    /// Collapse: the page stays as it is, hidden, for the next time.
+    fn keep(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = &self.live else { return };
+        live.update(cx, |page, _| page.rest(true));
+        self.sync_cover(cx);
+        let this = cx.weak_entity();
+        let mut kept = std::mem::take(&mut cx.default_global::<Kept>().0);
+        kept.retain(|page| {
+            *page != this && page.upgrade().is_some_and(|page| page.read(cx).is_kept())
+        });
+        kept.push(this);
+        if kept.len() > KEPT {
+            let _ = kept.remove(0).update(cx, |page, cx| page.let_go(cx));
+        }
+        cx.default_global::<Kept>().0 = kept;
+    }
+
+    /// Close the page if it only runs out of sight: its conversation goes, or
+    /// others take its place.
+    pub(super) fn let_go(&mut self, cx: &mut Context<Self>) {
+        if self.is_kept() {
+            self.close(cx);
+            cx.notify();
+        }
     }
 
     /// Hide the page while something is drawn over it or it isn't on screen.
@@ -282,7 +349,6 @@ impl HtmlView {
     pub(super) fn set_apart(&mut self, apart: bool, pane: bool, cx: &mut Context<Self>) {
         self.env.apart = apart;
         self.env.pane = pane;
-        self.over.menu.take();
         self.under_tools = false;
         self.under_card = false;
         self.obscured = true;
@@ -314,7 +380,7 @@ impl HtmlView {
     /// Where the page was last drawn in its window, unless none runs.
     pub fn page_bounds(&self) -> Option<Bounds<Pixels>> {
         self.live.as_ref()?;
-        self.over.geometry.page.get()
+        self.over.page.get()
     }
 
     /// The page has the keyboard: it was clicked, which GPUI doesn't hear.
@@ -477,8 +543,8 @@ impl HtmlView {
         self.sync_cover(cx);
     }
 
-    /// Collapse: warn the page (`ui/resource-teardown`) and drop it once it
-    /// answers, or after [`TEARDOWN_WAIT`].
+    /// Warn the page (`ui/resource-teardown`) and drop it once it answers, or
+    /// after [`TEARDOWN_WAIT`].
     fn close(&mut self, cx: &mut Context<Self>) {
         if let Some((id, _)) = self.link.take() {
             self.post(&apps::error(&id, apps::DENIED, "The page was closed"), cx);
@@ -532,9 +598,12 @@ impl HtmlView {
         }
     }
 
-    /// Hide the page under what its toolbar opened, where that is told.
-    fn look_over(&mut self, cx: &mut Context<Self>) {
-        let under = self.env.apart && self.over.covers();
+    /// Hide the page under an Export menu, its own or that of a surface beside
+    /// it, and under a tool's name that found no other place.
+    fn look_over(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let named = self.over.tooltip.get().zip(self.over.page.get());
+        let under = super::share::menu_open(window, cx)
+            || named.is_some_and(|(name, page)| name.intersects(&page));
         if self.under_tools != under {
             self.under_tools = under;
             self.sync_cover(cx);
@@ -668,11 +737,16 @@ impl HtmlView {
                     cx.notify();
                 }
             }
-            Some(Ask::Close) => cx.emit(if self.env.apart {
-                DiagramEvent::Apart(false)
-            } else {
-                DiagramEvent::Collapse
-            }),
+            // Collapse would be about the surface that is expanded now.
+            Some(Ask::Close) if !self.expanded => self.let_go(cx),
+            Some(Ask::Close) => {
+                self.ending = true;
+                cx.emit(if self.env.apart {
+                    DiagramEvent::Apart(false)
+                } else {
+                    DiagramEvent::Collapse
+                })
+            }
             Some(Ask::TornDown) => {
                 if self.closing {
                     self.drop_live();
@@ -889,7 +963,7 @@ impl Render for HtmlView {
         }
         shell
             .when(self.env.apart, |shell| shell.track_focus(&self.focus))
-            .child(self.over.geometry.measure_card())
+            .child(self.over.measure_card())
             .child(self.render_header(cx))
             .child(self.render_page(cx))
             .child(self.render_footer(cx))
@@ -1017,14 +1091,10 @@ impl HtmlView {
             .child(super::share::tools(&self.env, "html", Self::source, cx))
             .children(super::share::places(&self.env, cx))
             .children((!self.env.apart).then(|| {
-                ActionButton::new("genui-html-collapse")
-                    .debug_selector(|| "genui-html-collapse".into())
-                    .ghost()
-                    .xsmall()
-                    .text_color(ui::muted())
-                    .icon(Icon::new(IconName::Minimize2))
-                    .tooltip(language::text(cx, "genui.html.back_to_conversation"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DiagramEvent::Collapse)))
+                let button = super::share::bare("genui-html-collapse", IconName::Minimize2)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DiagramEvent::Collapse)));
+                let tip = language::text(cx, "genui.html.back_to_conversation");
+                super::share::named(&self.env, button, tip, |button| button)
             }))
     }
 
@@ -1045,7 +1115,7 @@ impl HtmlView {
             .rounded_lg()
             .bg(ui::well())
             .overflow_hidden()
-            .child(self.over.geometry.measure(|g, page| g.page.set(Some(page))))
+            .child(self.over.measure(|g, page| g.page.set(Some(page))))
             .map(|d| match height {
                 Some(h) => d.h(px(h)).max_h_full(),
                 None => d.h_full(),
@@ -1080,7 +1150,7 @@ impl HtmlView {
                         }
                     },
                     // Everything is laid out, and the page isn't placed yet.
-                    move |_, _, _, cx| view.update(cx, |view, cx| view.look_over(cx)),
+                    move |_, _, window, cx| view.update(cx, |view, cx| view.look_over(window, cx)),
                 )
                 .absolute()
                 .inset_0(),
