@@ -648,7 +648,10 @@ pub(crate) struct CardGeometry {
 }
 
 impl CardGeometry {
-    fn measure(self: &Rc<Self>, record: fn(&Self, Bounds<Pixels>)) -> impl IntoElement + use<> {
+    pub(crate) fn measure(
+        self: &Rc<Self>,
+        record: fn(&Self, Bounds<Pixels>),
+    ) -> impl IntoElement + use<> {
         let geometry = self.clone();
         canvas(
             move |bounds, _, _| record(&geometry, bounds),
@@ -658,7 +661,7 @@ impl CardGeometry {
         .inset_0()
     }
 
-    fn measure_card(self: &Rc<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn measure_card(self: &Rc<Self>) -> impl IntoElement + use<> {
         self.measure(|geometry, bounds| {
             geometry.card.set(Some(bounds));
             // The body and any tooltip are laid out after the card. Only use
@@ -666,6 +669,29 @@ impl CardGeometry {
             geometry.page.set(None);
             geometry.tooltip.set(None);
         })
+    }
+
+    /// `control` with the tooltip `label`, measured while it shows.
+    pub(crate) fn tipped(
+        self: &Rc<Self>,
+        control: impl IntoElement,
+        label: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        let geometry = self.clone();
+        let label = label.into();
+        let selector = label.clone();
+        div()
+            .id(label.clone())
+            .debug_selector(move || selector.to_string())
+            .child(control)
+            .tooltip(move |window, cx| {
+                let tip = ui::tooltip(label.clone()).build(window, cx);
+                cx.new(|_| HeaderTooltip {
+                    tip,
+                    geometry: geometry.clone(),
+                })
+                .into()
+            })
     }
 }
 
@@ -1257,21 +1283,7 @@ impl BrowserPanel {
     }
 
     fn tipped(&self, control: impl IntoElement, label: impl Into<SharedString>) -> Stateful<Div> {
-        let geometry = self.geometry.clone();
-        let label = label.into();
-        let selector = label.clone();
-        div()
-            .id(label.clone())
-            .debug_selector(move || selector.to_string())
-            .child(control)
-            .tooltip(move |window, cx| {
-                let tip = ui::tooltip(label.clone()).build(window, cx);
-                cx.new(|_| HeaderTooltip {
-                    tip,
-                    geometry: geometry.clone(),
-                })
-                .into()
-            })
+        self.geometry.tipped(control, label)
     }
 
     /// [`Self::tipped`] for an icon-only button, which takes its tooltip as

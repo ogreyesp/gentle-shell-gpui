@@ -825,11 +825,13 @@ impl Workspace {
                 }
             });
         }
+        self.cover_paned_pages(&above, cx);
     }
 
-    /// Tell agent panes whether their web views (an expanded HTML surface)
-    /// may show: only those in the shown tab, with nothing over them. Only
-    /// changes reach the panes, so hidden tabs aren't touched every frame.
+    /// Tell agent panes whether their web views (an expanded HTML surface),
+    /// and the panes such a page is in, may show: only those in the shown
+    /// tab, with nothing over them. Only changes reach the panes, so hidden
+    /// tabs aren't touched every frame.
     /// Tower panes are told apart: a hidden tab drops their page, while a
     /// screen or popover over them only conceals it, so it keeps its state.
     pub(super) fn sync_web_views(&mut self, covered: bool, cx: &mut App) {
@@ -852,6 +854,10 @@ impl Workspace {
                 });
             }
         }
+        self.sync_paned_pages(
+            |id| !covered && in_tab.contains(&id) && zoomed.is_none_or(|target| target == id),
+            cx,
+        );
         let shown: std::collections::HashSet<PaneId> = if covered {
             Default::default()
         } else {

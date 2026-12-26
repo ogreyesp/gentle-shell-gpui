@@ -8,12 +8,13 @@ use std::path::Path;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{TitleBar, v_flex};
+use gpui_kit::component::{TitleBar, WindowExt as _, v_flex};
 use gpui_kit::*;
 
 use super::form::TextField;
 use super::pane::{Left, SurfacePane, SurfacePaneEvent};
 use super::panel::Body;
+use super::share::PAGE_WINDOWS;
 use super::{DiagramView, GenUi, MERMAID, PanelView, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::features::workspace::{self, ClosePane, CloseTab};
 use crate::shared::{themes, ui};
@@ -105,6 +106,12 @@ pub fn open(
         }
         let handle = window.window_handle();
         let id = handle.window_id();
+        // However it is closed, it goes by [`close`].
+        window.on_window_should_close(cx, move |_, cx| {
+            cx.spawn(async move |cx| cx.update(|cx| close(handle, cx)))
+                .detach();
+            false
+        });
         ui::set_side_window(id, true, cx);
         let host = cx.new(|cx| {
             cx.on_release(move |_, cx| {
@@ -152,11 +159,19 @@ impl Render for SurfaceWindow {
             window.set_window_title(&title);
             self.title = title;
         }
+        let covered = !window.notifications(cx).is_empty()
+            || window.has_active_dialog(cx)
+            || window.has_active_sheet(cx);
+        self.surface.set_obscured(covered, cx);
         let content = v_flex()
             .size_full()
             .bg(ui::screen_bg())
-            .on_action(|_: &ClosePane, window, _| window.remove_window())
-            .on_action(|_: &CloseTab, window, _| window.remove_window())
+            // From a page, as in the main window.
+            .capture_any_mouse_down(|_, window, _| {
+                crate::features::browser::reclaim_keyboard(window)
+            })
+            .on_action(|_: &ClosePane, window, cx| close(window.window_handle(), cx))
+            .on_action(|_: &CloseTab, window, cx| close(window.window_handle(), cx))
             .child(TitleBar::new().bg(gpui_kit::transparent_black()))
             .child(
                 div()
@@ -181,9 +196,18 @@ impl Render for SurfaceWindow {
     }
 }
 
-/// Close `window` once what runs now is over.
+/// Close `window` once what runs now is over. A page in it goes home first,
+/// with nothing drawn between.
 pub fn close(window: AnyWindowHandle, cx: &mut App) {
     cx.defer(move |cx| {
+        let root = window.downcast::<gpui_kit::base::Root>();
+        let host = root.and_then(|root| {
+            let view = root.read(cx).ok()?.view().clone();
+            view.downcast::<SurfaceWindow>().ok()
+        });
+        if let Some(Surface::Html(page)) = host.map(|host| host.read(cx).surface.clone()) {
+            page.update(cx, |page, cx| page.go_home(cx));
+        }
         let _ = window.update(cx, |_, window, _| window.remove_window());
     });
 }
@@ -268,12 +292,15 @@ impl GenUi {
     /// `id` goes to the window about to open. With the number of this
     /// request.
     pub fn take_apart(&mut self, id: &str, cx: &mut App) -> Option<(Surface, u64)> {
+        if !self.surface(id)?.has_window() {
+            return None;
+        }
         let surface = self.go_apart(id, Host::Opening, cx)?;
         Some((surface, self.requests))
     }
 
     /// `id` goes to `pane`, which calls `left` when it is closed. Whether it
-    /// can: it is here, and not a page.
+    /// is here.
     pub fn take_to_pane(
         &mut self,
         id: &str,
@@ -281,9 +308,6 @@ impl GenUi {
         left: Left,
         cx: &mut App,
     ) -> bool {
-        if matches!(self.surface(id), None | Some(Surface::Html(_))) {
-            return false;
-        }
         let Some(surface) = self.go_apart(id, Host::Pane(pane.downgrade()), cx) else {
             return false;
         };
@@ -355,6 +379,8 @@ impl GenUi {
         let pinned = self.pins.iter().any(|pin| pin == id);
         if expanded && !pinned && self.expanded.is_none() {
             self.set_expanded(Some(id.to_string()), cx);
+        } else if let Some(surface) = self.surface(id) {
+            surface.set_expanded(false, cx);
         }
         self.drop_returned(id);
     }
@@ -383,6 +409,7 @@ impl GenUi {
     fn settle_back(&mut self, id: &str, cx: &mut App) {
         if let Some(surface) = self.surface(id) {
             surface.set_apart(false, false, cx);
+            surface.set_expanded(false, cx);
         }
         self.drop_returned(id);
     }
@@ -422,8 +449,7 @@ impl GenUi {
             TODO_BOARD => self.open_todo_board(cx),
             _ => {}
         }
-        let page = matches!(self.surface(&id), Some(Surface::Html(_)));
-        if self.bring_forward(&id, cx) || page || self.ended.contains(&id) {
+        if self.bring_forward(&id, cx) || self.ended.contains(&id) {
             pane.update(cx, |pane, cx| pane.gone(cx));
         // An answer says the same in an older page: no later one changes it.
         } else if (!self.older || id.starts_with(MERMAID))
@@ -449,16 +475,17 @@ impl GenUi {
     }
 
     /// `id` has another view (the agent shows it as another kind): its
-    /// window draws that one. A page has no window yet.
+    /// window or its pane draws that one.
     pub(super) fn renew_apart(&mut self, id: &str, cx: &mut App) {
         if !self.is_apart(id) {
             return;
         }
+        let pane = self.in_pane(id);
         let surface = self.surface(id).cloned();
-        let Some(surface) = surface.filter(|s| !matches!(s, Surface::Html(_))) else {
+        let Some(surface) = surface.filter(|surface| pane || surface.has_window()) else {
             return self.drop_apart(id, cx);
         };
-        surface.set_apart(true, self.in_pane(id), cx);
+        surface.set_apart(true, pane, cx);
         let host = self.apart.get(id).map(|apart| &apart.host);
         if let Some(Host::Pane(pane)) = host {
             let _ = pane.update(cx, |pane, cx| pane.renew(surface, cx));
@@ -478,6 +505,13 @@ impl GenUi {
                 });
             });
         }
+    }
+}
+
+impl Surface {
+    /// Whether it can be in a window of its own.
+    fn has_window(&self) -> bool {
+        PAGE_WINDOWS || !matches!(self, Self::Html(_))
     }
 }
 

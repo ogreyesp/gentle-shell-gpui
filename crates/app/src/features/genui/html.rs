@@ -3,12 +3,12 @@
 //! in any MCP Apps host.
 //!
 //! In the conversation it is a compact card; the live page only runs in the
-//! expanded view. A native web view is drawn above everything GPUI draws and
-//! isn't clipped by it, so one inside a scrolling list would cover the
-//! composer, menus and dialogs and stick out of the list's edges; the
-//! expanded view has a fixed place, hides the page whenever something is
-//! drawn over it (see [`HtmlView::set_obscured`]) and keeps one web process
-//! per conversation at most.
+//! expanded view, in a pane or in a window of its own (`apart.rs`), and goes
+//! from one to another as it runs. A native web view is drawn above
+//! everything GPUI draws and isn't clipped by it, so one inside a scrolling
+//! list would cover the composer, menus and dialogs and stick out of the
+//! list's edges; those have a fixed place, and hide the page whenever
+//! something is drawn over it (see [`HtmlView::set_obscured`]).
 //!
 //! The page is served from the app's own scheme inside a relay document
 //! (`html-host.html`) as a sandboxed iframe: opaque origin, scripts only,
@@ -84,8 +84,12 @@ pub struct HtmlView {
     /// Why the latest spec can't be shown.
     error: Option<String>,
     expanded: bool,
-    /// Something is drawn over the page, or its conversation isn't shown.
+    /// Something is drawn over the page, or where it is isn't shown.
     obscured: bool,
+    /// A card floats over the page, in a pane.
+    under_card: bool,
+    /// Its own toolbar opened something over it, away from the conversation.
+    under_tools: bool,
     /// The page, while expanded (and while it closes).
     live: Option<Entity<WebSurface>>,
     /// Waiting for the page's answer to `ui/resource-teardown`.
@@ -113,6 +117,10 @@ pub struct HtmlView {
     area: Rc<Cell<Bounds<Pixels>>>,
     _ipc: Task<()>,
     pub(super) env: super::share::Env,
+    over: super::share::Over,
+    /// The toolbar and what is around the page, away from the conversation:
+    /// the page's keys go to the web view.
+    pub(super) focus: FocusHandle,
 }
 
 impl EventEmitter<DiagramEvent> for HtmlView {}
@@ -139,6 +147,8 @@ impl HtmlView {
             error: None,
             expanded: false,
             obscured: false,
+            under_card: false,
+            under_tools: false,
             live: None,
             closing: false,
             pages: Arc::default(),
@@ -160,13 +170,28 @@ impl HtmlView {
             area: Rc::default(),
             _ipc: receiver,
             env: Default::default(),
+            over: Default::default(),
+            focus: cx.focus_handle(),
         };
+        view.env.over = Some(view.over.clone());
         view.read_spec(&snapshot.spec);
         view
     }
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The running page, and how many times it was loaded.
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> Option<(Entity<WebSurface>, u64)> {
+        Some((self.live.clone()?, self.loads))
+    }
+
+    /// The page posts `message`.
+    #[cfg(test)]
+    pub(crate) fn hear(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.receive(message, cx);
     }
 
     /// The page as the agent sent it, for the Export menu.
@@ -234,13 +259,67 @@ impl HtmlView {
         cx.notify();
     }
 
-    /// Hide the page while something is drawn over it or its conversation
-    /// isn't on screen.
+    /// Hide the page while something is drawn over it or it isn't on screen.
+    /// Whoever draws it says so: the conversation, its pane or its window.
     pub fn set_obscured(&mut self, obscured: bool, cx: &mut Context<Self>) {
         if self.obscured != obscured {
             self.obscured = obscured;
             self.sync_cover(cx);
         }
+    }
+
+    pub fn set_under_card(&mut self, under: bool, cx: &mut Context<Self>) {
+        if self.under_card != under {
+            self.under_card = under;
+            self.sync_cover(cx);
+        }
+    }
+
+    /// The page goes to a window of its own (or a `pane`), or back: as it
+    /// runs, and hidden until it is drawn there. Coming back, who takes it
+    /// says whether it goes on, expanded.
+    pub(super) fn set_apart(&mut self, apart: bool, pane: bool, cx: &mut Context<Self>) {
+        self.env.apart = apart;
+        self.env.pane = pane;
+        self.over.menu.take();
+        self.under_tools = false;
+        self.under_card = false;
+        self.obscured = true;
+        self.sync_cover(cx);
+        if apart {
+            self.set_expanded(true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Its window is about to close, and would take the native view along:
+    /// back to the main one before that, or without one the page starts
+    /// again where it is drawn next.
+    pub(super) fn go_home(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self.live.clone() else {
+            return;
+        };
+        let home = ui::main_window(cx).is_some_and(|main| {
+            main.update(cx, |_, window, cx| {
+                live.update(cx, |page, cx| page.move_to(Some(window), cx))
+            })
+            .is_ok()
+        });
+        if !home {
+            live.update(cx, |page, cx| page.move_to(None, cx));
+        }
+    }
+
+    /// Where the page was last drawn in its window, unless none runs.
+    pub fn page_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.live.as_ref()?;
+        self.over.geometry.page.get()
+    }
+
+    /// The page has the keyboard: it was clicked, which GPUI doesn't hear.
+    pub fn has_keyboard(&self, cx: &App) -> bool {
+        let live = self.live.as_ref();
+        live.is_some_and(|page| page.read(cx).has_keyboard())
     }
 
     /// Whether Gentle Shell ran the last [`DiagramEvent::Send`]'s command.
@@ -445,9 +524,19 @@ impl HtmlView {
 
     /// Show the native view only when nothing may be drawn over it.
     fn sync_cover(&self, cx: &mut Context<Self>) {
-        let covered = !self.expanded || self.obscured || self.closing || self.link.is_some();
+        let over = self.obscured || self.under_card || self.under_tools;
+        let covered = !self.expanded || over || self.closing || self.link.is_some();
         if let Some(live) = &self.live {
             live.update(cx, |surface, cx| surface.set_covered(covered, cx));
+        }
+    }
+
+    /// Hide the page under what its toolbar opened, where that is told.
+    fn look_over(&mut self, cx: &mut Context<Self>) {
+        let under = self.env.apart && self.over.covers();
+        if self.under_tools != under {
+            self.under_tools = under;
+            self.sync_cover(cx);
         }
     }
 
@@ -578,7 +667,11 @@ impl HtmlView {
                     cx.notify();
                 }
             }
-            Some(Ask::Close) => cx.emit(DiagramEvent::Collapse),
+            Some(Ask::Close) => cx.emit(if self.env.apart {
+                DiagramEvent::Apart(false)
+            } else {
+                DiagramEvent::Collapse
+            }),
             Some(Ask::TornDown) => {
                 if self.closing {
                     self.drop_live();
@@ -794,6 +887,8 @@ impl Render for HtmlView {
             return shell.child(self.render_card(cx)).into_any_element();
         }
         shell
+            .when(self.env.apart, |shell| shell.track_focus(&self.focus))
+            .child(self.over.geometry.measure_card())
             .child(self.render_header(cx))
             .child(self.render_page(cx))
             .child(self.render_footer(cx))
@@ -873,6 +968,18 @@ impl HtmlView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(super::share::tools(&self.env, "html", Self::source, cx)),
                     )
+                    .children(
+                        super::share::places(&self.env, cx)
+                            .into_iter()
+                            .map(|place| {
+                                // As its tools: the card under it opens the page.
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(place)
+                            }),
+                    )
                     .when(self.spec.is_some(), |row| {
                         row.child(
                             ActionButton::new("genui-html-open")
@@ -907,15 +1014,17 @@ impl HtmlView {
             .min_w_0()
             .child(self.title_row().flex_1())
             .child(super::share::tools(&self.env, "html", Self::source, cx))
-            .child(
+            .children(super::share::places(&self.env, cx))
+            .children((!self.env.apart).then(|| {
                 ActionButton::new("genui-html-collapse")
+                    .debug_selector(|| "genui-html-collapse".into())
                     .ghost()
                     .xsmall()
                     .text_color(ui::muted())
                     .icon(Icon::new(IconName::Minimize2))
                     .tooltip(language::text(cx, "genui.html.back_to_conversation"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DiagramEvent::Collapse))),
-            )
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DiagramEvent::Collapse)))
+            }))
     }
 
     /// The page at its preferred height (what it reports, else the spec's,
@@ -925,11 +1034,15 @@ impl HtmlView {
         let height = self
             .content_height
             .or(self.spec.as_ref().and_then(|s| s.height.map(|h| h as f32)));
+        let view = cx.entity();
         let page = div()
+            .debug_selector(|| "genui-html-page".into())
+            .relative()
             .w_full()
             .rounded_lg()
             .bg(ui::well())
             .overflow_hidden()
+            .child(self.over.geometry.measure(|g, page| g.page.set(Some(page))))
             .map(|d| match height {
                 Some(h) => d.h(px(h)).max_h_full(),
                 None => d.h_full(),
@@ -963,7 +1076,8 @@ impl HtmlView {
                             ui::request_animation_frame(window);
                         }
                     },
-                    |_, _, _, _| {},
+                    // Everything is laid out, and the page isn't placed yet.
+                    move |_, _, _, cx| view.update(cx, |view, cx| view.look_over(cx)),
                 )
                 .absolute()
                 .inset_0(),
@@ -1000,6 +1114,8 @@ impl HtmlView {
             )
             .child(
                 h_flex()
+                    .flex_wrap()
+                    .justify_center()
                     .gap_2()
                     .child(
                         ActionButton::new("genui-html-link-cancel")

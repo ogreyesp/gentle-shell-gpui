@@ -266,11 +266,14 @@ fn a_surface_goes_to_its_window_and_back(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn every_kind_but_a_page_can_go(cx: &mut TestAppContext) {
+fn every_kind_can_go(cx: &mut TestAppContext) {
     let mut t = start(cx);
+    // A page can't change windows on Linux: it has no tool for it.
     t.show("page", 1, "html", json!({"html": "<p>hi</p>"}));
-    assert!(drawn(t.cx, "genui-pin") && !drawn(t.cx, OPEN));
-    for (kind, spec) in [
+    let page = cfg!(not(target_os = "linux"));
+    assert!(drawn(t.cx, "genui-pin") && drawn(t.cx, OPEN) == page);
+    let page = page.then(|| ("html", json!({"html": "<p>hi</p>"})));
+    for (kind, spec) in page.into_iter().chain([
         ("diagram", json!({"nodes": [{"id": "a", "label": "A"}]})),
         (
             "table",
@@ -303,7 +306,7 @@ fn every_kind_but_a_page_can_go(cx: &mut TestAppContext) {
             "timeline",
             json!({"tasks": [{"id": "a", "label": "A", "start": "2026-01-01", "end": "2026-01-03"}]}),
         ),
-    ] {
+    ]) {
         t.show(kind, 1, kind, spec);
         t.pin(kind, true);
         let mut own = t.open();

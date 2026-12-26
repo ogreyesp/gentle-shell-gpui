@@ -7,6 +7,7 @@ use crate::shared::button::ActionButton;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gentle_core::genui::export::{self, Format, Palette};
@@ -21,6 +22,7 @@ use serde_json::Value;
 
 use super::diagram::DiagramEvent;
 use super::store;
+use crate::features::browser::CardGeometry;
 use crate::shared::{language, ui};
 
 /// How long a code ref's "is the file there" answer is trusted.
@@ -36,8 +38,28 @@ pub struct Env {
     /// Of the two, in a pane.
     pub pane: bool,
     pub root: Option<PathBuf>,
+    /// Set for a page: what its toolbar opens over it.
+    pub over: Option<Over>,
     /// Whether each resolved ref's file exists, and when that was checked.
     checked: RefCell<HashMap<PathBuf, (Instant, bool)>>,
+}
+
+/// What a toolbar opens over the page below it, whose native view would be
+/// drawn above: a tool's name, and the Export menu.
+#[derive(Clone, Default)]
+pub struct Over {
+    pub geometry: Rc<CardGeometry>,
+    /// Weak: the menu can also go with what drew it, without closing.
+    pub menu: Rc<RefCell<Option<WeakEntity<PopupMenu>>>>,
+}
+
+impl Over {
+    pub fn covers(&self) -> bool {
+        let named = self.geometry.tooltip.get().zip(self.geometry.page.get());
+        let menu = self.menu.borrow();
+        menu.as_ref().is_some_and(|menu| menu.upgrade().is_some())
+            || named.is_some_and(|(name, page)| name.intersects(&page))
+    }
 }
 
 /// Where a code ref leads.
@@ -305,15 +327,18 @@ pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Act
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Pin(!pinned))))
 }
 
-/// A toolbar's button.
-fn tool(id: &'static str, icon: IconName, tip: &'static str, cx: &App) -> ActionButton {
+/// A toolbar's button, without its tooltip.
+fn bare(id: &'static str, icon: IconName) -> ActionButton {
     ActionButton::new(id)
         .debug_selector(move || id.into())
         .ghost()
         .xsmall()
         .text_color(ui::muted())
         .icon(Icon::new(icon))
-        .tooltip(language::text(cx, tip))
+}
+
+fn tool(id: &'static str, icon: IconName, tip: &'static str, cx: &App) -> ActionButton {
+    bare(id, icon).tooltip(language::text(cx, tip))
 }
 
 /// The tools that take a diagram of an answer to a window of its own and to
@@ -321,6 +346,10 @@ fn tool(id: &'static str, icon: IconName, tip: &'static str, cx: &App) -> Action
 pub fn diagram_places(cx: &App) -> [(DiagramEvent, ActionButton); 2] {
     [WINDOW, PANE].map(|(id, icon, tip, event)| (event(), tool(id, icon, tip, cx)))
 }
+
+/// Whether a running page can go to another window: wry can't take it there
+/// on Linux.
+pub const PAGE_WINDOWS: bool = cfg!(not(target_os = "linux"));
 
 /// Id, icon, tooltip, and what it asks for.
 type Place = (&'static str, IconName, &'static str, fn() -> DiagramEvent);
@@ -336,7 +365,7 @@ const PANE: Place = ("genui-pane", IconName::Columns2, "genui.share.pane", || {
 
 /// The toolbar's buttons that take view `V` to a window of its own and to a
 /// pane, without the one it is in, which has the one that brings it back.
-pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Vec<ActionButton> {
+pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Vec<AnyElement> {
     let back: Place = (
         "genui-window-back",
         IconName::Minimize2,
@@ -348,13 +377,32 @@ pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> 
         (true, true) => [WINDOW, back],
         (true, false) => [PANE, back],
     };
+    let can = |place: &Place| env.over.is_none() || PAGE_WINDOWS || place.0 != WINDOW.0;
     let button = |(id, icon, tip, event): Place| {
-        tool(id, icon, tip, cx)
+        let button = bare(id, icon)
             // A field being typed in keeps the keyboard: it goes along.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())));
+        named(env, button, language::text(cx, tip), |button| button)
     };
-    shown.into_iter().map(button).collect()
+    shown.into_iter().filter(can).map(button).collect()
+}
+
+/// `button` made by `finish`, with the tooltip `tip`. Over a page away from
+/// its conversation it is measured, for the page to hide under it.
+fn named<E: IntoElement>(
+    env: &Env,
+    button: ActionButton,
+    tip: String,
+    finish: impl FnOnce(ActionButton) -> E,
+) -> AnyElement {
+    match env.over.as_ref().filter(|_| env.apart) {
+        Some(over) => {
+            let button = finish(button.aria_label(tip.clone()));
+            over.geometry.tipped(button, tip).into_any_element()
+        }
+        None => finish(button.tooltip(tip)).into_any_element(),
+    }
 }
 
 /// The toolbar's pin button (not away from the conversation) and Export menu
@@ -371,6 +419,9 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
     let formats = formats(kind);
     let has_docs = export::docs_format(kind).is_some();
     let of_answer = kind == "mermaid";
+    let export = bare("genui-export", IconName::Share2);
+    let opened = env.over.clone().unwrap_or_default().menu;
+    let closed = opened.clone();
     let export_tip = language::text(cx, "genui.share.export");
     let copy_label = language::text(cx, "genui.share.copy");
     let save_label = language::text(cx, "genui.share.save");
@@ -402,15 +453,10 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
                 run(Action::Copy(Format::Mermaid), source(view), cx)
             }))
         }))
-        .child(
-            ActionButton::new("genui-export")
-                .debug_selector(|| "genui-export".into())
-                .ghost()
-                .xsmall()
-                .text_color(ui::muted())
-                .icon(Icon::new(IconName::Share2))
-                .tooltip(export_tip)
+        .child(named(env, export, export_tip, move |button| {
+            button
                 .dropdown_menu(move |menu: PopupMenu, window, cx| {
+                    opened.replace(Some(cx.weak_entity()));
                     let copy_items = item.clone();
                     let save_items = item.clone();
                     let menu = menu
@@ -463,8 +509,15 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
                         Some(IconName::LayoutTemplate),
                         Action::Template,
                     ))
-                }),
-        )
+                })
+                .on_open_change(move |open, window, _| {
+                    if !open {
+                        closed.take();
+                    }
+                    // The page is hidden or shown as it is drawn.
+                    window.refresh();
+                })
+        }))
 }
 
 #[cfg(test)]

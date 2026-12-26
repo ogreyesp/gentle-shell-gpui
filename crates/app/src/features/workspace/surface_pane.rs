@@ -19,6 +19,51 @@ impl Pane {
 }
 
 impl Workspace {
+    /// The agents' pages in panes, each with its pane.
+    fn paned_pages(&self, cx: &App) -> Vec<(PaneId, Entity<genui::HtmlView>)> {
+        let page = |(id, pane): (&PaneId, &Pane)| {
+            let view = pane.surface_view()?;
+            Some((*id, view.read(cx).page()?.clone()))
+        };
+        self.panes.iter().filter_map(page).collect()
+    }
+
+    /// A page is drawn above the whole window: only one in a pane of `shown`
+    /// may show, the others being behind something or in a tab behind.
+    pub(super) fn sync_paned_pages(&self, shown: impl Fn(PaneId) -> bool, cx: &mut App) {
+        for (id, page) in self.paned_pages(cx) {
+            page.update(cx, |page, cx| {
+                page.set_obscured(!shown(id), cx);
+                // With cards, [`Self::cover_paned_pages`] says it.
+                if self.stages.is_empty() {
+                    page.set_under_card(false, cx);
+                }
+            });
+        }
+    }
+
+    /// Hide the pages in panes under `above`: the browser's cards, and what
+    /// their headers open.
+    pub(super) fn cover_paned_pages(&self, above: &[Bounds<Pixels>], cx: &mut App) {
+        for (_, page) in self.paned_pages(cx) {
+            page.update(cx, |page, cx| {
+                let at = page.page_bounds();
+                let under = at.is_some_and(|at| above.iter().any(|card| card.intersects(&at)));
+                page.set_under_card(under, cx);
+            });
+        }
+    }
+
+    /// The pane of the shown tab whose page is being typed in: GPUI keeps the
+    /// keyboard where it was.
+    pub(super) fn typed_page_pane(&self, cx: &App) -> Option<PaneId> {
+        let tab = self.tab()?;
+        let mut pages = self.paned_pages(cx).into_iter();
+        let typed =
+            pages.find(|(id, page)| tab.state.contains(id) && page.read(cx).has_keyboard(cx));
+        typed.map(|(id, _)| id)
+    }
+
     pub(super) fn surface_pane(&self, id: PaneId) -> Option<Entity<SurfacePane>> {
         self.panes.get(&id)?.surface_view()
     }

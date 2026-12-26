@@ -399,7 +399,9 @@ impl Workspace {
         if self.pane_mode_card(cx).is_some() {
             return;
         }
-        if let Some(pane) = self.focused_pane() {
+        // Typing in a page draws nothing here: its pane can not be the
+        // focused one yet.
+        if let Some(pane) = self.typed_page_pane(cx).or(self.focused_pane()) {
             self.close_pane(pane, window, cx);
         }
     }

@@ -64,10 +64,16 @@ pub struct WebSurface {
     hidden: bool,
     /// The native web view, created after the surface is first laid out.
     view: Option<native::NativeView>,
+    /// The window that view is in, while there is one.
+    window: Option<WindowId>,
     /// A headless window cannot host a system web view. Record the placement
     /// calls at that boundary instead, including their visibility argument.
     #[cfg(test)]
     pub(crate) placements: Option<Rc<std::cell::Cell<(usize, bool)>>>,
+    /// With them: how many times the page was made, whether it can't move to
+    /// another window, and whether it has the keyboard.
+    #[cfg(test)]
+    pub(crate) stand_in: (usize, bool, bool),
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<String>,
@@ -77,8 +83,8 @@ pub struct WebSurface {
     /// reached it for [`PARKED_PAGE_IDLE`] (see [`Self::park`]).
     _parking: Option<Task<()>>,
     /// Re-places the view when the window moves (Windows hosts it in a popup
-    /// positioned in screen coordinates).
-    _window_moves: Option<Subscription>,
+    /// positioned in screen coordinates). Of the window it is drawn in.
+    _window_moves: Option<(WindowId, Subscription)>,
     /// Where new-window requests (`target="_blank"`) go; see
     /// [`Self::follow_popups`].
     popups: Option<super::Popups>,
@@ -112,8 +118,11 @@ impl WebSurface {
             covered: false,
             hidden: false,
             view: None,
+            window: None,
             #[cfg(test)]
             placements: None,
+            #[cfg(test)]
+            stand_in: Default::default(),
             creating: false,
             failed: None,
             _pump: None,
@@ -162,6 +171,10 @@ impl WebSurface {
 
     /// The page has the keyboard (it was clicked).
     pub fn has_keyboard(&self) -> bool {
+        #[cfg(test)]
+        if self.stand_in.2 {
+            return true;
+        }
         self.view.as_ref().is_some_and(|view| view.has_keyboard())
     }
 
@@ -183,8 +196,7 @@ impl WebSurface {
     pub fn set_profile(&mut self, profile: Profile, cx: &mut Context<Self>) {
         if self.profile != profile {
             self.profile = profile;
-            self.view = None;
-            self._pump = None;
+            self.drop_view();
             self.failed = None;
             cx.notify();
         }
@@ -326,6 +338,62 @@ impl WebSurface {
         self.covered
     }
 
+    #[cfg(test)]
+    pub(crate) fn window(&self) -> Option<WindowId> {
+        self.window
+    }
+
+    /// Record what a native view would be asked for, from here on.
+    #[cfg(test)]
+    pub(crate) fn stand_in(&mut self) {
+        self.failed = None;
+        self.placements = Some(Default::default());
+    }
+
+    fn drop_view(&mut self) {
+        self.view = None;
+        self.window = None;
+        self._pump = None;
+    }
+
+    /// Take the running page to `window`, hidden until it is placed there:
+    /// where it is drawn from now on, or its home before the window it is in
+    /// goes, which would destroy it. One that can't move, or has nowhere to
+    /// (`None`), starts again where it is drawn next.
+    pub fn move_to(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        let to = window.map(|window| window.window_handle().window_id());
+        if self.window.is_none() || self.window == to {
+            return;
+        }
+        let moved = match window {
+            Some(window) => self.rehost(window),
+            None => Err("there is no window for it".to_string()),
+        };
+        match moved {
+            Ok(()) => self.window = to,
+            Err(error) => {
+                eprintln!("gentle-shell-gpui: a page starts again in another window: {error}");
+                self.drop_view();
+            }
+        }
+        cx.notify();
+    }
+
+    fn rehost(&mut self, window: &Window) -> Result<(), String> {
+        #[cfg(test)]
+        if self.stand_in.1 {
+            return Err("it is stuck".into());
+        }
+        if let Some(view) = &mut self.view {
+            view.move_to(window)?;
+            #[cfg(target_os = "macos")]
+            if self.pane_leader.borrow().is_some() {
+                view.watch_pane_leader(self.pane_leader.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Off screen: drop the native view, and the web process behind it,
     /// unless an agent drives the page (then it only hides, see
     /// [`Self::park`]). Showing it again builds a fresh view on the current
@@ -338,8 +406,7 @@ impl WebSurface {
             }
             self.park(cx);
         } else {
-            self.view = None;
-            self._pump = None;
+            self.drop_view();
             self._parking = None;
         }
         cx.notify();
@@ -361,8 +428,8 @@ impl WebSurface {
         self._parking = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PARKED_PAGE_IDLE).await;
             let _ = this.update(cx, |surface, cx| {
-                if surface.hidden && surface.view.take().is_some() {
-                    surface._pump = None;
+                if surface.hidden && surface.view.is_some() {
+                    surface.drop_view();
                     cx.notify();
                 }
             });
@@ -377,10 +444,15 @@ impl WebSurface {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
         }
+        self.move_to(Some(window), cx);
         let visible = !self.covered;
         #[cfg(test)]
         if let Some(placements) = &self.placements {
             placements.set((placements.get().0 + 1, visible));
+            if self.window.is_none() {
+                self.window = Some(window.window_handle().window_id());
+                self.stand_in.0 += 1;
+            }
             return;
         }
         if let Some(view) = &mut self.view {
@@ -421,52 +493,66 @@ impl WebSurface {
         let background = page_background();
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let view = native::NativeView::new(
-                host,
-                &page,
-                background,
-                script.as_deref(),
-                sandbox.as_ref(),
-                &profile,
-                relays,
-            );
+            // A window of a surface's own can be gone by now, and what the
+            // view would be built in with it.
+            let view = handle.update(cx, |_, _, _| ()).map(|()| {
+                native::NativeView::new(
+                    host,
+                    &page,
+                    background,
+                    script.as_deref(),
+                    sandbox.as_ref(),
+                    &profile,
+                    relays,
+                )
+            });
             // A surface dropped meanwhile drops the view, and its popup with
             // it; one hidden meanwhile (and not driven) drops it right here.
-            let _ = handle.update(cx, |_, window, cx| {
+            let built = view.and_then(|view| {
+                handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |surface, cx| {
+                        surface.creating = false;
+                        if surface.hidden && !surface.live {
+                            return;
+                        }
+                        match view {
+                            Ok(mut view) => {
+                                #[cfg(target_os = "macos")]
+                                if surface.pane_leader.borrow().is_some() {
+                                    view.watch_pane_leader(surface.pane_leader.clone());
+                                }
+                                // The page moved on while the view was starting.
+                                if surface.url != url
+                                    && let Some(page) = loadable(&surface.url)
+                                {
+                                    view.load_url(&page);
+                                }
+                                // A parked page gets its size right away; a shown
+                                // one is placed by the next frame.
+                                if !shown {
+                                    view.place(window, bounds, false);
+                                }
+                                surface.view = Some(view);
+                                surface.window = Some(handle.window_id());
+                                // GTK's loop only needs pumping while a view
+                                // exists; `hide` drops the pump with the view.
+                                if native::NEEDS_PUMP {
+                                    surface._pump = Some(shared_pump(cx));
+                                }
+                            }
+                            Err(error) => surface.failed = Some(error),
+                        }
+                        cx.notify();
+                    });
+                })
+            });
+            // That window closed: it is built where it is drawn next.
+            if built.is_err() {
                 let _ = this.update(cx, |surface, cx| {
                     surface.creating = false;
-                    if surface.hidden && !surface.live {
-                        return;
-                    }
-                    match view {
-                        Ok(mut view) => {
-                            #[cfg(target_os = "macos")]
-                            if surface.pane_leader.borrow().is_some() {
-                                view.watch_pane_leader(surface.pane_leader.clone());
-                            }
-                            // The page moved on while the view was starting.
-                            if surface.url != url
-                                && let Some(page) = loadable(&surface.url)
-                            {
-                                view.load_url(&page);
-                            }
-                            // A parked page gets its size right away; a shown
-                            // one is placed by the next frame.
-                            if !shown {
-                                view.place(window, bounds, false);
-                            }
-                            surface.view = Some(view);
-                            // GTK's loop only needs pumping while a view
-                            // exists; `hide` drops the pump with the view.
-                            if native::NEEDS_PUMP {
-                                surface._pump = Some(shared_pump(cx));
-                            }
-                        }
-                        Err(error) => surface.failed = Some(error),
-                    }
                     cx.notify();
                 });
-            });
+            }
         })
         .detach();
     }
@@ -474,8 +560,14 @@ impl WebSurface {
 
 impl Render for WebSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self._window_moves.is_none() {
-            self._window_moves = Some(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+        let here = window.window_handle().window_id();
+        if self
+            ._window_moves
+            .as_ref()
+            .is_none_or(|(id, _)| *id != here)
+        {
+            let moves = cx.observe_window_bounds(window, |_, _, cx| cx.notify());
+            self._window_moves = Some((here, moves));
         }
         let this = cx.entity();
         let note = self.failed.clone();

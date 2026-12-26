@@ -271,6 +271,7 @@ impl Render for Workspace {
             self.stages
                 .iter()
                 .find_map(|s| s.focused_native_pane(tab, cx))
+                .or_else(|| self.typed_page_pane(cx))
                 .or_else(|| {
                     tab.leaves().into_iter().find(|id| {
                         self.panes
