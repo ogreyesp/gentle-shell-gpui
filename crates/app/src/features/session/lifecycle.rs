@@ -2191,6 +2191,9 @@ mod tests {
                 view.start(window, cx);
             });
             let refused = within(|| {
+                // It may find the server still connecting, and look again.
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(100));
                 cx.run_until_parked();
                 view.read_with(
                     cx,
