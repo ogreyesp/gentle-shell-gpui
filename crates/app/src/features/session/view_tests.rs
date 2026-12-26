@@ -653,6 +653,35 @@ fn the_activity_tab_draws_a_helpers_answer_as_markdown(cx: &mut TestAppContext) 
     assert!(drawn(cx, "code-language"));
 }
 
+/// Its diagrams are drawn as in the conversation, without the tools that take
+/// one away: its text isn't in the conversation, so none could be found again.
+#[gpui::test]
+fn a_helpers_diagram_stays_in_its_thread(cx: &mut TestAppContext) {
+    cx.update(crate::features::files::DiagramRendererState::use_for_test);
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    let text = "Look:\n\n```mermaid\nflowchart LR\n  a --> b\n```\n";
+    view.update(cx, |view, cx| {
+        view.answer(text, cx);
+        view.open_agents_panel(AgentsTab::Activity, cx)
+    });
+    // The answer's own has them; it goes, for the thread's to be the one seen.
+    assert!(drawn(cx, "answer-diagram-0"));
+    view.update(cx, |view, cx| view.load_answer("Done.", cx));
+    assert!(!drawn(cx, "answer-diagram-0"));
+    view.update(cx, |view, _| view.desktop.output_mut().refresh_thread());
+    answer(
+        &view,
+        cx,
+        json!({
+            "id": "agent-1", "version": 3, "dropped": 0, "truncated": false,
+            "items": [{"kind": "text", "text": text}],
+        }),
+    );
+    cx.update(|window, _| window.refresh());
+    assert!(drawn(cx, "agent-thread"));
+    assert!(!drawn(cx, "answer-diagram-0"));
+}
+
 /// The state an answer's Markdown lives in (its selection, its layout)
 /// stays while the polled thread updates, and goes when the tab closes.
 #[gpui::test]

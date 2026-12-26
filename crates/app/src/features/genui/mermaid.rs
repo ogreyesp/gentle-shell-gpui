@@ -130,7 +130,7 @@ pub(super) struct MermaidState {
     sharpening: Option<Task<()>>,
     /// The theme it is drawn for, or is being drawn.
     dark: Option<bool>,
-    _follow: [Subscription; 2],
+    _follow: [Subscription; 3],
 }
 
 impl MermaidState {
@@ -138,13 +138,6 @@ impl MermaidState {
     pub fn spec(&self) -> serde_json::Value {
         let svg = self.picture.as_ref().and_then(|p| p.as_ref().ok());
         serde_json::json!({"source": self.source, "svg": svg.map(|p| &p.svg)})
-    }
-
-    /// Take the pictures out, to free what the graphics card keeps of them.
-    fn take_images(&mut self) -> Vec<Arc<RenderImage>> {
-        let whole = self.picture.take().and_then(Result::ok);
-        let shots = whole.map(|p| p.whole).into_iter().chain(self.sharp.take());
-        shots.map(|shot| shot.image).collect()
     }
 }
 
@@ -167,19 +160,17 @@ impl PanelView {
             drawing: Task::ready(()),
             sharpening: None,
             dark: None,
-            // A renderer just installed draws it; another theme, again.
+            // A renderer just installed draws it; another theme, again;
+            // another language names it.
             _follow: [
                 cx.observe_global::<files::DiagramRendererState>(Self::draw_mermaid),
                 cx.observe_global::<themes::Themes>(Self::draw_mermaid),
+                cx.observe_global::<language::InterfaceLanguage>(|this, cx| {
+                    this.title = this.title(cx);
+                    cx.notify();
+                }),
             ],
         };
-        cx.on_release(|view, cx| {
-            let state = view.mermaid_state();
-            for image in state.map(MermaidState::take_images).unwrap_or_default() {
-                cx.drop_image(image, None);
-            }
-        })
-        .detach();
         let mut view = Self {
             body: Some(Body::Mermaid(state)),
             error: None,
@@ -188,6 +179,15 @@ impl PanelView {
         };
         view.draw_mermaid(cx);
         view
+    }
+
+    /// What it is called: a diagram, in the language of now, whoever hears of
+    /// another one first.
+    pub fn title(&self, cx: &App) -> String {
+        match &self.body {
+            Some(Body::Mermaid(s)) => mermaid_title(&s.source, cx),
+            _ => self.title.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -223,12 +223,8 @@ impl PanelView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(s) = this.mermaid_state() {
-                    let old = s.take_images();
                     s.picture = Some(drawn);
-                    s.sharpening = None;
-                    for image in old {
-                        cx.drop_image(image, None);
-                    }
+                    (s.sharp, s.sharpening) = (None, None);
                     cx.notify();
                 }
             });
@@ -266,10 +262,8 @@ impl PanelView {
                     return;
                 };
                 s.sharpening = None;
-                if let Some(shot) = shot {
-                    if let Some(old) = s.sharp.replace(shot) {
-                        cx.drop_image(old.image, None);
-                    }
+                if shot.is_some() {
+                    s.sharp = shot;
                     cx.notify();
                 }
             });
@@ -302,21 +296,15 @@ impl PanelView {
         true
     }
 
-    /// What the answer shows while it isn't drawn: its source, and why.
+    /// What the answer shows while it isn't drawn: its source, and why; the
+    /// first time, that it is being drawn.
     fn mermaid_undrawn(&self, cx: &App) -> AnyElement {
         let Some(Body::Mermaid(s)) = &self.body else {
             return div().into_any_element();
         };
         let refused = s.picture.as_ref().and_then(|p| p.as_ref().err());
         let banner = files::mermaid_banner(1, "mermaid-install", cx);
-        if refused.is_none() && banner.is_none() {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(ui::spinner(Size::Small, ui::info()))
-                .into_any_element();
-        }
+        let drawing = refused.is_none() && banner.is_none();
         let source = div()
             .id("mermaid-source")
             .debug_selector(|| "mermaid-source".into())
@@ -329,6 +317,12 @@ impl PanelView {
             .size_full()
             .p_3()
             .gap_2()
+            .children(drawing.then(|| {
+                div()
+                    .debug_selector(|| "mermaid-drawing".into())
+                    .flex_none()
+                    .child(ui::spinner(Size::Small, ui::info()))
+            }))
             .child(
                 div()
                     .flex_1()
@@ -383,6 +377,7 @@ impl PanelView {
             .map_or(&picture.whole, |(shot, _)| shot);
         let children = vec![
             place(&shot.at)
+                .debug_selector(|| "mermaid-shot".into())
                 .child(img(shot.image.clone()).size_full())
                 .into_any_element(),
             // All of it, for screen readers.

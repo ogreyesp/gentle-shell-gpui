@@ -560,7 +560,10 @@ impl TranscriptList {
         offset >= max - px(48.)
     }
 
-    /// `element`, fading in if the row first showed just now.
+    /// `element`, fading in if the row first showed just now. It keeps the
+    /// animation's id afterwards: GPUI keys what it remembers of the elements
+    /// inside (a press, focus, hover, an open menu) by the ids above them, so
+    /// without it they would all start over when the fade ends.
     pub(super) fn appear(
         &mut self,
         id: (&'static str, usize),

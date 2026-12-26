@@ -433,6 +433,11 @@ impl GenUi {
         }
     }
 
+    /// The conversation has something new that a pane may wait for.
+    pub fn note_news(&mut self) {
+        self.news = true;
+    }
+
     /// Whether a pane that waits may find its surface here since the last
     /// call: the conversation, or a surface of it, came or went.
     pub fn take_news(&mut self) -> bool {

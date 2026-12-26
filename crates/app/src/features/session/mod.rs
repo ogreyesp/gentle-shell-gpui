@@ -1081,6 +1081,17 @@ impl SessionView {
         self.handle_batch([], window, cx);
     }
 
+    /// The agent's process says `event`.
+    #[cfg(test)]
+    pub(crate) fn hear_agent(
+        &mut self,
+        event: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_batch([pi_rpc::Incoming::Event(event)], window, cx);
+    }
+
     /// The agent answers with `text`.
     #[cfg(test)]
     pub(crate) fn answer(&mut self, text: &str, cx: &mut Context<Self>) {

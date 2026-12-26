@@ -8,10 +8,11 @@
 use crate::shared::button::ActionButton;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write as _;
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use gentle_core::markdown::mermaid_blocks;
 use gpui_kit::assets::IconName;
@@ -23,12 +24,15 @@ use gpui_kit::{
 };
 
 use crate::features::setup::Words;
-use crate::shared::ui;
+use crate::shared::{language, ui};
 
 /// How a document's images name a drawn diagram: `mermaid:<key>`.
 const SCHEME: &str = "mermaid:";
 /// Drawn diagrams kept per preview; a long typing session makes many.
 const KEEP: usize = 64;
+/// The longest one diagram may take: its renderer is ended then. What says so
+/// (`files.mermaid.too_slow`) names it.
+const LIMIT: Duration = Duration::from_secs(20);
 
 /// The diagram renderer, app-wide: previews and the Docs screen follow it.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,8 +68,8 @@ const TEST_CLI: &str = "test-renderer";
 
 #[cfg(test)]
 impl RendererState {
-    /// Diagrams are drawn from now on: 400 × 200 px, or refused when the
-    /// source says `broken`.
+    /// Diagrams are drawn from now on: 400 × 200 px, 20000 × 400 when the
+    /// source says `wide`, or refused when it says `broken`.
     pub fn use_for_test(cx: &mut App) {
         Self::set_for_test(Renderer::Ready(TEST_CLI.into()), cx);
     }
@@ -95,10 +99,21 @@ pub fn renderer(cx: &App) -> &Renderer {
         .map_or(&MISSING, |state| &state.renderer)
 }
 
+/// The diagram renderer to draw with, off the UI thread.
+#[derive(Clone)]
+pub struct Cli {
+    path: PathBuf,
+    /// What a diagram that takes longer than [`LIMIT`] says.
+    too_slow: String,
+}
+
 /// The diagram renderer, once installed.
-pub fn ready_cli(cx: &App) -> Option<PathBuf> {
+pub fn ready_cli(cx: &App) -> Option<Cli> {
     match renderer(cx) {
-        Renderer::Ready(cli) => Some(cli.clone()),
+        Renderer::Ready(path) => Some(Cli {
+            path: path.clone(),
+            too_slow: language::text(cx, "files.mermaid.too_slow"),
+        }),
         _ => None,
     }
 }
@@ -217,12 +232,12 @@ pub struct Job {
     key: u64,
     source: String,
     dark: bool,
-    cli: PathBuf,
+    cli: Cli,
 }
 
 impl Job {
     /// One drawn on its own, kept by who asks for it.
-    pub fn new(source: &str, dark: bool, cli: PathBuf) -> Self {
+    pub fn new(source: &str, dark: bool, cli: Cli) -> Self {
         Self {
             key: key(source, dark),
             source: source.to_string(),
@@ -250,7 +265,7 @@ impl Diagrams {
     /// `text` as the preview shows it: drawn diagrams as images, the others
     /// as their source (with the error under a failed one). Without a
     /// renderer (`cli`) nothing is drawn.
-    pub fn prepare(&self, text: &str, dark: bool, cli: Option<&PathBuf>) -> Prepared {
+    pub fn prepare(&self, text: &str, dark: bool, cli: Option<&Cli>) -> Prepared {
         let blocks = mermaid_blocks(text);
         let mut prepared = Prepared {
             text: String::with_capacity(text.len()),
@@ -385,16 +400,24 @@ fn with_init(source: &str, init: &str) -> String {
     format!("{directive}\n{source}")
 }
 
-/// Draw `job` as SVG with the renderer. Tens of milliseconds: call it off
-/// the UI thread.
+/// Draw `job` as SVG with the renderer. Tens of milliseconds, [`LIMIT`] at
+/// most: call it off the UI thread.
 pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
+    draw_within(job, LIMIT)
+}
+
+fn draw_within(job: &Job, limit: Duration) -> Result<Vec<u8>, String> {
     #[cfg(test)]
-    if job.cli.as_os_str() == TEST_CLI {
+    if job.cli.path.as_os_str() == TEST_CLI {
         let fill = if job.dark { "#112233" } else { "#ddeeff" };
+        let (w, h) = match job.source.contains("wide") {
+            true => (20000, 400),
+            false => (400, 200),
+        };
         return match job.source.contains("broken") {
             true => Err("line 1: broken".into()),
             false => Ok(format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200"><rect width="400" height="200" fill="{fill}"/></svg>"#
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="{w}" height="{h}" fill="{fill}"/></svg>"#
             )
             .into_bytes()),
         };
@@ -403,7 +426,10 @@ pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
         "\"theme\": \"{}\"",
         if job.dark { "dark" } else { "default" }
     )];
-    let mut command = pi_rpc::command(&job.cli);
+    let mut command = pi_rpc::command(&job.cli.path);
+    // Of its own, for `kill_tree`.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     command.args([
         "render",
         "-",
@@ -426,17 +452,33 @@ pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
         .spawn()
         .map_err(|e| format!("couldn't start the diagram renderer: {e}"))?;
     let source = with_init(&job.source, &init.join(", "));
-    child
-        .stdin
-        .take()
-        .ok_or("the diagram renderer has no input")?
-        .write_all(source.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if output.status.success() && !output.stdout.is_empty() {
-        Ok(output.stdout)
+    let deadline = Instant::now() + limit;
+    // One that hangs reads nothing, and holds its pipes: each on its thread.
+    if let Some(mut stdin) = child.stdin.take() {
+        // One that ends before it read it all says why itself.
+        std::thread::spawn(move || stdin.write_all(source.as_bytes()));
+    }
+    let (out, err) = (read(child.stdout.take()), read(child.stderr.take()));
+    let mut ended = || {
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let out = out.recv_timeout(left()).ok()?;
+        let err = err.recv_timeout(left()).ok()?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some((status, out, err)),
+                Ok(None) if !left().is_zero() => std::thread::sleep(Duration::from_millis(2)),
+                _ => return None,
+            }
+        }
+    };
+    let Some((status, out, err)) = ended() else {
+        pi_rpc::kill_tree(&mut child);
+        return Err(job.cli.too_slow.clone());
+    };
+    if status.success() && !out.is_empty() {
+        Ok(out)
     } else {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let error = String::from_utf8_lossy(&err).trim().to_string();
         Err(if error.is_empty() {
             "the diagram renderer gave no drawing".to_string()
         } else {
@@ -445,11 +487,29 @@ pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
     }
 }
 
+/// All that comes out of `pipe`, once it is closed.
+fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use super::{Cli, Diagrams, draw, with_init};
 
-    use super::{Diagrams, draw, with_init};
+    fn cli(path: &str) -> Cli {
+        Cli {
+            path: path.into(),
+            too_slow: "too slow".into(),
+        }
+    }
 
     const DOC: &str = "# Flow\n\n```mermaid\nflowchart LR\n  a[Start] --> b[End]\n```\n\nafter\n";
 
@@ -464,7 +524,7 @@ mod tests {
     #[test]
     fn a_diagram_shows_as_source_until_drawn_then_as_an_image() {
         let diagrams = Diagrams::default();
-        let cli = PathBuf::from("merman-cli");
+        let cli = cli("merman-cli");
         let prepared = diagrams.prepare(DOC, true, Some(&cli));
         assert_eq!(prepared.text, DOC);
         assert_eq!(prepared.jobs.len(), 1);
@@ -512,7 +572,7 @@ mod tests {
     fn a_diagram_that_cannot_be_drawn_keeps_its_source_and_says_why() {
         let doc = "```mermaid\nnot a diagram at all\n```\n";
         let diagrams = Diagrams::default();
-        let cli = PathBuf::from("/nonexistent/merman-cli");
+        let cli = cli("/nonexistent/merman-cli");
         let prepared = diagrams.prepare(doc, false, Some(&cli));
         let drawn = draw(&prepared.jobs[0]);
         assert!(drawn.is_err());
@@ -520,5 +580,63 @@ mod tests {
         let shown = diagrams.prepare(doc, false, Some(&cli)).text;
         assert!(shown.starts_with(doc));
         assert!(shown.contains("> Mermaid couldn't draw this diagram:"));
+    }
+
+    /// `script` as the renderer of a source of `len` bytes, which gets
+    /// `limit`.
+    #[cfg(unix)]
+    fn drawn_by(script: &str, len: usize, limit: std::time::Duration) -> Result<Vec<u8>, String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("renderer");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let job = super::Job::new(&"a".repeat(len), false, cli(path.to_str().unwrap()));
+        super::draw_within(&job, limit)
+    }
+
+    /// One that never ends is ended, with what it started, whatever it left
+    /// unread or open.
+    #[cfg(unix)]
+    #[test]
+    fn a_renderer_that_hangs_is_ended_and_says_so() {
+        use std::time::{Duration, Instant};
+        let dir = crate::TestDir::new();
+        let pid = dir.0.join("pid");
+        for close in ["", "exec >&- 2>&-; "] {
+            let script = format!(
+                "sleep 6 & echo $! > '{}'; {close}wait; echo '<svg/>'",
+                pid.display()
+            );
+            let started = Instant::now();
+            let drawn = drawn_by(&script, 1 << 20, Duration::from_millis(1500));
+            assert_eq!(drawn, Err("too slow".into()), "{close}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{close}");
+            let pid = std::fs::read_to_string(&pid).unwrap();
+            let runs = || {
+                let mut kill = std::process::Command::new("kill");
+                kill.args(["-0", pid.trim()])
+                    .stderr(std::process::Stdio::null());
+                kill.status().unwrap().success()
+            };
+            while runs() {
+                let late = started.elapsed() > Duration::from_secs(5);
+                assert!(!late, "what it started goes on");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// Within its time it gives all it has, or its own error.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_renderer_says_is_kept_whole() {
+        let limit = std::time::Duration::from_secs(30);
+        let drawn = drawn_by("exec cat", 1 << 20, limit).unwrap();
+        assert_eq!(drawn.iter().filter(|c| **c == b'a').count() >> 20, 1);
+        for script in ["echo 'line 2: no' >&2; exit 1", "echo 'line 2: no' >&2"] {
+            let drawn = drawn_by(script, 1 << 20, limit);
+            assert_eq!(drawn, Err("line 2: no".into()));
+        }
     }
 }

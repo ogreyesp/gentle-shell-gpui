@@ -275,7 +275,7 @@ impl Surface {
     fn title(&self, cx: &App) -> String {
         match self {
             Self::Diagram(view) => view.read(cx).title.clone(),
-            Self::Panel(view) => view.read(cx).title.clone(),
+            Self::Panel(view) => view.read(cx).title(cx),
             Self::Html(view) => view.read(cx).display_title().to_string(),
         }
     }
