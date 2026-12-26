@@ -189,6 +189,7 @@ impl Workspace {
                 this.on_session_event(id, session, event, window, cx)
             },
         )];
+        let seen_run = session.read(cx).last_finished().0;
         let mut pane = Pane {
             item: PaneItem {
                 kind: PaneKind::Agent,
@@ -205,6 +206,8 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            done_unseen: false,
+            seen_run,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -309,6 +312,7 @@ impl Workspace {
                     let (view, dir) = (view.clone(), self.docs_skill_dir(cx));
                     view.update(cx, |view, cx| view.set_skill_dir(dir, cx));
                 }
+                self.sync_marks(cx);
                 if changed {
                     // An open switcher lists every workspace's activity.
                     if let Some((Overlay::Palette(view), _)) = &self.overlay {
@@ -518,6 +522,8 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: subscriptions,
         };
@@ -602,6 +608,8 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            done_unseen: false,
+            seen_run: 0,
             todo: None,
             _subscriptions: Vec::new(),
         };

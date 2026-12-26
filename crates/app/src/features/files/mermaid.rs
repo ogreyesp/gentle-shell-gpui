@@ -362,6 +362,23 @@ static FONT: LazyLock<Option<(String, PathBuf)>> = LazyLock::new(|| {
     Some(face)
 });
 
+/// `source` with the app's `init` directive. Mermaid only reads a front
+/// matter (a title, a config) that comes first, so it goes after one.
+fn with_init(source: &str, init: &str) -> String {
+    let directive = format!("%%{{init: {{{init}}}}}%%");
+    let text = source.trim_start();
+    let mut end = 0;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        end += line.len();
+        match (n, line.trim_end() == "---") {
+            (0, false) => break,
+            (1.., true) => return format!("{}{directive}\n{}", &text[..end], &text[end..]),
+            _ => {}
+        }
+    }
+    format!("{directive}\n{source}")
+}
+
 /// Draw `job` as SVG with the renderer. Tens of milliseconds: call it off
 /// the UI thread.
 pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
@@ -402,7 +419,7 @@ pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("couldn't start the diagram renderer: {e}"))?;
-    let source = format!("%%{{init: {{{}}}}}%%\n{}", init.join(", "), job.source);
+    let source = with_init(&job.source, &init.join(", "));
     child
         .stdin
         .take()
@@ -426,7 +443,7 @@ pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Diagrams, draw};
+    use super::{Diagrams, draw, with_init};
 
     const DOC: &str = "# Flow\n\n```mermaid\nflowchart LR\n  a[Start] --> b[End]\n```\n\nafter\n";
 
@@ -457,6 +474,26 @@ mod tests {
         assert!(diagrams.image(&uri.to_string().into()).is_some());
         // The other theme is another drawing.
         assert_eq!(diagrams.prepare(DOC, false, Some(&cli)).jobs.len(), 1);
+    }
+
+    #[test]
+    fn the_apps_directive_goes_after_a_front_matter() {
+        let init = "%%{init: {\"theme\": \"dark\"}}%%\n";
+        let with = |source: &str| with_init(source, "\"theme\": \"dark\"");
+        let plain = "flowchart LR\n  a --> b";
+        assert_eq!(with(plain), format!("{init}{plain}"));
+        for front in [
+            "---\ntitle: Buy\n---\n",
+            "\n---  \r\ntitle: Buy\r\n--- \r\n",
+        ] {
+            assert_eq!(
+                with(&format!("{front}{plain}")),
+                format!("{}{init}{plain}", front.trim_start())
+            );
+        }
+        // One that never closes isn't a front matter.
+        let open = "---\ntitle: Buy\n";
+        assert_eq!(with(open), format!("{init}{open}"));
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod chat_width;
 mod events;
 mod fork;
 mod history;
+mod identity;
 pub mod input_style;
 mod lifecycle;
 
@@ -176,6 +177,11 @@ struct Chrome {
     models: u64,
     skills: usize,
     todo: Option<TodoBrief>,
+    /// A run that starts and ends in one batch changes nothing else here,
+    /// yet the window must hear of it (issue #586).
+    last_finished: (u64, u64),
+    /// An agent that fails while idle changes nothing else here either.
+    own_agent_failed: bool,
 }
 
 pub struct SessionView {
@@ -344,10 +350,9 @@ pub struct SessionView {
     session_name: Option<String>,
     session_file: Option<PathBuf>,
     fork_pending: bool,
-    /// Which conversation the tab shows, counting each time another one
-    /// replaces it on this backend (`/new`, `/clone`, switching to
-    /// another session); a restart or resume on the same one keeps it.
-    conversation: u64,
+    /// Which conversation the tab shows; a restart or resume on the same one
+    /// keeps it.
+    identity: identity::Identity,
     title: Option<String>,
     /// The title the tab had when the window last saved it: shown from the
     /// first frame of a restored tab, so it doesn't step through the folder
@@ -669,7 +674,7 @@ impl SessionView {
             session_name: None,
             session_file: None,
             fork_pending: false,
-            conversation: 0,
+            identity: Default::default(),
             title: None,
             restored_title: None,
             title_asked: None,
@@ -974,6 +979,14 @@ impl SessionView {
         self.transcript.running
     }
 
+    /// The last run that finished (settled, neither stopped by the person nor
+    /// cut by the backend going away): its number, counting from 1, and its
+    /// [`Self::conversation`]. What marks a tab as finished unseen (issue
+    /// #586), also when the run began and ended between two reads.
+    pub fn last_finished(&self) -> (u64, u64) {
+        self.identity.last_finished()
+    }
+
     /// The backend answered (its model list came back), or it isn't coming
     /// up: it failed to start, exited, or its folder is gone. The window
     /// holds its startup checks until one tab's is, so they don't compete
@@ -1123,7 +1136,8 @@ impl SessionView {
     /// The tab turns to another conversation, saved in `file`.
     #[cfg(test)]
     pub(crate) fn turn_to(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.conversation += 1;
+        let asked = self.identity.ask(false);
+        self.identity.answered(asked, true);
         self.reset_conversation();
         self.saved_in(file, cx);
         cx.notify();
@@ -1132,7 +1146,8 @@ impl SessionView {
     /// The tab turns to a new conversation, which the next drawing finds.
     #[cfg(test)]
     pub(crate) fn forget_all(&mut self, cx: &mut Context<Self>) {
-        self.conversation += 1;
+        let asked = self.identity.ask(false);
+        self.identity.answered(asked, true);
         self.reset_conversation();
         cx.notify();
     }
@@ -1321,7 +1336,7 @@ impl SessionView {
     /// See the field: which conversation the tab shows, so the window can
     /// tell a notice from an earlier one in the same pane.
     pub fn conversation(&self) -> u64 {
-        self.conversation
+        self.identity.current()
     }
 
     /// The agent is at work here (a turn or a `!command`): the theme's
@@ -1414,10 +1429,12 @@ impl SessionView {
             running: self.is_running(),
             needs_you: self.needs_you(),
             session_file: self.session_file(),
-            conversation: self.conversation,
+            conversation: self.conversation(),
             models: self.models.rev,
             skills: self.skill_dirs.len(),
             todo: self.todo_brief(cx),
+            last_finished: self.last_finished(),
+            own_agent_failed: self.own_agent_failed(),
         };
         if self.chrome.as_ref() != Some(&chrome) {
             self.chrome = Some(chrome);
