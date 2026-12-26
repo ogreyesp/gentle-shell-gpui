@@ -31,6 +31,7 @@ use super::erd::ErdState;
 use super::form::FormState;
 use super::kanban::KanbanState;
 use super::live::{AgentStatus, LiveState, SharedEnv};
+use super::mermaid::MermaidState;
 use super::motion::Glides;
 use super::review::ReviewState;
 use super::sequence::SequenceState;
@@ -210,6 +211,8 @@ pub(super) enum Body {
     Erd(ErdState),
     State(MachineState),
     Timeline(TimelineState),
+    /// A block of an answer, the app's own: nothing of it is the agent's.
+    Mermaid(MermaidState),
 }
 
 /// `$e` bound to the kind's edits (`mut`: mutably); charts have none.
@@ -252,7 +255,7 @@ macro_rules! edits {
                 let $e = &s.edits;
                 $then
             }
-            Body::Chart(_) => $chart,
+            Body::Chart(_) | Body::Mermaid(_) => $chart,
         }
     };
     (mut $body:expr, $e:ident => $then:expr, $chart:expr) => {
@@ -293,7 +296,7 @@ macro_rules! edits {
                 let $e = &mut s.edits;
                 $then
             }
-            Body::Chart(_) => $chart,
+            Body::Chart(_) | Body::Mermaid(_) => $chart,
         }
     };
 }
@@ -334,6 +337,7 @@ impl Body {
             Body::Erd(s) => s.rebase(erd::Erd::parse(spec)?),
             Body::State(s) => s.rebase(states::Machine::parse(spec)?),
             Body::Timeline(s) => s.rebase(timeline::Timeline::parse(spec)?),
+            Body::Mermaid(_) => {}
         }
         Ok(())
     }
@@ -341,7 +345,7 @@ impl Body {
     /// Whether its unsent edits outlive the app. A form's don't: its answers
     /// may be private, and its fields hold their own text.
     fn keeps_edits(&self) -> bool {
-        self.live().is_none() && !matches!(self, Body::Form(_) | Body::Chart(_))
+        self.live().is_none() && !matches!(self, Body::Form(_) | Body::Chart(_) | Body::Mermaid(_))
     }
 
     /// See [`PanelView::restore`].
@@ -379,7 +383,7 @@ impl Body {
             Body::Erd(s) => put(&mut s.edits, erd::Erd::parse, entry),
             Body::State(s) => put(&mut s.edits, states::Machine::parse, entry),
             Body::Timeline(s) => put(&mut s.edits, timeline::Timeline::parse, entry),
-            Body::Form(_) | Body::Chart(_) => kept.clone(),
+            Body::Form(_) | Body::Chart(_) | Body::Mermaid(_) => kept.clone(),
         }
     }
 
@@ -400,6 +404,7 @@ impl Body {
             Body::Timeline(s) => {
                 timeline::Timeline::parse(spec).is_ok_and(|t| &t == s.edits.base())
             }
+            Body::Mermaid(_) => true,
         }
     }
 
@@ -416,6 +421,7 @@ impl Body {
             Body::Erd(s) => s.edits.base().to_value(),
             Body::State(s) => s.edits.base().to_value(),
             Body::Timeline(s) => s.edits.base().to_value(),
+            Body::Mermaid(_) => Value::Null,
         }
     }
 
@@ -490,6 +496,7 @@ impl Body {
             Body::Erd(s) => s.edits.working().to_value(),
             Body::State(s) => s.edits.working().to_value(),
             Body::Timeline(s) => s.edits.working().to_value(),
+            Body::Mermaid(s) => s.spec(),
         }
     }
 
@@ -536,6 +543,7 @@ impl Body {
             Body::Erd(s) => erd::counts(s.edits.working(), &read),
             Body::State(s) => states::counts(s.edits.working(), &read),
             Body::Timeline(s) => timeline::counts(s.edits.working(), &read),
+            Body::Mermaid(_) => String::new(),
         }
     }
 
@@ -555,6 +563,7 @@ impl Body {
             Body::Erd(_) => language::text(cx, "genui.panel.hint.erd"),
             Body::State(_) => language::text(cx, "genui.panel.hint.state"),
             Body::Timeline(_) => language::text(cx, "genui.panel.hint.timeline"),
+            Body::Mermaid(_) => language::text(cx, "genui.panel.hint.mermaid"),
         }
     }
 
@@ -567,9 +576,11 @@ impl Body {
             Body::Kanban(s) => s.height(),
             Body::Chart(_) => 300.,
             Body::Review(s) => s.height(),
-            Body::Sequence(_) | Body::Erd(_) | Body::State(_) | Body::Timeline(_) => {
-                super::canvas::CANVAS_HEIGHT
-            }
+            Body::Sequence(_)
+            | Body::Erd(_)
+            | Body::State(_)
+            | Body::Timeline(_)
+            | Body::Mermaid(_) => super::canvas::CANVAS_HEIGHT,
         }
     }
 }
@@ -981,6 +992,7 @@ impl PanelView {
             Some(Body::Erd(_)) => self.erd_key(keystroke, window, cx),
             Some(Body::State(_)) => self.state_key(keystroke, window, cx),
             Some(Body::Timeline(_)) => self.timeline_key(keystroke, window, cx),
+            Some(Body::Mermaid(_)) => self.mermaid_key(keystroke, window, cx),
             _ => false,
         };
         if handled {
@@ -1010,6 +1022,7 @@ impl PanelView {
                 .tooltip(tip)
         };
         let locked = self.locked();
+        let mermaid = matches!(self.body, Some(Body::Mermaid(_)));
         let editable = !locked && !matches!(self.body, Some(Body::Chart(_)) | None);
         let add = match &self.body {
             Some(Body::Checklist(_)) if !locked => Some(language::text(cx, "genui.panel.add_item")),
@@ -1064,7 +1077,11 @@ impl PanelView {
                         self.title.clone()
                     }),
             )
-            .child(ui::chip(format!("v{}", self.version), ui::info()).flex_shrink_0())
+            // A diagram of an answer has only this one.
+            .children(
+                (!mermaid)
+                    .then(|| ui::chip(format!("v{}", self.version), ui::info()).flex_shrink_0()),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1140,7 +1157,7 @@ impl PanelView {
                             && matches!(self.body, Some(Body::Kanban(_))),
                         |d| d.child(super::share::pin(&self.env, cx)),
                     )
-                    .when(!self.read_only, |d| {
+                    .when(!self.read_only || mermaid, |d| {
                         d.child(super::share::tools(
                             &self.env,
                             &self.kind,
@@ -1196,6 +1213,7 @@ impl PanelView {
             Some(Body::Erd(_)) => self.render_erd(window, cx),
             Some(Body::State(_)) => self.render_states(window, cx),
             Some(Body::Timeline(_)) => self.render_timeline(window, cx),
+            Some(Body::Mermaid(_)) => self.render_mermaid(window, cx),
             None => div().into_any_element(),
         }
     }

@@ -15,6 +15,7 @@ use crate::features::genui::SurfacePane;
 use crate::features::session::SessionView;
 use crate::shared::pane::{PaneDirection, PaneKind, PaneTree, SplitAxis};
 
+mod mermaid;
 mod one_agent;
 
 const PANE: &str = "genui-pane";

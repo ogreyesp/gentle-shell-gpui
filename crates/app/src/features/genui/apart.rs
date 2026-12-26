@@ -14,7 +14,7 @@ use gpui_kit::*;
 use super::form::TextField;
 use super::pane::{Left, SurfacePane, SurfacePaneEvent};
 use super::panel::Body;
-use super::{DiagramView, GenUi, PanelView, Surface, TODO_BOARD, TODO_SURFACE};
+use super::{DiagramView, GenUi, MERMAID, PanelView, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::features::workspace::{self, ClosePane, CloseTab};
 use crate::shared::{themes, ui};
 
@@ -356,6 +356,7 @@ impl GenUi {
         if expanded && !pinned && self.expanded.is_none() {
             self.set_expanded(Some(id.to_string()), cx);
         }
+        self.drop_returned(id);
     }
 
     /// Close the window or the pane of `id`: the surface is gone.
@@ -379,10 +380,11 @@ impl GenUi {
         self.settle_back(id, cx);
     }
 
-    fn settle_back(&self, id: &str, cx: &mut App) {
+    fn settle_back(&mut self, id: &str, cx: &mut App) {
         if let Some(surface) = self.surface(id) {
             surface.set_apart(false, false, cx);
         }
+        self.drop_returned(id);
     }
 
     /// Every surface away leaves with its conversation: the session's tab is
@@ -423,7 +425,10 @@ impl GenUi {
         let page = matches!(self.surface(&id), Some(Surface::Html(_)));
         if self.bring_forward(&id, cx) || page || self.ended.contains(&id) {
             pane.update(cx, |pane, cx| pane.gone(cx));
-        } else if !self.older && !self.take_to_pane(&id, pane, left, cx) {
+        // An answer says the same in an older page: no later one changes it.
+        } else if (!self.older || id.starts_with(MERMAID))
+            && !self.take_to_pane(&id, pane, left, cx)
+        {
             pane.update(cx, |pane, cx| pane.missing(cx));
         }
     }

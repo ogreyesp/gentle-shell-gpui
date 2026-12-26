@@ -105,7 +105,7 @@ fn edit(body: &mut Body) -> Option<Result<(), String>> {
         Body::Form(s) => s.edits.edit(&form::Change::Submit {
             values: [(id("name"), json!("Ana"))].into_iter().collect(),
         }),
-        Body::Chart(_) => return None,
+        Body::Chart(_) | Body::Mermaid(_) => return None,
     })
 }
 

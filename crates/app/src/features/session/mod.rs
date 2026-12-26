@@ -1081,6 +1081,31 @@ impl SessionView {
         self.handle_batch([], window, cx);
     }
 
+    /// The agent answers with `text`.
+    #[cfg(test)]
+    pub(crate) fn answer(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.transcript
+            .items
+            .push(gentle_core::transcript::Item::Assistant {
+                blocks: vec![gentle_core::transcript::Block::Text(text.into())],
+                streaming: false,
+                error: None,
+            });
+        self.transcript.touch_all();
+        self.sync_view(cx);
+        cx.notify();
+    }
+
+    /// What is loaded of the conversation is the answer `text`.
+    #[cfg(test)]
+    pub(crate) fn load_answer(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.transcript.load_messages(&[serde_json::json!({
+            "role": "assistant", "stopReason": "stop",
+            "content": [{"type": "text", "text": text}]})]);
+        self.sync_view(cx);
+        cx.notify();
+    }
+
     /// The agent plans `titles`, all pending.
     #[cfg(test)]
     pub(crate) fn plan_tasks(&mut self, titles: &[&str], cx: &mut Context<Self>) {

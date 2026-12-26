@@ -20,10 +20,10 @@ use crate::shared::{themes, ui};
 
 /// Stands in for the conversation: shows one surface and keeps what it asks for.
 pub(super) struct Host {
-    view: Entity<PanelView>,
+    pub(super) view: Entity<PanelView>,
     /// The room the surface gets.
-    size: Size<Pixels>,
-    seen: Vec<Seen>,
+    pub(super) size: Size<Pixels>,
+    pub(super) seen: Vec<Seen>,
     _subscription: Subscription,
 }
 
@@ -44,11 +44,6 @@ pub(super) fn open<'a>(
     kind: &str,
     spec: Value,
 ) -> (Entity<Host>, &'a mut VisualTestContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        // Deterministic frames: no tweens or glides.
-        cx.set_reduce_motion(true);
-    });
     let snapshot = Snapshot {
         id: format!("ui-{kind}"),
         version: 1,
@@ -57,8 +52,21 @@ pub(super) fn open<'a>(
         spec,
         closed: false,
     };
+    host(cx, |cx| PanelView::new(&snapshot, cx))
+}
+
+/// The view `make` gives, in a window.
+pub(super) fn host(
+    cx: &mut TestAppContext,
+    make: impl FnOnce(&mut Context<PanelView>) -> PanelView,
+) -> (Entity<Host>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        // Deterministic frames: no tweens or glides.
+        cx.set_reduce_motion(true);
+    });
     let (host, cx) = cx.add_window_view(|_, cx| {
-        let view = cx.new(|cx| PanelView::new(&snapshot, cx));
+        let view = cx.new(make);
         let subscription = cx.subscribe(&view, |host: &mut Host, _, event: &DiagramEvent, _| {
             host.seen.push(Seen::from(event))
         });

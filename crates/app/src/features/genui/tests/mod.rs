@@ -11,6 +11,7 @@ mod canvas;
 mod diagram;
 mod footer;
 mod links;
+mod mermaid;
 mod mode;
 mod panels;
 mod todo_board;

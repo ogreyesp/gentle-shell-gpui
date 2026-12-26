@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, v_flex};
 use gpui_kit::*;
 
-use super::{Surface, TODO_BOARD, TODO_SURFACE};
+use super::{MERMAID, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -32,7 +32,8 @@ pub type Left = Rc<dyn Fn(&mut App)>;
 /// Whether `id` can be a surface's: the agent's (a slug), or one of the app's
 /// own that has a pane.
 pub fn is_surface_id(id: &str) -> bool {
-    !id.is_empty() && (!id.contains(':') || [TODO_SURFACE, TODO_BOARD].contains(&id))
+    let own = [TODO_SURFACE, TODO_BOARD].contains(&id) || id.starts_with(MERMAID);
+    !id.is_empty() && (!id.contains(':') || own)
 }
 
 enum Shown {

@@ -89,7 +89,7 @@ impl Follow {
 /// The block index the Activity thread's answers take in the session's
 /// Markdown caches (segment plans, open code cards), whose keys are the
 /// transcript's `(item, block)` otherwise: no transcript block reaches it.
-const THREAD_BLOCK: usize = usize::MAX;
+pub(super) const THREAD_BLOCK: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentsTab {

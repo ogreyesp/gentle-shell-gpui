@@ -134,6 +134,15 @@ fn palette() -> Palette {
 
 /// The export's bytes: text, or a PNG drawn from the SVG at 2×.
 fn bytes(source: &Source, format: Format, palette: &Palette) -> Result<Vec<u8>, String> {
+    // A diagram of an answer is its source and what was drawn from it.
+    if source.kind == "mermaid" {
+        let part = match format {
+            Format::Svg => "svg",
+            _ => "source",
+        };
+        let text = source.spec[part].as_str();
+        return Ok(text.ok_or("the diagram isn't drawn")?.into());
+    }
     let text = export::render(&source.kind, &source.title, &source.spec, format, palette)?;
     if format != Format::Png {
         return Ok(text.into_bytes());
@@ -266,6 +275,14 @@ fn save_template<V>(source: &Source, cx: &mut Context<V>) -> Result<String, Stri
     ))
 }
 
+/// The formats the Export menu offers for `kind`.
+pub fn formats(kind: &str) -> &'static [Format] {
+    match kind {
+        "mermaid" => &[Format::Mermaid, Format::Svg],
+        _ => export::formats(kind),
+    }
+}
+
 /// The toolbar's pin button for view `V`.
 pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> ActionButton {
     let pinned = env.pinned;
@@ -288,19 +305,38 @@ pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Act
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Pin(!pinned))))
 }
 
+/// A toolbar's button.
+fn tool(id: &'static str, icon: IconName, tip: &'static str, cx: &App) -> ActionButton {
+    ActionButton::new(id)
+        .debug_selector(move || id.into())
+        .ghost()
+        .xsmall()
+        .text_color(ui::muted())
+        .icon(Icon::new(icon))
+        .tooltip(language::text(cx, tip))
+}
+
+/// The tools that take a diagram of an answer to a window of its own and to
+/// a pane, named as those of a surface.
+pub fn diagram_places(cx: &App) -> [(DiagramEvent, ActionButton); 2] {
+    [WINDOW, PANE].map(|(id, icon, tip, event)| (event(), tool(id, icon, tip, cx)))
+}
+
+/// Id, icon, tooltip, and what it asks for.
+type Place = (&'static str, IconName, &'static str, fn() -> DiagramEvent);
+const WINDOW: Place = (
+    "genui-window",
+    IconName::PictureInPicture2,
+    "genui.share.window",
+    || DiagramEvent::Apart(true),
+);
+const PANE: Place = ("genui-pane", IconName::Columns2, "genui.share.pane", || {
+    DiagramEvent::Pane
+});
+
 /// The toolbar's buttons that take view `V` to a window of its own and to a
 /// pane, without the one it is in, which has the one that brings it back.
 pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Vec<ActionButton> {
-    type Place = (&'static str, IconName, &'static str, fn() -> DiagramEvent);
-    let window: Place = (
-        "genui-window",
-        IconName::PictureInPicture2,
-        "genui.share.window",
-        || DiagramEvent::Apart(true),
-    );
-    let pane: Place = ("genui-pane", IconName::Columns2, "genui.share.pane", || {
-        DiagramEvent::Pane
-    });
     let back: Place = (
         "genui-window-back",
         IconName::Minimize2,
@@ -308,18 +344,12 @@ pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> 
         || DiagramEvent::Apart(false),
     );
     let shown = match (env.apart, env.pane) {
-        (false, _) => [window, pane],
-        (true, true) => [window, back],
-        (true, false) => [pane, back],
+        (false, _) => [WINDOW, PANE],
+        (true, true) => [WINDOW, back],
+        (true, false) => [PANE, back],
     };
     let button = |(id, icon, tip, event): Place| {
-        ActionButton::new(id)
-            .debug_selector(move || id.into())
-            .ghost()
-            .xsmall()
-            .text_color(ui::muted())
-            .icon(Icon::new(icon))
-            .tooltip(language::text(cx, tip))
+        tool(id, icon, tip, cx)
             // A field being typed in keeps the keyboard: it goes along.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
@@ -329,7 +359,8 @@ pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> 
 
 /// The toolbar's pin button (not away from the conversation) and Export menu
 /// for view `V`; `source` reads what the view shows when a menu entry is
-/// picked.
+/// picked. A diagram of an answer, only seen away from it, has a button for
+/// its source, and is nobody's template.
 pub fn tools<V: EventEmitter<DiagramEvent>>(
     env: &Env,
     kind: &str,
@@ -337,8 +368,9 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
     let weak = cx.entity().downgrade();
-    let formats = export::formats(kind);
+    let formats = formats(kind);
     let has_docs = export::docs_format(kind).is_some();
+    let of_answer = kind == "mermaid";
     let export_tip = language::text(cx, "genui.share.export");
     let copy_label = language::text(cx, "genui.share.copy");
     let save_label = language::text(cx, "genui.share.save");
@@ -359,6 +391,17 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
         .flex_shrink_0()
         .gap_0p5()
         .children((!env.apart).then(|| pin(env, cx)))
+        .children(of_answer.then(|| {
+            tool(
+                "genui-copy-source",
+                IconName::Copy,
+                "genui.mermaid.copy",
+                cx,
+            )
+            .on_click(cx.listener(move |view, _, _, cx| {
+                run(Action::Copy(Format::Mermaid), source(view), cx)
+            }))
+        }))
         .child(
             ActionButton::new("genui-export")
                 .debug_selector(|| "genui-export".into())
@@ -412,6 +455,9 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
                     } else {
                         menu
                     };
+                    if of_answer {
+                        return menu;
+                    }
                     menu.separator().item(item(
                         template_label.clone(),
                         Some(IconName::LayoutTemplate),
