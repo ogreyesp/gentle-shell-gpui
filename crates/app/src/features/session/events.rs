@@ -63,20 +63,36 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut restarted = false;
         for incoming in batch {
             self.handle(incoming, window, cx);
-            if self.backend.restart_pending
-                && !self.awaiting_workspace_snapshot
-                && !self.transcript.running
-                && self.extension.dialogs.is_empty()
-            {
+            restarted = self.restart_if_due(window, cx);
+            if restarted {
                 // The rest of the batch belongs to the backend being replaced.
-                self.restart_backend(window, cx);
                 break;
             }
         }
         self.sync_view(cx);
+        if !restarted {
+            // A prompt sent counts as answered only now.
+            self.restart_if_due(window, cx);
+        }
         self.sync_chrome(cx);
+    }
+
+    /// Restart the backend when a change waits for it and nothing is under
+    /// way: a turn, a prompt just sent or a dialog. Whether it did.
+    pub(super) fn restart_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let due = self.backend.restart_pending
+            && !self.awaiting_workspace_snapshot
+            && !self.busy()
+            && self.extension.dialogs.is_empty();
+        if due {
+            // Should this start fail, the next one still owes it.
+            self.needs_new_agent();
+            self.restart_backend(window, cx);
+        }
+        due
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {

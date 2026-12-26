@@ -940,6 +940,12 @@ impl SessionView {
             self.live.stamp = Some(stamp);
             cx.notify();
         }
+        // No event follows a command that starts no turn.
+        if had_pending && self.live.pending.is_none() && self.backend.is_ready() {
+            self.in_window(cx, |this, window, cx| {
+                this.restart_if_due(window, cx);
+            });
+        }
         if !live {
             self.live.ticking = false;
         }
