@@ -571,7 +571,7 @@ impl TranscriptList {
         if now.duration_since(born) < APPEAR_WINDOW {
             ui::appear(id, element).into_any_element()
         } else {
-            element.into_any_element()
+            element.id(id).into_any_element()
         }
     }
 }

@@ -953,7 +953,7 @@ impl SessionView {
     }
 
     /// Take `surface` to a pane beside this tab's, or show the one it is in.
-    fn open_surface_pane(
+    pub(super) fn open_surface_pane(
         &mut self,
         surface: &Surface,
         window: &mut Window,
@@ -982,7 +982,11 @@ impl SessionView {
         if self.transcript.items.is_empty() {
             return;
         }
-        let left = self.pane_left(pane.read(cx).id().to_string(), pane, cx);
+        let id = pane.read(cx).id().to_string();
+        if let Some(source) = self.diagram_source(&id) {
+            self.genui.open_mermaid(&id, &source, cx);
+        }
+        let left = self.pane_left(id, pane, cx);
         self.genui.fill_pane(pane, left, cx);
         self.watch_surfaces(cx);
         cx.notify();
@@ -1002,7 +1006,7 @@ impl SessionView {
 
     /// Take the surface `id` to a window of its own, or bring forward the
     /// one it is in.
-    fn open_surface_window(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn open_surface_window(&mut self, id: String, cx: &mut Context<Self>) {
         if !self.genui.in_pane(&id) && self.genui.bring_forward(&id, cx) {
             return;
         }

@@ -27,6 +27,8 @@ use crate::shared::{backdrop, language, ui};
 /// The canvas' height in the conversation card (px at 100 %): with the
 /// header and footer, the diagram card's 460.
 pub(super) const CANVAS_HEIGHT: f32 = 384.;
+/// The smallest zoom of a picture ([`Canvas::picture`]).
+const PICTURE_ZOOM: f32 = 0.05;
 const MINIMAP_W: f32 = 168.;
 const MINIMAP_H: f32 = 108.;
 /// A press that moves less than this (px) is a click, not a drag.
@@ -52,6 +54,8 @@ pub(super) struct Canvas {
     minimap_drag: bool,
     /// A rename in progress.
     pub edit: Option<CanvasEdit>,
+    /// The smallest zoom, and the smallest of the automatic fit.
+    least: (f32, f32),
 }
 
 /// A text field over the canvas: `target` says what it renames (the kind
@@ -77,6 +81,15 @@ impl Canvas {
             panning: None,
             minimap_drag: false,
             edit: None,
+            least: (MIN_ZOOM, READABLE_ZOOM),
+        }
+    }
+
+    /// One for a picture, which is seen whole at first however big it is.
+    pub fn picture() -> Self {
+        Self {
+            least: (PICTURE_ZOOM, PICTURE_ZOOM),
+            ..Self::new()
         }
     }
 
@@ -163,7 +176,7 @@ impl Canvas {
         if refit
             && size.width > px(1.)
             && size.height > px(1.)
-            && let Some((pan, zoom)) = self.fit_target(READABLE_ZOOM, rem)
+            && let Some((pan, zoom)) = self.fit_target(self.least.1, rem)
         {
             (self.pan, self.zoom) = (pan, zoom);
             self.fitted_for = Some(size);
@@ -185,7 +198,7 @@ impl Canvas {
     }
 
     pub fn fit_animated(&mut self, rem: Pixels, cx: &App) {
-        if let Some(target) = self.fit_target(MIN_ZOOM, rem) {
+        if let Some(target) = self.fit_target(self.least.0, rem) {
             self.touched = false;
             self.fitted_for = Some(self.bounds.get().size);
             self.ease_to(target, cx);
@@ -206,7 +219,7 @@ impl Canvas {
             (anchor.x - pan.x) / (zoom * unit),
             (anchor.y - pan.y) / (zoom * unit),
         );
-        let zoom = (zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let zoom = (zoom * factor).clamp(self.least.0, MAX_ZOOM);
         let s = zoom * unit;
         self.touched = true;
         self.ease_to(
@@ -219,7 +232,7 @@ impl Canvas {
     fn zoom_at(&mut self, factor: f32, position: Point<Pixels>, rem: Pixels) {
         self.tween = None;
         let before = self.to_world(position, rem);
-        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = (self.zoom * factor).clamp(self.least.0, MAX_ZOOM);
         let s = self.scale(rem);
         let local = position - self.bounds.get().origin;
         self.pan = point(
@@ -496,6 +509,7 @@ impl PanelView {
             Some(Body::Erd(s)) => Some(&s.canvas),
             Some(Body::State(s)) => Some(&s.canvas),
             Some(Body::Timeline(s)) => Some(&s.canvas),
+            Some(Body::Mermaid(s)) => Some(&s.canvas),
             _ => None,
         }
     }
@@ -506,6 +520,7 @@ impl PanelView {
             Some(Body::Erd(s)) => Some(&mut s.canvas),
             Some(Body::State(s)) => Some(&mut s.canvas),
             Some(Body::Timeline(s)) => Some(&mut s.canvas),
+            Some(Body::Mermaid(s)) => Some(&mut s.canvas),
             _ => None,
         }
     }
@@ -557,6 +572,7 @@ impl PanelView {
         let panning = c.panning.is_some_and(|(_, _, moved)| moved);
         let mut body = div()
             .id("genui-canvas")
+            .debug_selector(|| "genui-canvas".into())
             .relative()
             .flex_1()
             .min_h_0()

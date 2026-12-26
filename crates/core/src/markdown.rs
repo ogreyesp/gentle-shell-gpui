@@ -58,6 +58,79 @@ pub fn mermaid_blocks(text: &str) -> Vec<MermaidBlock> {
     blocks
 }
 
+/// What names each of `blocks`, those of `text`, for as long as its source
+/// stays the same: a hash of it and its number among the equal ones. It is
+/// saved, so it never changes from a build to another.
+pub fn mermaid_keys(text: &str, blocks: &[MermaidBlock]) -> Vec<String> {
+    // FNV-1a: the standard library's hasher may change with the compiler.
+    let hash = |source: &str| {
+        source
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            })
+    };
+    let sources: Vec<&str> = blocks.iter().map(|b| &text[b.source.clone()]).collect();
+    let nth = |ix: usize| {
+        let equal = sources[..=ix].iter().filter(|s| **s == sources[ix]);
+        equal.count()
+    };
+    (0..sources.len())
+        .map(|ix| format!("{:016x}:{}", hash(sources[ix]), nth(ix)))
+        .collect()
+}
+
+/// What a diagram's `source` says it is: the interface text that names its
+/// kind, and its own title when it has one.
+pub fn mermaid_title(source: &str) -> (&'static str, Option<&str>) {
+    let (mut body, mut title) = (source.trim_start(), None);
+    if let Some((front, rest)) = body
+        .strip_prefix("---")
+        .and_then(|rest| rest.split_once("\n---"))
+    {
+        title = front.lines().find_map(|line| line.strip_prefix("title:"));
+        body = rest.trim_start();
+    }
+    // Directives (`%%{…}%%`, which can take several lines) and comments.
+    while let Some(rest) = body.strip_prefix("%%") {
+        let end = if rest.starts_with('{') {
+            rest.find("}%%").map(|at| at + 3)
+        } else {
+            rest.find('\n')
+        };
+        body = rest[end.unwrap_or(rest.len())..].trim_start();
+    }
+    let mut word = body.split(|c: char| c.is_whitespace() || c == ':' || c == ';');
+    // `titled`: a line of it can be its title, not one more element.
+    let (kind, titled) = match word.next().unwrap_or_default() {
+        "flowchart" | "flowchart-elk" | "graph" => ("genui.mermaid.flowchart", false),
+        "classDiagram" | "classDiagram-v2" => ("genui.mermaid.class", false),
+        "stateDiagram" | "stateDiagram-v2" => ("genui.panel.title.state", false),
+        "erDiagram" => ("genui.panel.title.erd", false),
+        "mindmap" => ("genui.mermaid.mindmap", false),
+        "gitGraph" => ("genui.mermaid.git", false),
+        "sequenceDiagram" => ("genui.panel.title.sequence", true),
+        "gantt" => ("genui.mermaid.gantt", true),
+        "pie" => ("genui.mermaid.pie", true),
+        "journey" => ("genui.mermaid.journey", true),
+        "timeline" => ("genui.panel.title.timeline", true),
+        _ => ("genui.mermaid.other", true),
+    };
+    let own = || {
+        body.lines().filter(|_| titled).find_map(|line| {
+            let line = line.trim().trim_start_matches("pie").trim_start();
+            let rest = line.trim_start_matches("showData").trim_start();
+            let rest = rest.strip_prefix("title")?;
+            rest.starts_with([' ', '\t', ':'])
+                .then(|| rest.trim_start_matches([' ', '\t', ':']))
+        })
+    };
+    let title = title
+        .or_else(own)
+        .map(|t| t.trim().trim_matches(['"', '\'']));
+    (kind, title.filter(|title| !title.is_empty()))
+}
+
 /// `(offset, line)` with each line's ending included.
 fn line_spans(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut at = 0;
@@ -136,6 +209,64 @@ mod tests {
             sources("```mermaid\ngraph\n``` x\n```\n"),
             vec!["graph\n``` x\n"]
         );
+    }
+
+    #[test]
+    fn a_block_is_named_by_its_source_and_its_place_among_the_equal_ones() {
+        let keys = |text: &str| mermaid_keys(text, &mermaid_blocks(text));
+        let (one, two) = ("```mermaid\npie\n```\n", "```mermaid\ngraph TD\n```\n");
+        // Saved in `workspaces.json`: another value here loses open panes.
+        assert_eq!(keys(one), ["bf200d0dc524e0ed:1"]);
+        let [a, b] = [one, two].map(|text| keys(text).remove(0));
+        assert_ne!(a, b);
+        let text = format!("Before.\n\n{one}and\n{two}then\n{two}{one}~~~\n");
+        let second = |key: &str| key.replace(":1", ":2");
+        assert_eq!(keys(&text), [a.clone(), b.clone(), second(&b), second(&a)]);
+    }
+
+    #[test]
+    fn a_diagram_says_its_kind_and_its_title() {
+        for (source, kind, title) in [
+            ("flowchart LR\n  a --> b\n", "genui.mermaid.flowchart", None),
+            (
+                "\n%% a note\ngraph TD;\n  title --> b",
+                "genui.mermaid.flowchart",
+                None,
+            ),
+            (
+                "---\ntitle: \"Checkout\"\nconfig:\n  title: no\n---\nflowchart LR\n",
+                "genui.mermaid.flowchart",
+                Some("Checkout"),
+            ),
+            (
+                "%%{init: {\n 'theme': 'dark'}}%%\nsequenceDiagram\n  title: Sign in\n",
+                "genui.panel.title.sequence",
+                Some("Sign in"),
+            ),
+            (
+                "pie showData title Pets we have\n \"Dogs\": 3",
+                "genui.mermaid.pie",
+                Some("Pets we have"),
+            ),
+            (
+                "gantt\r\n    title Launch\r\n",
+                "genui.mermaid.gantt",
+                Some("Launch"),
+            ),
+            ("stateDiagram-v2\n", "genui.panel.title.state", None),
+            ("erDiagram\n", "genui.panel.title.erd", None),
+            ("classDiagram\n", "genui.mermaid.class", None),
+            ("gitGraph:\n commit", "genui.mermaid.git", None),
+            (
+                "C4Context\n title The bank\n",
+                "genui.mermaid.other",
+                Some("The bank"),
+            ),
+            ("---\ntitle:\n---\n", "genui.mermaid.other", None),
+            ("", "genui.mermaid.other", None),
+        ] {
+            assert_eq!(mermaid_title(source), (kind, title), "{source}");
+        }
     }
 
     #[test]

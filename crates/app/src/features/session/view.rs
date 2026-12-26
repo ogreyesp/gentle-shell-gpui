@@ -32,6 +32,7 @@ use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, a
 mod activity;
 mod cards;
 mod composer;
+mod diagrams;
 mod dialogs;
 mod editor_keys;
 mod effort;
@@ -183,6 +184,25 @@ pub(super) fn ensure_markdown_block(
 /// skip [`shown_markdown`]'s copy.
 fn has_mermaid(text: &str) -> bool {
     text.contains("```mermaid") || text.contains("~~~mermaid")
+}
+
+/// The blocks of `item` that show as Markdown.
+fn markdown_texts(item: &Item) -> Vec<(usize, std::borrow::Cow<'_, str>)> {
+    match item {
+        Item::Assistant { blocks, .. } => blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, block)| match block {
+                Block::Text(text) => Some((ix, text.as_str().into())),
+                _ => None,
+            })
+            .collect(),
+        // Helpers answer in Markdown, like the assistant.
+        Item::Custom { kind, text, .. } if markdown_custom(kind) => {
+            vec![(0, custom_markdown(kind, text))]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// What the renderer needs to know from the app, read once per sync.
@@ -420,22 +440,7 @@ impl SessionView {
         let mut jobs = Vec::new();
         let items = self.transcript.items.get(from..).unwrap_or_default();
         for (item_ix, item) in (from..).zip(items) {
-            let texts: Vec<(usize, std::borrow::Cow<str>)> = match item {
-                Item::Assistant { blocks, .. } => blocks
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(ix, block)| match block {
-                        Block::Text(text) => Some((ix, text.as_str().into())),
-                        _ => None,
-                    })
-                    .collect(),
-                // Helpers answer in Markdown, like the assistant.
-                Item::Custom { kind, text, .. } if markdown_custom(kind) => {
-                    vec![(0, custom_markdown(kind, text))]
-                }
-                _ => continue,
-            };
-            for (block_ix, text) in texts {
+            for (block_ix, text) in markdown_texts(item) {
                 if !self.markdown.contains_key(&(item_ix, block_ix)) {
                     continue;
                 }
@@ -523,9 +528,9 @@ impl SessionView {
     ) -> ContextMenu<Stateful<Div>> {
         let diagrams = self.diagrams.clone();
         let blocks = if has_mermaid(text) {
-            gentle_core::markdown::mermaid_blocks(text).len()
+            gentle_core::markdown::mermaid_blocks(text)
         } else {
-            0
+            Vec::new()
         };
         // Mermaid's displayed text can differ from its source. Keep the whole
         // native view in that case rather than applying source offsets to it.
@@ -772,7 +777,8 @@ impl SessionView {
         column
             .id(id.clone())
             .debug_selector(|| format!("answer-{}-{}", segment_key.0, segment_key.1))
-            .children(crate::features::files::mermaid_banner(blocks, id, cx))
+            .children(self.diagram_rows(text, &blocks, segment_key.1, cx))
+            .children(crate::features::files::mermaid_banner(blocks.len(), id, cx))
             .context_menu(move |menu, window, cx| {
                 let text = gpui_kit::base::TextSelection::selected_text(window, cx);
                 let text = text.trim();

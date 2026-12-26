@@ -46,6 +46,38 @@ pub struct RendererState {
 
 impl Global for RendererState {}
 
+impl RendererState {
+    /// What a diagram the renderer refused with `error` says.
+    pub fn refusal(error: &str) -> String {
+        format!("Mermaid couldn't draw this diagram: {error}")
+    }
+
+    /// The fonts a drawn diagram names, for who rasterizes it.
+    pub fn fonts() -> Arc<fontdb::Database> {
+        FONTS.clone()
+    }
+}
+
+/// Stands for merman's CLI in tests, on any system: see [`draw`].
+#[cfg(test)]
+const TEST_CLI: &str = "test-renderer";
+
+#[cfg(test)]
+impl RendererState {
+    /// Diagrams are drawn from now on: 400 × 200 px, or refused when the
+    /// source says `broken`.
+    pub fn use_for_test(cx: &mut App) {
+        Self::set_for_test(Renderer::Ready(TEST_CLI.into()), cx);
+    }
+
+    pub fn set_for_test(renderer: Renderer, cx: &mut App) {
+        cx.set_global(Self {
+            renderer,
+            _install: Task::ready(()),
+        });
+    }
+}
+
 pub(super) fn init(cx: &mut App) {
     let renderer =
         crate::features::setup::diagram_renderer().map_or(Renderer::Missing, Renderer::Ready);
@@ -188,6 +220,18 @@ pub struct Job {
     cli: PathBuf,
 }
 
+impl Job {
+    /// One drawn on its own, kept by who asks for it.
+    pub fn new(source: &str, dark: bool, cli: PathBuf) -> Self {
+        Self {
+            key: key(source, dark),
+            source: source.to_string(),
+            dark,
+            cli,
+        }
+    }
+}
+
 /// What [`Diagrams::prepare`] gives the preview.
 pub struct Prepared {
     /// The document as shown.
@@ -230,20 +274,13 @@ impl Diagrams {
                 }
                 Some(Drawing::Failed(error)) => {
                     out.push_str(&text[block.range.clone()]);
-                    out.push_str(&format!(
-                        "\n> Mermaid couldn't draw this diagram: {error}\n"
-                    ));
+                    out.push_str(&format!("\n> {}\n", RendererState::refusal(error)));
                 }
                 Some(Drawing::Pending) => out.push_str(&text[block.range.clone()]),
                 None => {
                     out.push_str(&text[block.range.clone()]);
                     cache.insert(key, Drawing::Pending);
-                    prepared.jobs.push(Job {
-                        key,
-                        source: source.to_string(),
-                        dark,
-                        cli: cli.clone(),
-                    });
+                    prepared.jobs.push(Job::new(source, dark, cli.clone()));
                 }
             }
             at = block.range.end;
@@ -265,6 +302,11 @@ impl Diagrams {
         self.lock().insert(job.key, drawing);
     }
 
+    /// Whether the diagram of `source` is drawn.
+    pub fn is_drawn(&self, source: &str, dark: bool) -> bool {
+        matches!(self.lock().get(&key(source, dark)), Some(Drawing::Ready(_)))
+    }
+
     /// The image for a `mermaid:<key>` URI, if it is one.
     pub fn image(&self, uri: &SharedUri) -> Option<ImageSource> {
         let key: u64 = uri.strip_prefix(SCHEME)?.parse().ok()?;
@@ -282,12 +324,17 @@ fn key(source: &str, dark: bool) -> u64 {
     hasher.finish()
 }
 
-/// The sans font the renderer measures text with: the one GPUI's SVG
-/// renderer will draw it with, so labels fit their boxes. Found once
-/// (loading the font database takes a moment).
-static FONT: LazyLock<Option<(String, PathBuf)>> = LazyLock::new(|| {
+/// The system's fonts, loaded once (it takes a moment).
+static FONTS: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
+    Arc::new(db)
+});
+
+/// The sans font the renderer measures text with: the one GPUI's SVG
+/// renderer will draw it with, so labels fit their boxes.
+static FONT: LazyLock<Option<(String, PathBuf)>> = LazyLock::new(|| {
+    let db = &FONTS;
     let families = [
         "Arial",
         "Helvetica",
@@ -318,6 +365,17 @@ static FONT: LazyLock<Option<(String, PathBuf)>> = LazyLock::new(|| {
 /// Draw `job` as SVG with the renderer. Tens of milliseconds: call it off
 /// the UI thread.
 pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if job.cli.as_os_str() == TEST_CLI {
+        let fill = if job.dark { "#112233" } else { "#ddeeff" };
+        return match job.source.contains("broken") {
+            true => Err("line 1: broken".into()),
+            false => Ok(format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200"><rect width="400" height="200" fill="{fill}"/></svg>"#
+            )
+            .into_bytes()),
+        };
+    }
     let mut init = vec![format!(
         "\"theme\": \"{}\"",
         if job.dark { "dark" } else { "default" }

@@ -39,6 +39,7 @@ mod html;
 mod kanban;
 mod live;
 mod look;
+mod mermaid;
 pub mod mode;
 mod motion;
 mod paint;
@@ -67,9 +68,11 @@ pub(crate) use extension::write_if_changed;
 pub use html::HtmlView;
 use live::SharedEnv;
 pub use live::todo_records;
+pub use mermaid::{MERMAID, mermaid_title};
 pub use pane::{Left, SurfacePane, SurfacePaneEvent, is_surface_id};
 pub use panel::PanelView;
 use pinned::Place;
+pub use share::diagram_places;
 #[cfg(test)]
 pub use store::StoreDir;
 pub use templates::{TemplatesEvent, TemplatesView};
@@ -326,6 +329,9 @@ pub struct GenUi {
     todo: Option<Surface>,
     /// The same list as a board ("Show as board"), which can be pinned.
     todo_board: Option<Surface>,
+    /// The answers' Mermaid blocks that are open away from them, by id; one
+    /// that comes back is only its picture there.
+    mermaid: HashMap<String, Surface>,
     /// The surfaces in a window of their own or in a pane, drawn nowhere
     /// else.
     apart: HashMap<String, apart::Apart>,
@@ -484,7 +490,7 @@ impl GenUi {
         match id {
             TODO_SURFACE => self.todo.as_ref(),
             TODO_BOARD => self.todo_board.as_ref(),
-            _ => self.surfaces.get(id),
+            _ => self.surfaces.get(id).or_else(|| self.mermaid.get(id)),
         }
     }
 
@@ -560,6 +566,38 @@ impl GenUi {
             let view = cx.new(|cx| PanelView::todo_board(TODO_BOARD, cx));
             self.todo_board = Some(self.own(view, cx));
         }
+    }
+
+    /// The Mermaid block `id` of an answer as a surface, for who takes it to
+    /// its place at once.
+    pub fn open_mermaid(&mut self, id: &str, source: &str, cx: &mut App) -> Surface {
+        if let Some(open) = self.mermaid.get(id) {
+            return open.clone();
+        }
+        // Not joined to the live data: nothing of it changes.
+        let view = cx.new(|cx| PanelView::mermaid(id.to_string(), source, cx));
+        let surface = Surface::Panel(view);
+        self.fresh.push(surface.clone());
+        surface.set_env(self.root.as_deref(), false, cx);
+        self.mermaid.insert(id.to_string(), surface.clone());
+        surface
+    }
+
+    /// `id` left the place it was in: a diagram is only in its answer again.
+    fn drop_returned(&mut self, id: &str) {
+        if self.is_apart(id) {
+            return;
+        }
+        if let Some(surface) = self.mermaid.remove(id) {
+            self.subscriptions.remove(&surface.entity_id());
+        }
+    }
+
+    /// Where the diagram `id` of an answer went, for its row there.
+    pub fn render_away(&self, id: &str, title: &str, cx: &App) -> Option<AnyElement> {
+        let surface = self.mermaid.get(id).filter(|_| self.is_apart(id))?;
+        let row = view::apart_row(surface.clone(), title, self.in_pane(id), cx);
+        Some(row)
     }
 
     /// One of the app's own surfaces, joined to the conversation's live data.
@@ -717,7 +755,7 @@ impl GenUi {
     /// The surface `id`, when a panel draws it.
     #[cfg(test)]
     pub fn panel(&self, id: &str) -> Option<&Entity<PanelView>> {
-        match self.surfaces.get(id)? {
+        match self.surface(id)? {
             Surface::Panel(view) => Some(view),
             _ => None,
         }
