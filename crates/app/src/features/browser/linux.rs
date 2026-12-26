@@ -211,6 +211,12 @@ impl NativeView {
         })
     }
 
+    /// wry only moves a view between GTK containers, and this one is a child
+    /// of an X window: the page starts again there.
+    pub(super) fn move_to(&mut self, _window: &Window) -> Result<(), String> {
+        Err("a page can't change windows on this system".into())
+    }
+
     pub(super) fn place(&mut self, window: &Window, bounds: Bounds<Pixels>, visible: bool) {
         let scale = window.scale_factor();
         if self.placed == Some((bounds, scale.to_bits(), visible)) {

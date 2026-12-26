@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, v_flex};
 use gpui_kit::*;
 
-use super::{MERMAID, Surface, TODO_BOARD, TODO_SURFACE};
+use super::{HtmlView, MERMAID, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -118,6 +118,15 @@ impl SurfacePane {
             Shown::Waiting | Shown::Missing => None,
         };
         surface.unwrap_or_else(|| self.focus.clone())
+    }
+
+    /// The page it shows, for the workspace to say what is over it: its
+    /// native view is drawn above the pane, the cards and the screens.
+    pub fn page(&self) -> Option<&Entity<HtmlView>> {
+        match &self.shown {
+            Shown::Live(Surface::Html(page), _) => Some(page),
+            _ => None,
+        }
     }
 
     fn set(&mut self, shown: Shown, cx: &App) -> Shown {

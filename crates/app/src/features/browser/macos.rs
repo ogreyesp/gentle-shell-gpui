@@ -125,6 +125,27 @@ impl NativeView {
         }
     }
 
+    /// Take the page to `window` as it runs, hidden until it is placed there.
+    /// Not while WebKit has it in full screen: its placeholder would stay.
+    pub(super) fn move_to(&mut self, window: &Window) -> Result<(), String> {
+        let host = host(window)?.0;
+        if self.in_full_screen() {
+            return Err("the page is in full screen".into());
+        }
+        self.conceal();
+        // It gives the keyboard back to the view left here.
+        self._leader = None;
+        self.host = host;
+        use wry::WebViewExtMacOS as _;
+        // SAFETY: on the main thread, with `window` open. AppKit takes the
+        // page out of the view it was in.
+        unsafe {
+            let host: &objc2_app_kit::NSView = host.cast().as_ref();
+            host.addSubview(&self.webview.webview());
+        }
+        Ok(())
+    }
+
     pub(super) fn place(&mut self, _window: &Window, bounds: Bounds<Pixels>, visible: bool) {
         // In full screen the page fills WebKit's window: sizing it here would
         // shrink it there. A call that hides it takes it out, as `conceal`

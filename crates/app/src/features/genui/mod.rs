@@ -167,13 +167,14 @@ impl Surface {
         match self {
             Self::Diagram(view) => Some(view.read(cx).focus.clone()),
             Self::Panel(view) => Some(view.read(cx).focus.clone()),
-            Self::Html(_) => None,
+            Self::Html(view) => Some(view.read(cx).focus.clone()),
         }
     }
 
     /// The surface moves to a window of its own (or a `pane`), or back
     /// (`false`): there it has the room of the expanded view. A field open
-    /// in it moves too: the view builds it again where it is drawn next.
+    /// in it moves too: the view builds it again where it is drawn next. A
+    /// page that comes back runs on until [`Self::set_expanded`].
     fn set_apart(&self, apart: bool, pane: bool, cx: &mut App) {
         match self {
             Self::Diagram(view) => view.update(cx, |view, cx| {
@@ -188,7 +189,7 @@ impl Surface {
                 view.expanded = apart;
                 view.leave_window(cx);
             }),
-            Self::Html(_) => {}
+            Self::Html(view) => view.update(cx, |view, cx| view.set_apart(apart, pane, cx)),
         }
     }
 
@@ -761,6 +762,15 @@ impl GenUi {
         }
     }
 
+    /// The surface `id`, when it is a page.
+    #[cfg(test)]
+    pub fn page(&self, id: &str) -> Option<&Entity<HtmlView>> {
+        match self.surface(id)? {
+            Surface::Html(view) => Some(view),
+            _ => None,
+        }
+    }
+
     /// The ids pinned to the side panel, in pin order.
     #[cfg(test)]
     pub fn pins(&self) -> &[String] {
@@ -961,9 +971,12 @@ impl GenUi {
     /// Show `id` in place of the conversation (`None`: back to it).
     pub fn set_expanded(&mut self, id: Option<String>, cx: &mut App) {
         for (key, surface) in &self.surfaces {
-            let on = id.as_ref() == Some(key) || self.is_apart(key);
-            surface.set_obscured(self.obscured, cx);
-            surface.set_expanded(on, cx);
+            let apart = self.is_apart(key);
+            // Its pane or its window tells it.
+            if !apart {
+                surface.set_obscured(self.obscured, cx);
+            }
+            surface.set_expanded(id.as_ref() == Some(key) || apart, cx);
         }
         for (own, surface) in [(TODO_SURFACE, &self.todo), (TODO_BOARD, &self.todo_board)] {
             if let Some(surface) = surface {

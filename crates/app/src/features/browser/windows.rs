@@ -21,9 +21,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT, HWND_TOP, RegisterClassW,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetWindowLongPtrW, SetWindowPos, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -181,6 +181,34 @@ impl NativeView {
                 ))
             }
         }
+    }
+
+    /// Take the page to `window` as it runs, hidden until it is placed there:
+    /// its popup gets that owner (the web view stays in the popup). A popup is
+    /// destroyed with the window that owns it.
+    pub(super) fn move_to(&mut self, window: &Window) -> Result<(), String> {
+        let owner = host(window)?.0;
+        // For a top-level window this index is its owner; what comes back is
+        // the one it had, never null here.
+        let had = unsafe { SetWindowLongPtrW(self.popup, GWLP_HWNDPARENT, owner.0 as isize) };
+        if had == 0 {
+            return Err(windows::core::Error::from_thread().to_string());
+        }
+        self.owner = owner;
+        self.placed = None;
+        // The new owner alone doesn't put it above that window.
+        unsafe {
+            let _ = SetWindowPos(
+                self.popup,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW,
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn place(&mut self, window: &Window, bounds: Bounds<Pixels>, visible: bool) {

@@ -1170,6 +1170,11 @@ impl SessionView {
         self.genui.panel(id).expect(id).clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn surface_page(&self, id: &str) -> Entity<crate::features::genui::HtmlView> {
+        self.genui.page(id).expect(id).clone()
+    }
+
     /// The surface `id` asks for a page.
     #[cfg(test)]
     pub(crate) fn surface_opens_web(&mut self, id: &str, cx: &mut Context<Self>) {

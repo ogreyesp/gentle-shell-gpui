@@ -17,6 +17,7 @@ use crate::shared::pane::{PaneDirection, PaneKind, PaneTree, SplitAxis};
 
 mod mermaid;
 mod one_agent;
+mod page;
 
 const PANE: &str = "genui-pane";
 const WINDOW: &str = "genui-window";
@@ -426,14 +427,18 @@ fn the_pane_follows_the_agent_with_its_tab_behind(cx: &mut TestAppContext) {
         assert_eq!(t.leaves(), [t.agent]);
         t.show(closed(5));
     }
-    // A page can't be in a pane: it is back in the conversation.
+    // A page too, there and back to a board.
     t.show(board(1));
     t.click(PANE);
+    let pane = t.pane();
     t.show(
         json!({"id": "plan", "version": 2, "kind": "html", "title": "Page",
         "spec": {"html": "<p>hi</p>"}}),
     );
-    assert_eq!((t.panes(), t.drawn(HERE)), (1, false));
+    assert_eq!((t.pane(), t.drawn(HERE)), (pane, true));
+    assert!(t.drawn("genui-html-page") && !t.drawn(CARD));
+    t.show(board(3));
+    assert!(t.drawn(CARD) && !t.drawn("genui-html-page"));
 }
 
 /// Its session's tab is closed: the pane says so, and its button opens the
@@ -742,10 +747,10 @@ fn older_pages_never_fill_a_pane(cx: &mut TestAppContext) {
     t.assert_in_pane(pane);
 }
 
-/// The agent made a page of the surface while its pane waited: it is in the
-/// conversation, where a page can be.
+/// The agent made a page of the surface while its pane waited: the pane shows
+/// the page.
 #[gpui::test]
-fn a_pane_that_waits_for_what_is_a_page_goes(cx: &mut TestAppContext) {
+fn a_pane_that_waits_gets_what_is_a_page_by_now(cx: &mut TestAppContext) {
     let dir = crate::TestDir::new();
     let saved = file(&dir, "a.jsonl");
     let mut t = start(cx);
@@ -757,18 +762,24 @@ fn a_pane_that_waits_for_what_is_a_page_goes(cx: &mut TestAppContext) {
         json!({"id": "plan", "version": 2, "kind": "html", "title": "Page",
         "inserted": true, "spec": {"html": "<p>hi</p>"}}),
     );
-    assert_eq!((t.panes(), t.drawn(HERE)), (1, false));
+    assert_eq!((t.panes(), t.drawn(HERE)), (2, true));
+    assert!(t.drawn("genui-html-page") && !t.drawn(NOTE));
 }
 
 /// A saved conversation in which the agent showed the board.
 fn conversation(file: &Path) {
-    let args = json!({"action": "show", "id": "plan", "kind": "kanban"});
+    conversation_with(file, board(1));
+}
+
+/// The same, showing `details`.
+fn conversation_with(file: &Path, details: Value) {
+    let args = json!({"action": "show", "id": "plan", "kind": details["kind"]});
     let messages = [
         json!({"role": "user", "content": "plan it"}),
         json!({"role": "assistant", "stopReason": "toolUse", "content": [
             {"type": "toolCall", "id": "t1", "name": gentle_core::genui::TOOL, "arguments": args}]}),
         json!({"role": "toolResult", "toolCallId": "t1", "isError": false,
-            "content": [{"type": "text", "text": "ok"}], "details": board(1)}),
+            "content": [{"type": "text", "text": "ok"}], "details": details}),
     ];
     let mut text = format!(
         "{}\n",
