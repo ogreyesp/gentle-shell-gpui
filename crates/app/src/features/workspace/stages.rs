@@ -854,8 +854,13 @@ impl Workspace {
                 });
             }
         }
+        // A menu of an agent beside a page opens over it.
+        let agents = in_tab.iter().filter_map(|id| self.panes.get(id));
+        let mut agents = agents.filter_map(|pane| pane.session.as_ref());
+        let picking = agents.any(|agent| agent.read(cx).picker_open());
+        let hides = covered || picking;
         self.sync_paned_pages(
-            |id| !covered && in_tab.contains(&id) && zoomed.is_none_or(|target| target == id),
+            |id| !hides && in_tab.contains(&id) && zoomed.is_none_or(|target| target == id),
             cx,
         );
         let shown: std::collections::HashSet<PaneId> = if covered {
@@ -877,6 +882,8 @@ impl Workspace {
             let on_screen = shown.contains(id);
             session.update(cx, |session, cx| session.sync_sleep(on_screen, cx));
         }
+        // The agents stay on screen under a menu, their pages don't.
+        let shown = if picking { Default::default() } else { shown };
         if shown == self.web_shown {
             return;
         }

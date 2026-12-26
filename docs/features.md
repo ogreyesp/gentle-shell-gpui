@@ -420,7 +420,7 @@ Edits go to the agent like the panels'.
 
 ### HTML pages — Custom visuals, sandboxed
 
-For a custom interactive visual (a simulation, a calculator, a quick prototype) the agent can write a page (`gentle_ui` kind `html`). It appears as a card in the conversation; Open runs it in place of the conversation, themed like the app, in an isolated web view: no network unless the agent declares the origins (the card says which), no access to your files or the app. **Open in a pane** and, on macOS and Windows, **Open in a window** (below) take the running page there and back to that view without loading it again; opened from its card, going back leaves the card, and the page starts again the next time, as when you close that view.
+For a custom interactive visual (a simulation, a calculator, a quick prototype) the agent can write a page (`gentle_ui` kind `html`). It appears as a card in the conversation; Open runs it in place of the conversation, themed like the app, in an isolated web view: no network unless the agent declares the origins (the card says which), no access to your files or the app. **Open in a pane** and, on macOS and Windows, **Open in a window** (below) take the running page there and back to that view without loading it again. Going back to the conversation leaves the card, and the page stays as you left it, silent, for the next time you open it. The app keeps the last three pages you left like that: an older one starts again from the beginning, as does one the agent wrote again, or whose conversation or tab was closed.
 
 <details>
 <summary><kbd>More</kbd> <strong>Isolation and messaging</strong></summary>

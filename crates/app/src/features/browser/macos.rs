@@ -248,6 +248,29 @@ impl NativeView {
         self.placed = None;
     }
 
+    /// Hidden by `conceal`, WebKit already slows the page down as a tab
+    /// behind; its sound stops here, until the page is back (macOS 12 on).
+    pub(super) fn rest(&self, resting: bool) {
+        use objc2::{msg_send, sel};
+        use wry::WebViewExtMacOS as _;
+        let page = self.webview.webview();
+        // SAFETY: a live WKWebView, on the main thread; the completion handler
+        // may be nil.
+        unsafe {
+            let known: bool = msg_send![
+                &*page,
+                respondsToSelector: sel!(setAllMediaPlaybackSuspended:completionHandler:)
+            ];
+            if known {
+                let _: () = msg_send![
+                    &*page,
+                    setAllMediaPlaybackSuspended: resting,
+                    completionHandler: None::<&block2::Block<dyn Fn()>>
+                ];
+            }
+        }
+    }
+
     /// The page has the keyboard: a click in it made it the window's first
     /// responder.
     pub(super) fn has_keyboard(&self) -> bool {

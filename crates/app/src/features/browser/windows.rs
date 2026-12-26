@@ -326,6 +326,25 @@ impl NativeView {
         }
     }
 
+    /// `conceal` only hides the popup: here WebView2 is told, so that it slows
+    /// the page down as a tab behind, and its sound stops.
+    pub(super) fn rest(&self, resting: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+        use windows::core::Interface as _;
+        use wry::WebViewExtWindows as _;
+        let Some(webview) = &self.webview else {
+            return;
+        };
+        let _ = webview.set_visible(!resting);
+        // SAFETY: a live web view, on its thread; an older runtime has no such
+        // interface.
+        unsafe {
+            if let Ok(page) = webview.webview().cast::<ICoreWebView2_8>() {
+                let _ = page.SetIsMuted(resting);
+            }
+        }
+    }
+
     /// Hide the popup now; the next `place` shows it again.
     pub(super) fn conceal(&mut self) {
         unsafe {

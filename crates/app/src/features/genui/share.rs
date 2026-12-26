@@ -38,28 +38,27 @@ pub struct Env {
     /// Of the two, in a pane.
     pub pane: bool,
     pub root: Option<PathBuf>,
-    /// Set for a page: what its toolbar opens over it.
-    pub over: Option<Over>,
+    /// Set for a page: where it is drawn, and the names of its tools.
+    pub over: Option<Rc<CardGeometry>>,
+    /// The page is under the toolbar, open.
+    pub over_page: bool,
     /// Whether each resolved ref's file exists, and when that was checked.
     checked: RefCell<HashMap<PathBuf, (Instant, bool)>>,
 }
 
-/// What a toolbar opens over the page below it, whose native view would be
-/// drawn above: a tool's name, and the Export menu.
-#[derive(Clone, Default)]
-pub struct Over {
-    pub geometry: Rc<CardGeometry>,
-    /// Weak: the menu can also go with what drew it, without closing.
-    pub menu: Rc<RefCell<Option<WeakEntity<PopupMenu>>>>,
-}
+/// The Export menu open in each window: a page's native view, in that window,
+/// would be drawn above it. Weak: a menu can also go with what drew it,
+/// without closing.
+#[derive(Default)]
+struct OpenMenus(HashMap<WindowId, WeakEntity<PopupMenu>>);
 
-impl Over {
-    pub fn covers(&self) -> bool {
-        let named = self.geometry.tooltip.get().zip(self.geometry.page.get());
-        let menu = self.menu.borrow();
-        menu.as_ref().is_some_and(|menu| menu.upgrade().is_some())
-            || named.is_some_and(|(name, page)| name.intersects(&page))
-    }
+impl Global for OpenMenus {}
+
+/// Whether the Export menu of any surface is open in `window`.
+pub fn menu_open(window: &Window, cx: &App) -> bool {
+    let menus = cx.try_global::<OpenMenus>();
+    let menu = menus.and_then(|menus| menus.0.get(&window.window_handle().window_id()));
+    menu.is_some_and(|menu| menu.upgrade().is_some())
 }
 
 /// Where a code ref leads.
@@ -310,29 +309,25 @@ pub fn formats(kind: &str) -> &'static [Format] {
 }
 
 /// The toolbar's pin button for view `V`.
-pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> ActionButton {
+pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> AnyElement {
     let pinned = env.pinned;
     let tip = if pinned {
         language::text(cx, "genui.share.unpin")
     } else {
         language::text(cx, "genui.share.pin")
     };
-    ActionButton::new("genui-pin")
-        .debug_selector(|| "genui-pin".into())
-        .ghost()
-        .xsmall()
+    let icon = match pinned {
+        true => IconName::PinOff,
+        false => IconName::Pin,
+    };
+    let button = bare("genui-pin", icon)
         .text_color(if pinned { ui::accent() } else { ui::muted() })
-        .icon(Icon::new(if pinned {
-            IconName::PinOff
-        } else {
-            IconName::Pin
-        }))
-        .tooltip(tip)
-        .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Pin(!pinned))))
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Pin(!pinned))));
+    named(env, button, tip, |button| button)
 }
 
 /// A toolbar's button, without its tooltip.
-fn bare(id: &'static str, icon: IconName) -> ActionButton {
+pub(super) fn bare(id: &'static str, icon: IconName) -> ActionButton {
     ActionButton::new(id)
         .debug_selector(move || id.into())
         .ghost()
@@ -392,18 +387,18 @@ pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> 
     shown.into_iter().filter(can).map(button).collect()
 }
 
-/// `button` made by `finish`, with the tooltip `tip`. Over a page away from
-/// its conversation it is measured, for the page to hide under it.
-fn named<E: IntoElement>(
+/// `button` made by `finish`, with the tooltip `tip`: over a page, where it
+/// doesn't touch it.
+pub fn named<E: IntoElement>(
     env: &Env,
     button: ActionButton,
     tip: String,
     finish: impl FnOnce(ActionButton) -> E,
 ) -> AnyElement {
-    match env.over.as_ref().filter(|_| env.apart) {
+    match env.over.as_ref().filter(|_| env.over_page) {
         Some(over) => {
             let button = finish(button.aria_label(tip.clone()));
-            over.geometry.tipped(button, tip).into_any_element()
+            over.tipped_off_the_page(button, tip).into_any_element()
         }
         None => finish(button.tooltip(tip)).into_any_element(),
     }
@@ -424,8 +419,6 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
     let has_docs = export::docs_format(kind).is_some();
     let of_answer = kind == "mermaid";
     let export = bare("genui-export", IconName::Share2);
-    let opened = env.over.clone().unwrap_or_default().menu;
-    let closed = opened.clone();
     let export_tip = language::text(cx, "genui.share.export");
     let copy_label = language::text(cx, "genui.share.copy");
     let save_label = language::text(cx, "genui.share.save");
@@ -460,7 +453,10 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
         .child(named(env, export, export_tip, move |button| {
             button
                 .dropdown_menu(move |menu: PopupMenu, window, cx| {
-                    opened.replace(Some(cx.weak_entity()));
+                    let (menu_here, id) = (cx.weak_entity(), window.window_handle().window_id());
+                    cx.default_global::<OpenMenus>().0.insert(id, menu_here);
+                    // Gone with its card: the page under it shows again.
+                    cx.on_release(|_, cx| cx.refresh_windows()).detach();
                     let copy_items = item.clone();
                     let save_items = item.clone();
                     let menu = menu
@@ -514,9 +510,10 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
                         Action::Template,
                     ))
                 })
-                .on_open_change(move |open, window, _| {
+                .on_open_change(move |open, window, cx| {
                     if !open {
-                        closed.take();
+                        let id = window.window_handle().window_id();
+                        cx.default_global::<OpenMenus>().0.remove(&id);
                     }
                     // The page is hidden or shown as it is drawn.
                     window.refresh();

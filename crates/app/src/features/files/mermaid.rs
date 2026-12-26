@@ -33,6 +33,8 @@ const KEEP: usize = 64;
 /// The longest one diagram may take: its renderer is ended then. What says so
 /// (`files.mermaid.too_slow`) names it.
 const LIMIT: Duration = Duration::from_secs(20);
+/// The most a renderer may write (bytes); a drawing is far under it.
+const MOST: u64 = 32 << 20;
 
 /// The diagram renderer, app-wide: previews and the Docs screen follow it.
 #[derive(Clone, Debug, PartialEq)]
@@ -462,38 +464,48 @@ fn draw_within(job: &Job, limit: Duration) -> Result<Vec<u8>, String> {
     let mut ended = || {
         let left = || deadline.saturating_duration_since(Instant::now());
         let out = out.recv_timeout(left()).ok()?;
+        if out.len() as u64 > MOST {
+            return Some(None);
+        }
         let err = err.recv_timeout(left()).ok()?;
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return Some((status, out, err)),
+                Ok(Some(status)) => return Some(Some((status, out, err))),
                 Ok(None) if !left().is_zero() => std::thread::sleep(Duration::from_millis(2)),
                 _ => return None,
             }
         }
     };
-    let Some((status, out, err)) = ended() else {
-        pi_rpc::kill_tree(&mut child);
-        return Err(job.cli.too_slow.clone());
+    let none = "the diagram renderer gave no drawing";
+    let (status, out, err) = match ended() {
+        Some(Some(ended)) => ended,
+        stopped => {
+            pi_rpc::kill_tree(&mut child);
+            return Err(match stopped {
+                Some(_) => none.to_string(),
+                None => job.cli.too_slow.clone(),
+            });
+        }
     };
     if status.success() && !out.is_empty() {
         Ok(out)
     } else {
         let error = String::from_utf8_lossy(&err).trim().to_string();
-        Err(if error.is_empty() {
-            "the diagram renderer gave no drawing".to_string()
+        Err(if error.is_empty() || err.len() as u64 > MOST {
+            none.to_string()
         } else {
             error
         })
     }
 }
 
-/// All that comes out of `pipe`, once it is closed.
+/// All that comes out of `pipe`, once it is closed or gave over [`MOST`].
 fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+        if let Some(pipe) = pipe {
+            let _ = pipe.take(MOST + 1).read_to_end(&mut bytes);
         }
         let _ = tx.send(bytes);
     });
@@ -624,6 +636,19 @@ mod tests {
                 assert!(!late, "what it started goes on");
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+    }
+
+    /// One that writes without end fails, whatever it does after, without its
+    /// time running out.
+    #[cfg(unix)]
+    #[test]
+    fn a_renderer_that_writes_too_much_fails() {
+        let limit = std::time::Duration::from_secs(30);
+        for then in ["", "; sleep 60"] {
+            let script = format!("head -c 40000000 /dev/zero{then}");
+            let drawn = drawn_by(&script, 1, limit).map(|svg| svg.len());
+            assert_eq!(drawn, Err("the diagram renderer gave no drawing".into()));
         }
     }
 
