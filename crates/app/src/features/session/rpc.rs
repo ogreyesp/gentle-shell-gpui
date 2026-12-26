@@ -1687,6 +1687,9 @@ impl SessionView {
     pub(super) fn replace_session(&mut self, command: Value, cx: &mut Context<Self>) {
         self.switch(command, false, cx, |this, replaced, cx| {
             if replaced {
+                // Its file comes with the state asked for; until then the one
+                // it left isn't this conversation's.
+                this.session_file = None;
                 this.refresh_git(cx);
             }
         });

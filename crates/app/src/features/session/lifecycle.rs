@@ -97,6 +97,7 @@ impl SessionView {
             return;
         }
         if self.transcript.items.is_empty() {
+            self.needs_new_agent();
             self.start_again(window, cx);
         } else {
             let waiting = language::text(cx, "session.lifecycle.reload_models");
@@ -155,6 +156,16 @@ impl SessionView {
         if self.backend.started && never_ran {
             self.attach_served = self.follows_again(cx);
             self.start_again(window, cx);
+        }
+    }
+
+    /// The next start has to bring a new agent (a setting or its version
+    /// changed), not only follow the one that runs. A session another tab
+    /// follows isn't this one's to restart, and one whose file isn't known
+    /// here would come back empty.
+    fn needs_new_agent(&mut self) {
+        if self.refused_session.is_none() && self.conversation_file().is_some() {
+            self.attach_served = false;
         }
     }
 
@@ -342,6 +353,7 @@ impl SessionView {
             self.note(note, cx);
             return;
         }
+        self.needs_new_agent();
         self.in_window(cx, |this, window, cx| this.restart_backend(window, cx));
     }
 
@@ -393,6 +405,7 @@ impl SessionView {
         if !self.backend.started {
             // A tab not started yet starts in the saved mode anyway.
         } else if self.transcript.items.is_empty() {
+            self.needs_new_agent();
             self.start_again(window, cx);
         } else {
             let waiting = mode_switch(cx, mode);
@@ -440,6 +453,7 @@ impl SessionView {
             self.transcript.notice(NoticeLevel::Info, waiting.into());
             cx.notify();
         } else {
+            self.needs_new_agent();
             self.restart_backend(window, cx);
         }
     }
@@ -574,7 +588,12 @@ impl SessionView {
         let runs_on = self.runs_on.clone();
         // Kept until it is followed: a retry has to follow it too.
         let attach = self.attach_served;
-        let refused = self.refused_session.clone().filter(|_| attach);
+        // Gone on with another conversation, that session isn't this tab's: a
+        // session file's name is unique.
+        let refused = self.refused_session.clone().filter(|id| {
+            let listed = listed_file(Some(id.as_str()), cx).zip(launched.as_ref());
+            attach && listed.is_none_or(|(at, wanted)| at.file_name() == wanted.file_name())
+        });
         let served = refused.or_else(|| self.served.clone());
         let title = cwd
             .file_name()
@@ -2783,6 +2802,174 @@ done"#;
             view.change_cwd(dir.clone(), window, cx);
         });
         assert_eq!(first_asked(&server, cx), "restart one");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab opened on a session its server listed keeps that session's file
+    /// when it can't start, and another folder doesn't take it along.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_opened_from_the_server_keeps_the_listed_file(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("listed-kept");
+        let name = "a_tab_opened_from_the_server_keeps_the_listed_file";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("one.jsonl");
+        view.update(cx, |view, _| {
+            view.follow_served(Some("one".into()));
+            view.served_file = Some(file.clone());
+        });
+        let saved = |view: &super::SessionView| view.conversation_here().0;
+        view.read_with(cx, |view, _| assert_eq!(saved(view), Some(file.clone())));
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        fails_with(&view, "down.", cx);
+        view.read_with(cx, |view, _| assert_eq!(saved(view), Some(file.clone())));
+        // The session is gone from the server: its file is opened again.
+        let server = serve(Vec::new(), cx);
+        view.update_in(cx, |view, window, cx| view.retry_start(window, cx));
+        assert_eq!(first_asked(&server, cx), format!("open  {}", file.display()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another conversation opened over the desktop channel: until its state
+    /// comes, the tab isn't saved on the one it left.
+    #[gpui::test]
+    fn a_switch_over_the_channel_forgets_the_file_it_left(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("channel-switch");
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        view.update(cx, |view, cx| {
+            view.session_file = Some(dir.join("one.jsonl"));
+            let switched = super::super::state::desktop::reads::Applied {
+                switched: true,
+                ..Default::default()
+            };
+            view.apply_reads(switched, cx);
+            assert_eq!(view.conversation_here().0, None);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `/new` answered and its file not told yet, whatever starts the tab
+    /// again never opens the conversation it left.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_new_conversation_never_comes_back_to_the_old_one(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("new-window");
+        let name = "a_new_conversation_never_comes_back_to_the_old_one";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        // An agent that answers all but `get_state`.
+        let script = r#"while IFS= read -r line; do
+  case "$line" in *'"type":"get_state"'*) continue ;; esac
+  id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+done"#;
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: dir.clone(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        for again in [
+            super::SessionView::reload_models,
+            super::SessionView::restart_for_update,
+        ] {
+            view.update_in(cx, |view, window, cx| {
+                view.session_file = Some(dir.join("one.jsonl"));
+                view.backend.wanted_session = view.session_file.clone();
+                let said = serde_json::json!({"role": "user", "content": "hello"});
+                view.transcript.load_messages(&[said]);
+                view.start_stand_in(&spec, window, cx);
+                view.new_session(window, cx);
+            });
+            let switched = within(|| {
+                cx.run_until_parked();
+                view.read_with(cx, |view, _| view.transcript.items.is_empty())
+            });
+            assert!(switched, "/new was not answered");
+            let server = serve(Vec::new(), cx);
+            view.update_in(cx, again);
+            assert_eq!(first_asked(&server, cx), "open");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A setting changed, or Gentle Shell updated, before a tab reached the
+    /// session its server runs: its agent starts again, on its conversation.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_change_before_a_tab_follows_its_session_restarts_it(cx: &mut gpui::TestAppContext) {
+        use crate::features::remote::{MachineState, set_this_machine};
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let dir = temp_dir("change-served");
+        let name = "a_change_before_a_tab_follows_its_session_restarts_it";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("one.jsonl");
+        for change in [
+            super::SessionView::reload_models,
+            super::SessionView::restart_for_update,
+        ] {
+            cx.update(|_, cx| set_this_machine(MachineState::Refused("down.".into()), cx));
+            view.update_in(cx, |view, window, cx| {
+                view.follow_served(Some("running".into()));
+                view.backend.pending_session = Some(file.clone());
+                view.start(window, cx);
+            });
+            fails_with(&view, "down.", cx);
+            let server = serve(vec![SessionInfo::named("running", "running")], cx);
+            view.update_in(cx, change);
+            let restarts = format!("restart running {}", file.display());
+            assert_eq!(first_asked(&server, cx), restarts);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Refused the session another tab follows, which then goes on with
+    /// another conversation: tried again, the tab opens its own file.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_refused_tab_opens_its_file_once_the_session_moved_on(cx: &mut gpui::TestAppContext) {
+        use crate::features::remote::{SessionRef, follow};
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let dir = temp_dir("refused-moved");
+        let name = "a_refused_tab_opens_its_file_once_the_session_moved_on";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("one.jsonl");
+        let on = |file: &std::path::Path| SessionInfo {
+            session_file: Some(file.display().to_string()),
+            ..SessionInfo::named("one", "one")
+        };
+        let one = SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: "one".into(),
+            title: "one".into(),
+        };
+        let _server = serve(vec![on(&file)], cx);
+        let other = cx.update(|_, cx| follow(&one, cx)).unwrap();
+        view.update_in(cx, |view, window, cx| {
+            view.follow_served(Some("one".into()));
+            view.backend.pending_session = Some(file.clone());
+            view.start(window, cx);
+        });
+        fails_with(&view, "already open", cx);
+        drop(other);
+        let server = serve(vec![on(&dir.join("other.jsonl"))], cx);
+        view.update_in(cx, |view, window, cx| view.restart_stopped(window, cx));
+        assert_eq!(
+            first_asked(&server, cx),
+            format!("open  {}", file.display())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
