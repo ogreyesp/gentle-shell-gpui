@@ -588,13 +588,8 @@ impl SessionView {
         let runs_on = self.runs_on.clone();
         // Kept until it is followed: a retry has to follow it too.
         let attach = self.attach_served;
-        // Gone on with another conversation, that session isn't this tab's: a
-        // session file's name is unique.
-        let refused = self.refused_session.clone().filter(|id| {
-            let listed = listed_file(Some(id.as_str()), cx).zip(launched.as_ref());
-            attach && listed.is_none_or(|(at, wanted)| at.file_name() == wanted.file_name())
-        });
-        let served = refused.or_else(|| self.served.clone());
+        let refused = self.refused_session.clone().filter(|_| attach);
+        let served = self.served.clone();
         let title = cwd
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -672,6 +667,14 @@ impl SessionView {
             let started = match launch {
                 Some(launch) => {
                     let asked = this.update(cx, |this, cx| {
+                        // Gone on with another conversation, a session that
+                        // was refused isn't this tab's: a session file's name
+                        // is unique.
+                        let refused = refused.filter(|id| {
+                            let at = listed_file(Some(id.as_str()), cx).zip(launched.as_ref());
+                            at.is_none_or(|(at, wanted)| at.file_name() == wanted.file_name())
+                        });
+                        let served = refused.or(served);
                         // Saved without its file, it has the one its server
                         // lists it with.
                         if attach && launched.is_none() {
@@ -2828,30 +2831,16 @@ done"#;
         // The session is gone from the server: its file is opened again.
         let server = serve(Vec::new(), cx);
         view.update_in(cx, |view, window, cx| view.retry_start(window, cx));
-        assert_eq!(first_asked(&server, cx), format!("open  {}", file.display()));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Another conversation opened over the desktop channel: until its state
-    /// comes, the tab isn't saved on the one it left.
-    #[gpui::test]
-    fn a_switch_over_the_channel_forgets_the_file_it_left(cx: &mut gpui::TestAppContext) {
-        let dir = temp_dir("channel-switch");
-        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
-        view.update(cx, |view, cx| {
-            view.session_file = Some(dir.join("one.jsonl"));
-            let switched = super::super::state::desktop::reads::Applied {
-                switched: true,
-                ..Default::default()
-            };
-            view.apply_reads(switched, cx);
-            assert_eq!(view.conversation_here().0, None);
-        });
+        assert_eq!(
+            first_asked(&server, cx),
+            format!("open  {}", file.display())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `/new` answered and its file not told yet, whatever starts the tab
-    /// again never opens the conversation it left.
+    /// again never opens the conversation it left. `/clone` does: it has the
+    /// same messages, and the clone's file isn't known.
     #[cfg(unix)]
     #[gpui::test]
     fn a_new_conversation_never_comes_back_to_the_old_one(cx: &mut gpui::TestAppContext) {
@@ -2874,26 +2863,42 @@ done"#;
             launcher: "/bin/sh".into(),
             bundled: None,
         };
-        for again in [
-            super::SessionView::reload_models,
-            super::SessionView::restart_for_update,
+        let one = dir.join("one.jsonl");
+        type Again = fn(
+            &mut super::SessionView,
+            &mut gpui_kit::Window,
+            &mut gpui_kit::Context<super::SessionView>,
+        );
+        let back = format!("open  {}", one.display());
+        for (command, again, asks) in [
+            (
+                "new_session",
+                super::SessionView::reload_models as Again,
+                "open",
+            ),
+            (
+                "new_session",
+                super::SessionView::restart_for_update,
+                "open",
+            ),
+            ("clone", super::SessionView::restart_for_update, &back),
         ] {
             view.update_in(cx, |view, window, cx| {
-                view.session_file = Some(dir.join("one.jsonl"));
+                view.session_file = Some(one.clone());
                 view.backend.wanted_session = view.session_file.clone();
                 let said = serde_json::json!({"role": "user", "content": "hello"});
                 view.transcript.load_messages(&[said]);
                 view.start_stand_in(&spec, window, cx);
-                view.new_session(window, cx);
+                view.replace_session(serde_json::json!({"type": command}), cx);
             });
             let switched = within(|| {
                 cx.run_until_parked();
                 view.read_with(cx, |view, _| view.transcript.items.is_empty())
             });
-            assert!(switched, "/new was not answered");
+            assert!(switched, "{command} was not answered");
             let server = serve(Vec::new(), cx);
             view.update_in(cx, again);
-            assert_eq!(first_asked(&server, cx), "open");
+            assert_eq!(first_asked(&server, cx), asks, "{command}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2936,7 +2941,7 @@ done"#;
     #[cfg(unix)]
     #[gpui::test]
     fn a_refused_tab_opens_its_file_once_the_session_moved_on(cx: &mut gpui::TestAppContext) {
-        use crate::features::remote::{SessionRef, follow};
+        use crate::features::remote::{MachineState, SessionRef, follow, set_this_machine};
         use pi_rpc::remote::relay::SessionInfo;
 
         let dir = temp_dir("refused-moved");
@@ -2964,8 +2969,13 @@ done"#;
         });
         fails_with(&view, "already open", cx);
         drop(other);
-        let server = serve(vec![on(&dir.join("other.jsonl"))], cx);
+        // Asked while its machine connects again: the list that comes tells.
+        cx.update(|_, cx| set_this_machine(MachineState::Connecting, cx));
         view.update_in(cx, |view, window, cx| view.restart_stopped(window, cx));
+        cx.run_until_parked();
+        let server = serve(vec![on(&dir.join("other.jsonl"))], cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
         assert_eq!(
             first_asked(&server, cx),
             format!("open  {}", file.display())

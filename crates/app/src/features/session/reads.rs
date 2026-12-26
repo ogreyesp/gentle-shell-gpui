@@ -78,7 +78,6 @@ impl SessionView {
         if applied.switched {
             let switched = self.identity.ask(false);
             self.identity.answered(switched, true);
-            self.session_file = None;
             self.reset_conversation();
             self.reset_desktop_channel();
             self.refresh_state(cx);
