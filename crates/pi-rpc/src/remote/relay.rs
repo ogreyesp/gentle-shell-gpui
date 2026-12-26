@@ -81,8 +81,8 @@
 //!   asleep or just started) is the one `opened` names, instead of a second
 //!   agent on the file, and attaching to it undoes its close; idle in another
 //!   folder or with another `launch` than the one sent it is ended first, and
-//!   working it is given as it runs, and starts next as asked. Answered apart
-//!   from the messages that follow it.
+//!   working it is given with its own. Answered apart, maybe after the answers
+//!   to later messages.
 //! - `{"type":"restart","session":"…","cwd":"…"}` (with `launch` and
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
