@@ -276,7 +276,7 @@ fn a_pane_with_switches_moved_asks_before_closing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn applying_starts_again_only_the_folders_agents(cx: &mut TestAppContext) {
+fn applying_starts_again_the_agents_it_is_for(cx: &mut TestAppContext) {
     let mut t = start(cx);
     let folder = t.folder.0.clone();
     t.ws.update_in(&mut t.cx, |ws, window, cx| {
@@ -298,6 +298,18 @@ fn applying_starts_again_only_the_folders_agents(cx: &mut TestAppContext) {
     });
     click(&mut own, "project-apply");
     assert_eq!((t.started(), t.fake.applied().len()), (4, 2));
+    // Saved for every project, it is every open agent's.
+    click(&mut own, "project-switch-docs");
+    let view =
+        t.ws.read_with(&t.cx, |ws, _| ws.projects.windows[0].view.clone());
+    view.update(&mut t.cx, |view, cx| {
+        view.save_for(gentle_core::project_inventory::Scope::Everywhere, cx)
+    });
+    own.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    click(&mut own, "project-apply");
+    assert_eq!((t.started(), t.fake.applied().len()), (6, 3));
 }
 
 #[gpui_kit::test]

@@ -2168,6 +2168,8 @@
   "workspace.new_tab.canvas_why": "A whiteboard: ink, shapes, notes",
   "workspace.new_tab.terminal": "Terminal tab",
   "workspace.new_tab.terminal_why": "A shell in this folder",
+  "workspace.new_tab.project": "Project tab",
+  "workspace.new_tab.project_why": "Its skills, MCP servers and context",
   "workspace.new_tab.tower": "Tower tab",
   "workspace.new_tab.tower_why": "Gentle Tower: every session as a floor",
   "workspace.open_folder": "Open folder",

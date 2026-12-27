@@ -2168,6 +2168,8 @@
   "workspace.new_tab.canvas_why": "Un pizarrón: tinta, formas, notas",
   "workspace.new_tab.terminal": "Pestaña de terminal",
   "workspace.new_tab.terminal_why": "Un shell en esta carpeta",
+  "workspace.new_tab.project": "Pestaña de proyecto",
+  "workspace.new_tab.project_why": "Sus skills, servidores MCP y contexto",
   "workspace.new_tab.tower": "Pestaña de tower",
   "workspace.new_tab.tower_why": "Gentle Tower: cada sesión como un piso",
   "workspace.open_folder": "Abrir carpeta",

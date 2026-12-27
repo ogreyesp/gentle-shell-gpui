@@ -31,8 +31,8 @@ pub enum ProjectEvent {
     ToWindow,
     /// Bring it back to a pane.
     ToPane,
-    /// Its switches were written: the folder's agents start again.
-    Applied,
+    /// Its switches were written: the agents they are for start again.
+    Applied(Scope),
     /// It shows the open conversations: tell which there are now.
     Conversations,
 }
@@ -358,7 +358,7 @@ impl ProjectView {
         cx.notify();
     }
 
-    pub(super) fn save_for(&mut self, scope: Scope, cx: &mut Context<Self>) {
+    pub(crate) fn save_for(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if !self.waits() {
             self.scope = scope;
             cx.notify();
@@ -439,7 +439,7 @@ impl ProjectView {
                 if let Some(shown) = &self.shown {
                     self.read = Some(shown.clone());
                 }
-                cx.emit(ProjectEvent::Applied);
+                cx.emit(ProjectEvent::Applied(self.scope));
                 self.refresh(cx);
             }
             Err(why) => self.failed = Some(why),

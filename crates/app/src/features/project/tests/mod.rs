@@ -356,7 +356,7 @@ impl Screen {
 
     fn applied_told(&self) -> usize {
         let asked = self.asked.lock().unwrap();
-        let applied = |event: &&ProjectEvent| **event == ProjectEvent::Applied;
+        let applied = |event: &&ProjectEvent| matches!(event, ProjectEvent::Applied(_));
         asked.iter().filter(applied).count()
     }
 }

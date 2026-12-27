@@ -7,6 +7,7 @@ use super::*;
 use crate::features::project::{self, Conversation, Place, ProjectEvent, ProjectView};
 use crate::features::remote;
 use crate::shared::language;
+use gentle_core::project_inventory::Scope;
 
 #[cfg(test)]
 mod tests;
@@ -131,30 +132,31 @@ impl Workspace {
             ProjectEvent::ToWindow => self.project_to_window(view, window, cx),
             ProjectEvent::ToPane => self.project_to_pane(view, window, cx),
             ProjectEvent::Conversations => self.tell_conversations(view, cx),
-            ProjectEvent::Applied => {
+            ProjectEvent::Applied(scope) => {
                 let folder = view.read(cx).folder().to_path_buf();
-                for (_, agent) in self.agents_in(&folder, cx) {
+                let only = (*scope == Scope::Project).then_some(folder.as_path());
+                for (_, agent) in self.agents_in(only, cx) {
                     agent.update(cx, |agent, cx| agent.reload_models(window, cx));
                 }
             }
         }
     }
 
-    /// The agents that run in `folder` on this computer, each with its pane;
-    /// a canvas's too.
-    fn agents_in(&self, folder: &Path, cx: &App) -> Vec<(PaneId, Entity<SessionView>)> {
+    /// The agents that run in `folder`, or in any with none, on this computer,
+    /// each with its pane; a canvas's too.
+    fn agents_in(&self, folder: Option<&Path>, cx: &App) -> Vec<(PaneId, Entity<SessionView>)> {
         let mut agents: Vec<_> = self
             .panes
             .keys()
             .filter_map(|id| Some((*id, self.pane_agent(*id, cx)?)))
             .filter(|(_, agent)| {
                 let agent = agent.read(cx);
+                let within = |cwd: &Path| folder.is_none_or(|folder| same_folder(cwd, folder));
                 match agent.remote_session() {
-                    None => same_folder(agent.cwd(), folder),
+                    None => within(agent.cwd()),
                     Some(at) => {
                         at.machine == gentle_core::remote_machines::THIS_MACHINE
-                            && remote::session_cwd(at, cx)
-                                .is_some_and(|cwd| same_folder(&cwd, folder))
+                            && remote::session_cwd(at, cx).is_some_and(|cwd| within(&cwd))
                     }
                 }
             })
@@ -186,7 +188,7 @@ impl Workspace {
             let place = self.projects.used.iter().position(|used| *used == id);
             place.unwrap_or(usize::MAX)
         };
-        let mut agents = self.agents_in(&folder, cx);
+        let mut agents = self.agents_in(Some(&folder), cx);
         agents.sort_by_key(|(id, _)| used(*id));
         let open = agents
             .into_iter()
