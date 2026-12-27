@@ -207,9 +207,10 @@ pub fn switch_here(file: &mut Doc, name: &str, want: Option<bool>) {
         return;
     }
     file.remove(&[SERVERS, Step::Key(name), ENABLED]);
-    if empty(file, &["mcpServers", name]) {
+    // One written twice stays: the other may hold what nobody has elsewhere.
+    if empty(file, &["mcpServers", name]) && file.is_once(&entry) {
         file.remove(&entry);
-        if empty(file, &["mcpServers"]) {
+        if empty(file, &["mcpServers"]) && file.is_once(&[SERVERS]) {
             file.remove(&[SERVERS]);
         }
     }
@@ -368,5 +369,21 @@ mod tests {
         switch_here(&mut file, "docs", Some(false));
         switch_here(&mut file, "docs", None);
         assert_eq!(file.text(), text);
+    }
+
+    #[test]
+    fn an_entry_written_twice_keeps_its_first() {
+        // JSON readers keep the last; the first may be all there is of a key.
+        let first = r#""docs": {"command": "npx", "env": {"KEY": "made-up"}}"#;
+        let twice = format!(r#"{{"mcpServers": {{{first}, "docs": {{"enabled": false}}}}}}"#);
+        let mut file = Doc::parse(&twice).unwrap();
+        switch_here(&mut file, "docs", None);
+        let left = format!(r#"{{"mcpServers": {{{first}, "docs": {{}}}}}}"#);
+        assert_eq!(file.text(), left);
+        let first = format!(r#""mcpServers": {{{first}}}"#);
+        let twice = format!(r#"{{{first}, "mcpServers": {{"docs": {{"enabled": false}}}}}}"#);
+        let mut file = Doc::parse(&twice).unwrap();
+        switch_here(&mut file, "docs", None);
+        assert_eq!(file.text(), format!(r#"{{{first}, "mcpServers": {{}}}}"#));
     }
 }

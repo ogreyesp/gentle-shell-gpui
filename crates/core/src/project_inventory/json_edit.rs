@@ -108,6 +108,18 @@ impl Doc {
         self.replace(range, &text);
     }
 
+    /// Whether the key `path` ends in is written once in what holds it.
+    pub fn is_once(&self, path: &[Step]) -> bool {
+        let Some((Step::Key(key), holder)) = path.split_last() else {
+            return false;
+        };
+        let root = self.root();
+        root.at(holder).is_some_and(|holder| {
+            let keys = holder.members.iter().map(|member| member.key.as_deref());
+            keys.filter(|own| *own == Some(*key)).count() == 1
+        })
+    }
+
     /// Take out what is at `path`, if anything is: a key written more than
     /// once, whole, or the one before would count.
     pub fn remove(&mut self, path: &[Step]) {

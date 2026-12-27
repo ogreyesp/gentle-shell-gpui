@@ -1462,7 +1462,7 @@
   "session.events.no_template": "No UI template named",
   "session.events.no_templates": "none saved yet",
   "session.events.record_dropped": "Part of this session's output was over 32 MiB and was dropped. The session keeps running; the conversation was reloaded without it.",
-  "session.lifecycle.reload_models": "Your settings or a sign-in changed; this tab restarts once what it is doing ends.",
+  "session.lifecycle.reload_models": "Your settings or a sign-in changed; this tab restarts once what it is doing ends, also in the background. To not wait for that, type /reload.",
   "session.lifecycle.updated": "Gentle Shell was updated; this tab switches to it when the current turn ends.",
   "session.lifecycle.reload": "Gentle Shell reloads in this tab when the current turn ends.",
   "session.lifecycle.file_missing": "This conversation can't be found: its file isn't at {path}. If it is on a disk that isn't connected, connect it and try again.",
