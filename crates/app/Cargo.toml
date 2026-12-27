@@ -67,6 +67,10 @@ qrcode = { version = "0.14", default-features = false }
 # the app and every process under it. The version another dependency
 # already locks; only process data, read on one thread.
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+# The viewer of tables' engine (`features/table_viewer/data`): sorts, filters
+# and groups a CSV of any size over a copy of its own. Built from its C++
+# sources, without the readers of JSON and Parquet nor any extension.
+duckdb = { version = "~1.20001.0", default-features = false, features = ["bundled"] }
 
 # UI tests drive real views in headless windows (GPUI's `TestAppContext`):
 # the generative UI diagram's and panels' pointer and keyboard. Only GPUI's
@@ -122,6 +126,8 @@ windows = { version = "0.62", features = [
     # Theme video backgrounds (platform::video): the source reader and its
     # types; the entry points themselves are loaded at run time.
     "Win32_Media_MediaFoundation",
+    # GetDiskFreeSpaceExW: whether a table's copy fits (table_viewer).
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

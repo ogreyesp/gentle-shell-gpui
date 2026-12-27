@@ -2,6 +2,11 @@
 //! of a table of a conversation, seen through a search, filters and an order.
 //! No engine here: `crates/app` runs it (`features/table_viewer/data`).
 
+pub mod bars;
+pub mod csv;
+pub mod kinds;
+pub mod sql;
+
 use std::path::PathBuf;
 
 /// Where the rows come from.
@@ -160,4 +165,35 @@ pub enum Measure {
 pub struct Groups {
     pub rows: Vec<(Cell, f64)>,
     pub total: u64,
+}
+
+/// What the reading of a table tells while it goes on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Progress {
+    /// At once, before it is read whole.
+    First {
+        columns: Vec<Column>,
+        rows: Vec<Row>,
+    },
+    /// Per cent.
+    Reading(Option<u8>),
+    Ready(Meta),
+    /// Cancelled: what was read stays.
+    Stopped(Meta),
+    Failed(Problem),
+}
+
+/// Why a table can't be read or asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    Missing,
+    Unreadable(String),
+    NotUtf8,
+    NoRoom {
+        needs: u64,
+        free: u64,
+    },
+    /// A newer question of the same kind took its place.
+    Superseded,
+    Other(String),
 }
