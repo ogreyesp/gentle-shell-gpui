@@ -614,6 +614,10 @@ What a folder gives its agents and what it takes (`features/project/view/render.
 
 A press on a row's name opens its details: a panel beside the list from 880 px (at 100 %), over it with a way back below that. It has the row's own switch, its facts and path, and then what the kind has to say: a skill's description and its Markdown, a server's configuration and tools, the text of Gentle Shell's instructions. Of a server's configuration only what is known to be harmless is shown (`project_inventory/config.rs`); any other value says it is hidden and never reaches the view.
 
+### CPU and memory meter
+
+Off until it is turned on in Configuration › Appearance (`features/resource_meter/`). One title-bar button before Music: each figure in `ui::mono()` with its icon in `muted`, `warning` over half of the computer and `danger` over three quarters, each by itself; the tooltip and the accessible name always say the figures. Its digits keep their width, so no button moves. In a narrow bar the figures give way first and the icons stay; then the whole meter goes, before any button does. The detail (a popover, or its own window) has both figures with the line of the last minutes and the rows by memory.
+
 ### Buttons and footers
 
 Every button is `shared::button::ActionButton` (`ActionButton::new(id)`), not the kit's `Button`. It is `Styled`, `InteractiveElement` and `DropdownMenu`, so `.min_w_0()`, `.rounded_r_none()` or `.dropdown_menu(..)` work on it (a split button is two of them: Changes' commit). The kit's stays only where its API is required: a `Notification` action, the composer's chips and send/stop, and the context ring.
