@@ -60,6 +60,7 @@ pub mod phone_serve;
 pub mod picture_motion;
 pub mod preview;
 pub mod profiles;
+pub mod project_inventory;
 pub mod prompt_history;
 pub mod provider_brand;
 pub mod provider_login;
