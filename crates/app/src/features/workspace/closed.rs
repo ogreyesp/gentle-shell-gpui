@@ -278,6 +278,18 @@ impl Workspace {
             }
         });
         let (Some(tree), Some(&focused)) = (tree, reopened.first()) else {
+            // A project's screen opened again since is the one it has.
+            let project = closed
+                .layout
+                .leaves()
+                .into_iter()
+                .find_map(|slot| match slot {
+                    Slot::Closed(saved) => (saved.kind == PaneKind::Project).then_some(saved.cwd),
+                    _ => None,
+                });
+            if let Some(folder) = project {
+                self.open_project(folder, window, cx);
+            }
             return;
         };
 
@@ -576,6 +588,7 @@ mod tests {
                     _title_poll: Task::ready(()),
                     _lifecycle: Vec::new(),
                     shell_check: Default::default(),
+                    projects: Default::default(),
                     notices: cx.new(|_| Notices::default()),
                     renaming: None,
                     surge: None,

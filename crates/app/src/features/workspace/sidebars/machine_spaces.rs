@@ -394,8 +394,9 @@ impl MachineSpaces {
 
 /// The items of a machine workspace's right-click menu, in order (`None`: a
 /// separator): a local workspace's, but Project group… (local groups) and
-/// New canvas tab and New tower tab (they run on this computer); Move up /
-/// Move down after Badge…; New terminal tab only with `terminals`.
+/// New canvas tab, New tower tab and the project's screen (they run on, or
+/// read, this computer); Move up / Move down after Badge…; New terminal tab
+/// only with `terminals`.
 pub(super) fn space_menu(terminals: bool) -> Vec<Option<SpaceMenuItem>> {
     use SpaceMenuItem::*;
     let mut items = vec![

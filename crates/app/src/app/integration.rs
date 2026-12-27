@@ -11,6 +11,7 @@ use gpui_kit::*;
 use crate::features::canvas::CanvasView;
 use crate::features::files::FileView;
 use crate::features::history::HistoryView;
+use crate::features::project::{self, ProjectView};
 use crate::features::terminal::TerminalView;
 use crate::features::tower::TowerView;
 use crate::shared::language;
@@ -133,6 +134,11 @@ pub fn register(cx: &mut App) {
                 unsaved: None,
             }
         });
+    let project: crate::shared::pane::PaneFactory =
+        Rc::new(|cwd: PathBuf, _: &mut Window, cx: &mut App| {
+            let view = cx.new(|cx| ProjectView::new(cwd, cx));
+            project::pane_item(view, cx)
+        });
     cx.set_global(PaneFactories {
         terminal: Some(terminal),
         file: Some(file),
@@ -141,6 +147,7 @@ pub fn register(cx: &mut App) {
         history: Some(history),
         canvas: Some(canvas),
         tower: Some(tower),
+        project: Some(project),
     });
 }
 

@@ -49,3 +49,28 @@ pub fn apply(
     let _ = (inventory, changes, scope, homes);
     Ok(())
 }
+
+/// Whether Gentle Shell loads what this folder keeps for its agents
+/// (`.pi/settings.json`, `.pi/mcp.json`…), which changes for this project only
+/// need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trust {
+    Given,
+    /// The user has to say so first. What it would start loading that is there
+    /// already, as paths inside the folder; none in a folder with nothing.
+    Asks(Vec<String>),
+}
+
+/// Whether `folder` is trusted, as Gentle Shell will decide it once a change
+/// is written there.
+pub fn trust(folder: &Path, homes: &Homes) -> Trust {
+    let _ = (folder, homes);
+    Trust::Given
+}
+
+/// Save that the user trusts `folder`, as Gentle Shell's own `/trust` does.
+/// Only on the user's word, given on the screen.
+pub fn give_trust(folder: &Path, homes: &Homes) -> Result<(), String> {
+    let _ = (folder, homes);
+    Ok(())
+}

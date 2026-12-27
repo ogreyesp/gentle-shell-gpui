@@ -34,6 +34,7 @@ pub(super) enum SpaceMenuItem {
     NewTerminalTab,
     NewCanvasTab,
     NewTowerTab,
+    Project,
     NewWorkspace,
     Delete,
 }
@@ -51,6 +52,7 @@ impl SpaceMenuItem {
             Self::NewTerminalTab => ("workspace.menu.new_terminal_tab", IconName::SquareTerminal),
             Self::NewCanvasTab => ("workspace.menu.new_canvas_tab", IconName::PenTool),
             Self::NewTowerTab => ("workspace.menu.new_tower_tab", IconName::Building2),
+            Self::Project => ("workspace.menu.project", PaneKind::Project.icon()),
             Self::NewWorkspace => ("workspace.menu.new_workspace", IconName::FolderPlus),
             Self::Delete => ("workspace.menu.delete", IconName::Trash),
         };
@@ -316,6 +318,7 @@ impl Workspace {
         let terminal = weak.clone();
         let canvas = weak.clone();
         let tower = weak.clone();
+        let project = weak.clone();
         let new_space = weak.clone();
         let delete = weak;
         let menu = menu
@@ -412,6 +415,23 @@ impl Workspace {
                             this.switch_workspace(index, window, cx);
                         }
                         this.open_tower(window, cx);
+                    });
+                }),
+        )
+        .item(
+            SpaceMenuItem::Project
+                .item(cx)
+                .on_click(move |_, window, cx| {
+                    let _ = project.update(cx, |this, cx| {
+                        // One already open shows where it is; a new one opens
+                        // in this workspace.
+                        let Some(root) = this.spaces.get(index).map(|s| s.root.clone()) else {
+                            return;
+                        };
+                        if !this.has_project(&root, cx) {
+                            this.switch_workspace(index, window, cx);
+                        }
+                        this.open_project(root, window, cx);
                     });
                 }),
         )

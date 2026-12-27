@@ -65,6 +65,7 @@ mod menu;
 mod overlays;
 mod panes;
 mod persistence;
+mod project_screen;
 mod quit;
 pub(crate) mod remote_close;
 mod render;
@@ -787,6 +788,8 @@ pub struct Workspace {
     /// hiding it can hand focus back to the active pane whatever view inside
     /// it held the keyboard.
     right_sidebar_focus: gpui_kit::FocusHandle,
+    /// The project's screens in windows of their own ([`project_screen`]).
+    projects: project_screen::Projects,
     /// Each tab's opening and activity stamps, by tab id ([`tab_order`]).
     tab_stamps: HashMap<usize, workspaces::TabStamps>,
     /// The latest stamp given, so the next is always later.
@@ -1019,6 +1022,7 @@ impl Workspace {
             devices,
             focus: cx.focus_handle(),
             shell_check: Default::default(),
+            projects: Default::default(),
             right_sidebar_focus: cx.focus_handle(),
             _surge_end: None,
             _title_poll: cx.spawn(async move |this, cx| {

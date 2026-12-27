@@ -1,0 +1,355 @@
+//! One screen for each folder: its pane, its window, and the agents it
+//! starts again.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+
+use super::super::view::tests::agent_window;
+use super::super::{PaneId, SavedState, Tab, TabState, Workspace};
+use crate::features::palette::PaletteAction;
+use crate::features::project::tests::Fake;
+use crate::features::project::{self, ProjectView};
+use crate::features::session::InertTestBackend;
+use crate::shared::pane::{PaneFactories, PaneKind};
+
+struct Test {
+    ws: Entity<Workspace>,
+    cx: VisualTestContext,
+    agent: PaneId,
+    fake: Arc<Fake>,
+    /// The project's folder, which isn't the first agent's.
+    folder: crate::TestDir,
+}
+
+fn start(cx: &mut TestAppContext) -> Test {
+    let (ws, cx, _, agent) = agent_window(cx);
+    let fake = Fake::new();
+    let mut t = Test {
+        ws,
+        cx,
+        agent,
+        fake: fake.clone(),
+        folder: crate::TestDir::new(),
+    };
+    t.cx.update(|_, cx| {
+        cx.set_global(PaneFactories {
+            project: Some(Rc::new(move |cwd, _, cx| {
+                let view = cx.new(|cx| ProjectView::with_files(cwd, fake.files(), cx));
+                project::pane_item(view, cx)
+            })),
+            ..Default::default()
+        });
+    });
+    t.cx.simulate_resize(size(px(1300.), px(900.)));
+    t.settle();
+    t
+}
+
+impl Test {
+    fn settle(&mut self) {
+        for _ in 0..2 {
+            self.cx.run_until_parked();
+            self.cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        }
+        self.cx.run_until_parked();
+    }
+
+    fn open(&mut self) {
+        let folder = self.folder.0.clone();
+        self.ws.update_in(&mut self.cx, |ws, window, cx| {
+            ws.open_project(folder, window, cx)
+        });
+        self.settle();
+    }
+
+    fn pane(&mut self) -> Option<PaneId> {
+        self.settle();
+        self.ws.read_with(&self.cx, |ws, _| {
+            let panes = ws.panes.iter();
+            let mut projects = panes.filter(|(_, pane)| pane.item.kind == PaneKind::Project);
+            let found = projects.next().map(|(id, _)| *id);
+            assert!(projects.next().is_none(), "one for the folder");
+            found
+        })
+    }
+
+    fn view(&mut self) -> Entity<ProjectView> {
+        let pane = self.pane().expect("its pane");
+        self.ws
+            .read_with(&self.cx, |ws, _| ws.panes[&pane].project_view().unwrap())
+    }
+
+    fn windows(&mut self) -> usize {
+        self.settle();
+        self.cx.windows().len()
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        self.cx.update(|window, cx| window.clear_notifications(cx));
+        self.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        self.settle();
+        click(&mut self.cx, selector);
+        self.settle();
+    }
+
+    fn own_window(&mut self) -> VisualTestContext {
+        self.settle();
+        let main = self.cx.update(|window, _| window.window_handle());
+        let own = self.cx.windows().into_iter().find(|w| *w != main);
+        let mut own = VisualTestContext::from_window(own.expect("its window"), &self.cx);
+        own.update(|window, _| window.activate_window());
+        own.run_until_parked();
+        own.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        own
+    }
+
+    fn focused(&mut self) -> Option<PaneId> {
+        self.settle();
+        self.ws.read_with(&self.cx, |ws, _| ws.focused_pane())
+    }
+
+    fn started(&mut self) -> usize {
+        self.settle();
+        self.cx
+            .update(|_, cx| cx.global::<InertTestBackend>().0.get())
+    }
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = cx.debug_bounds(selector).expect(selector).center();
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn there_is_one_for_each_folder(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.open();
+    let pane = t.pane().expect("a pane");
+    assert_eq!(t.focused(), Some(pane));
+    let title = t.ws.read_with(&t.cx, |ws, _| ws.pane_title(pane));
+    assert!(title.starts_with("Project · "), "{title}");
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.reveal_pane(ws.projects_agent(), window, cx)
+    });
+    assert_eq!(t.focused(), Some(t.agent));
+    t.open();
+    assert_eq!((t.pane(), t.focused()), (Some(pane), Some(pane)));
+    // Another way in, for the agent's own folder: another one.
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.reveal_pane(ws.projects_agent(), window, cx);
+        ws.run_palette_action(PaletteAction::Project, window, cx);
+    });
+    t.settle();
+    t.ws.read_with(&t.cx, |ws, cx| {
+        let shown = ws.panes[&ws.focused_pane().unwrap()].project_view();
+        let agent = ws.panes[&t.agent].session.clone().unwrap();
+        assert_eq!(shown.unwrap().read(cx).folder(), agent.read(cx).cwd());
+        assert_eq!(ws.panes.len(), 3);
+    });
+}
+
+#[gpui_kit::test]
+fn its_pane_comes_back_with_its_folder(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.open();
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        let saved = serde_json::to_string(&ws.snapshot(cx)).unwrap();
+        assert!(saved.contains(r#""kind":"project""#), "{saved}");
+        let state: SavedState = serde_json::from_str(&saved).unwrap();
+        for id in ws.panes.keys().copied().collect::<Vec<_>>() {
+            ws.drop_pane(id, cx);
+        }
+        for (space, saved) in state.workspaces.into_iter().enumerate() {
+            ws.spaces[space].tabs.clear();
+            ws.spaces[space].active = 0;
+            for saved in saved.tabs {
+                let id = ws.alloc_id();
+                ws.spaces[space].tabs.push(Tab {
+                    id,
+                    pinned: false,
+                    state: TabState::Unbuilt(saved),
+                });
+            }
+        }
+        ws.activate(0, window, cx);
+    });
+    assert_eq!(t.pane(), None, "its tab wasn't shown yet");
+    // Asked for, the saved one shows instead of a second one.
+    t.open();
+    let folder = t.folder.0.clone();
+    let view = t.view();
+    assert_eq!(
+        view.read_with(&t.cx, |view, _| view.folder().to_path_buf()),
+        folder
+    );
+    t.ws.read_with(&t.cx, |ws, _| assert_eq!(ws.spaces[0].tabs.len(), 2));
+}
+
+#[gpui_kit::test]
+fn it_goes_to_a_window_and_back(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.open();
+    t.click("project-switch-docs");
+    let view = t.view();
+    t.click("project-to-window");
+    assert_eq!((t.pane(), t.windows()), (None, 2));
+    let mut own = t.own_window();
+    assert!(
+        own.debug_bounds("project-footer").is_some(),
+        "the same view"
+    );
+    // Asked for again, that window is the one.
+    t.cx.update(|window, _| window.activate_window());
+    t.open();
+    assert_eq!((t.pane(), t.windows()), (None, 2));
+    assert!(own.update(|window, _| window.is_window_active()));
+    click(&mut own, "project-to-pane");
+    assert_eq!(t.windows(), 1);
+    assert_eq!(t.view(), view);
+    assert_eq!(t.focused(), t.pane());
+    assert!(t.cx.debug_bounds("project-footer").is_some());
+    assert!(t.cx.update(|window, _| window.is_window_active()));
+}
+
+#[gpui_kit::test]
+fn closing_its_window_closes_it(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.open();
+    t.click("project-to-window");
+    let mut own = t.own_window();
+    // With a switch moved it asks first.
+    click(&mut own, "project-switch-docs");
+    own.update(|window, cx| {
+        window.dispatch_action(Box::new(super::super::ClosePane), cx);
+    });
+    own.run_until_parked();
+    assert!(own.update(|window, cx| window.has_active_dialog(cx)));
+    t.ws.read_with(&t.cx, |ws, cx| {
+        assert_eq!(ws.unsaved_project_windows(cx), 1)
+    });
+    own.update(|window, cx| window.close_all_dialogs(cx));
+    for _ in 0..3 {
+        own.run_until_parked();
+        own.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        own.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    click(&mut own, "project-discard");
+    t.ws.read_with(&t.cx, |ws, cx| {
+        assert_eq!(ws.unsaved_project_windows(cx), 0)
+    });
+    own.update(|window, cx| {
+        window.dispatch_action(Box::new(super::super::ClosePane), cx);
+    });
+    own.run_until_parked();
+    assert_eq!((t.windows(), t.pane()), (1, None));
+    let left = t.ws.read_with(&t.cx, |ws, _| ws.projects.windows.len());
+    assert_eq!(left, 0);
+    t.open();
+    assert!(t.pane().is_some(), "a new one opens");
+}
+
+/// Its pane asks as a file with edits does, without offering to save them.
+#[gpui_kit::test]
+fn a_pane_with_switches_moved_asks_before_closing(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.open();
+    let pane = t.pane().unwrap();
+    t.click("project-switch-docs");
+    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.close_pane(pane, window, cx));
+    t.settle();
+    assert!(t.cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(t.pane(), Some(pane));
+}
+
+#[gpui_kit::test]
+fn applying_starts_again_only_the_folders_agents(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let folder = t.folder.0.clone();
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.open_agent_tab(folder, window, cx);
+    });
+    assert_eq!(t.started(), 2, "one agent in each folder");
+    t.open();
+    t.click("project-switch-docs");
+    assert_eq!((t.started(), t.fake.applied().len()), (2, 0));
+    t.click("project-apply");
+    assert_eq!(t.fake.applied().len(), 1);
+    assert_eq!(t.started(), 3, "the folder's, once");
+    // From its window too.
+    t.click("project-to-window");
+    let mut own = t.own_window();
+    click(&mut own, "project-switch-confluence");
+    own.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    click(&mut own, "project-apply");
+    assert_eq!((t.started(), t.fake.applied().len()), (4, 2));
+}
+
+#[gpui_kit::test]
+fn it_lists_the_folders_conversations_the_last_used_first(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let folder = t.folder.0.clone();
+    let mut agents = Vec::new();
+    for _ in 0..2 {
+        let folder = folder.clone();
+        t.ws.update_in(&mut t.cx, |ws, window, cx| {
+            ws.open_agent_tab(folder, window, cx)
+        });
+        agents.push(t.focused().unwrap());
+    }
+    t.open();
+    let listed = |t: &mut Test| {
+        let view = t.view();
+        t.ws.update(&mut t.cx, |ws, cx| ws.tell_conversations(&view, cx));
+        view.read_with(&t.cx, |view, _| view.open_conversations())
+    };
+    assert_eq!(listed(&mut t), [agents[1], agents[0]]);
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.reveal_pane(agents[0], window, cx)
+    });
+    t.settle();
+    t.open();
+    assert_eq!(listed(&mut t), [agents[0], agents[1]]);
+}
+
+/// Reopened once another one is open for the folder, that one shows.
+#[gpui_kit::test]
+fn reopening_it_never_makes_two(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.open();
+    let closed = t.pane().unwrap();
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.close_pane(closed, window, cx)
+    });
+    assert_eq!(t.pane(), None);
+    t.open();
+    let open = t.pane();
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.reveal_pane(ws.projects_agent(), window, cx);
+        ws.reopen_closed(window, cx);
+    });
+    assert_eq!((t.pane(), t.focused()), (open, open));
+}
+
+impl Workspace {
+    /// The first agent, whose folder isn't the project's.
+    fn projects_agent(&self) -> PaneId {
+        let agents = self.panes.iter().filter(|(_, pane)| pane.session.is_some());
+        agents.map(|(id, _)| *id).min().unwrap()
+    }
+}

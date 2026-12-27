@@ -76,6 +76,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             PaletteAction::Docs,
         ),
         row(
+            IconName::Boxes,
+            t("palette.commands.project"),
+            t("palette.commands.project_why"),
+            PaletteAction::Project,
+        ),
+        row(
             IconName::GitGraph,
             t("palette.commands.git"),
             t("palette.commands.git_why"),
