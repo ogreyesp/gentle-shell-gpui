@@ -293,10 +293,7 @@ mod tests {
     fn the_app_cleans_them_as_it_starts(cx: &mut gpui_kit::TestAppContext) {
         let dir = crate::TestDir::new();
         let folder = folder(&dir.0);
-        let [one, two] = ["1", "2"].map(|cell| {
-            let file = write(&folder, &table(cell)).unwrap();
-            file
-        });
+        let [one, two] = ["1", "2"].map(|cell| write(&folder, &table(cell)).unwrap());
         let aged = |file: &Path| {
             let handle = std::fs::File::options().write(true).open(file).unwrap();
             handle.set_modified(SystemTime::now() - HOUR * 30).unwrap();
