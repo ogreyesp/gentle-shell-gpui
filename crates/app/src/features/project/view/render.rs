@@ -71,10 +71,22 @@ fn filter_key(filter: Filter) -> &'static str {
     }
 }
 
+/// What its row says: Gentle Shell brings instructions and a package, both by
+/// that name.
+fn named(item: &Item, cx: &App) -> String {
+    match (item.kind, &item.origin) {
+        (Kind::Instructions, Origin::GentleShell) => {
+            language::text(cx, "project.part.gentle_shell")
+        }
+        _ => item.name.clone(),
+    }
+}
+
 fn part_look(kind: PartKind) -> (&'static str, Hsla) {
     match kind {
         PartKind::Conversation => ("project.part.conversation", ui::purple()),
-        PartKind::Tools => ("project.part.tools", ui::info()),
+        // Not `info`: in some themes it is the accent, as the skills.
+        PartKind::Tools => ("project.part.tools", ui::fg().opacity(0.72)),
         PartKind::GentleShell => ("project.part.gentle_shell", ui::faint()),
         PartKind::Skills => ("project.part.skills", ui::accent()),
         PartKind::Instructions => ("project.part.instructions", ui::champagne()),
@@ -799,7 +811,7 @@ impl ProjectView {
         let states = states(item, cx);
         let why = why(item, cx);
         let kind = language::text(cx, kind_key(item.kind));
-        let said: Vec<String> = [item.name.clone(), kind.clone()]
+        let said: Vec<String> = [named(item, cx), kind.clone()]
             .into_iter()
             .chain(states.iter().map(|(word, _)| word.clone()))
             .chain([format!(
@@ -867,7 +879,7 @@ impl ProjectView {
                                     .text_size(rems(13. / 16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .when(taken, |d| d.text_color(ui::faint()).line_through())
-                                    .child(item.name.clone()),
+                                    .child(named(item, cx)),
                             )
                             .when(fit.narrow, |d| d.flex_wrap().gap_y_1())
                             .children(
