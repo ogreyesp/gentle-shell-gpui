@@ -612,6 +612,8 @@ What a folder gives its agents and what it takes (`features/project/view/render.
 - Footer, only with switches moved: how many and what they free, Save for (`segmented`), Discard and Apply. What failed goes over it in `danger` and the changes stay. When the folder isn't trusted yet the footer is the question, with what is there already, Cancel and Trust and apply.
 - By its own width at 100 %: "Where it comes from" goes under 800 px; under 680 px only the name, Always and the switch stay, the header and the chips wrap; under 300 px each choice of two is a menu.
 
+A press on a row's name opens its details: a panel beside the list from 880 px (at 100 %), over it with a way back below that. It has the row's own switch, its facts and path, and then what the kind has to say: a skill's description and its Markdown, a server's configuration and tools, the text of Gentle Shell's instructions. Of a server's configuration only what is known to be harmless is shown (`project_inventory/config.rs`); any other value says it is hidden and never reaches the view.
+
 ### Buttons and footers
 
 Every button is `shared::button::ActionButton` (`ActionButton::new(id)`), not the kit's `Button`. It is `Styled`, `InteractiveElement` and `DropdownMenu`, so `.min_w_0()`, `.rounded_r_none()` or `.dropdown_menu(..)` work on it (a split button is two of them: Changes' commit). The kit's stays only where its API is required: a `Notification` action, the composer's chips and send/stop, and the context ring.
