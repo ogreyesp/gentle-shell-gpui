@@ -176,14 +176,16 @@ fn main() {
         setup::devices::prefs(),
     ));
     // The generative UI extension (`gentle_ui` tool) every agent loads, the
-    // `browser` and `screen` tools, and the canvas tools (active only in an
-    // agent opened beside a canvas).
+    // `browser` and `screen` tools, the canvas tools (active only in an agent
+    // opened beside a canvas), and what keeps a skill turned off out of the
+    // prompt.
     pi_rpc::set_extensions(
         features::genui::install()
             .into_iter()
             .chain(features::browser::install_extension())
             .chain(features::screen::install_extension())
             .chain(features::canvas::install_extension())
+            .chain(features::project::install_extension())
             .collect(),
     );
     // Toolchains onboarding installed into the app's own folders.

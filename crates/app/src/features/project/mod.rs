@@ -12,11 +12,13 @@ use gpui_kit::{App, Entity};
 use crate::shared::pane::{PaneItem, PaneKind};
 
 pub mod data;
+mod skills_off;
 #[cfg(test)]
 pub(crate) mod tests;
 mod view;
 mod window;
 
+pub use skills_off::install_extension;
 pub use view::{Conversation, Place, ProjectEvent, ProjectView};
 pub use window::{close as close_window, open as open_window};
 
