@@ -97,6 +97,7 @@ mod tests {
             name: name.into(),
             origin: Origin::User,
             path: Some(PathBuf::from(format!("/{id}"))),
+            settings: None,
             always: if matches!(state, State::On | State::Connected) {
                 would_take
             } else {

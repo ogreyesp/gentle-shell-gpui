@@ -2,6 +2,7 @@
 //! writes the changes of its switches. Everything here blocks: call it off the
 //! UI thread.
 
+mod details;
 mod folders;
 mod listing;
 mod place;
@@ -18,6 +19,7 @@ use gentle_core::project_inventory::reasons::Refusal;
 use gentle_core::project_inventory::{Change, Context, Inventory, Scope, Uses, changes};
 use pi_rpc::Homes;
 
+pub use details::{Details, Text};
 use place::Place;
 
 /// Whether what is written in a folder will be read by its agents.
@@ -45,6 +47,11 @@ pub fn uses(inventory: &Inventory, homes: &Homes) -> HashMap<String, Uses> {
 /// its agent told them last. None when its file says nothing.
 pub fn context(session: &Path, used: usize, window: usize) -> Option<Context> {
     sessions::context(session, used, window)
+}
+
+/// What the panel of the item `id` shows beyond its row.
+pub fn details(inventory: &Inventory, id: &str, homes: &Homes) -> Details {
+    details::details(&Place::here(&inventory.folder, homes), inventory, id)
 }
 
 /// The inventory with `changes` made, as the list shows it before they are

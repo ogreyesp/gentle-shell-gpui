@@ -438,3 +438,107 @@ fn a_failure_after_closing_it_is_told(cx: &mut TestAppContext) {
     told[0] += 1;
     assert_eq!(told[0], told[1]);
 }
+
+/// The kinds of the panes there are.
+fn kinds(t: &mut Test, kind: PaneKind) -> usize {
+    t.settle();
+    t.ws.read_with(&t.cx, |ws, _| {
+        let panes = ws.panes.values();
+        panes.filter(|pane| pane.item.kind == kind).count()
+    })
+}
+
+#[gpui_kit::test]
+fn a_file_of_the_screen_opens_as_any_other(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let file = t.folder.0.join("SKILL.md");
+    std::fs::write(&file, "# Skill").unwrap();
+    t.cx.update(|_, cx| {
+        let mut factories = PaneFactories::get(cx);
+        factories.file = Some(Rc::new(|path, _, cx| {
+            let focus = cx.focus_handle();
+            crate::shared::pane::PaneItem {
+                kind: PaneKind::File,
+                view: cx.new(|_| gpui_kit::Empty).into(),
+                focus,
+                title: Rc::new(move |_| path.display().to_string().into()),
+                unsaved: None,
+            }
+        }));
+        cx.set_global(factories);
+    });
+    t.open();
+    let view = t.view();
+    let ask = |t: &mut Test| {
+        let file = file.clone();
+        view.update(&mut t.cx, |_, cx| {
+            cx.emit(project::ProjectEvent::Open(file))
+        });
+        t.settle();
+    };
+    ask(&mut t);
+    assert_eq!(
+        (kinds(&mut t, PaneKind::File), t.pane().is_some()),
+        (1, true)
+    );
+    // From its own window it opens in the main one.
+    t.click("project-to-window");
+    ask(&mut t);
+    assert_eq!((t.windows(), kinds(&mut t, PaneKind::File)), (2, 1));
+}
+
+#[gpui_kit::test]
+fn the_right_rail_opens_it_beside_usage(cx: &mut TestAppContext) {
+    use crate::features::workspaces::{LayoutProfiles, LayoutTool, ToolPlacement};
+    let mut t = start(cx);
+    let show = |t: &mut Test, usage: ToolPlacement| {
+        let mut profiles = LayoutProfiles::default();
+        profiles.current_mut().place(LayoutTool::Usage, usage);
+        t.ws.update_in(&mut t.cx, |ws, window, cx| {
+            ws.apply_presentation(profiles, window, cx)
+        });
+        t.settle();
+    };
+    // Usage has no name for tests: it is the one above.
+    show(&mut t, ToolPlacement::Right);
+    let button = t.cx.debug_bounds("rail-project").expect("its button");
+    let rail = t.cx.debug_bounds("rail-usage").expect("Usage");
+    assert!(rail.bottom() <= button.top() && button.top() - rail.bottom() < px(8.));
+    // Wherever Usage is, there is a way in.
+    show(&mut t, ToolPlacement::Hidden);
+    assert!(t.cx.debug_bounds("rail-project").is_some());
+    show(&mut t, ToolPlacement::Left);
+    let left = t.cx.debug_bounds("rail-project").expect("one button");
+    assert!(left.left() > px(600.), "it stays on the right");
+
+    t.click("rail-project");
+    let pane = t.pane().expect("the project's screen");
+    assert_eq!(t.focused(), Some(pane));
+    let root = t.ws.read_with(&t.cx, |ws, _| ws.root());
+    let folder = t
+        .view()
+        .read_with(&t.cx, |view, _| view.folder().to_path_buf());
+    assert_eq!(folder, root);
+    // Pressed again it is still there, not another one nor closed.
+    t.click("rail-project");
+    assert_eq!(t.pane(), Some(pane));
+}
+
+#[gpui_kit::test]
+fn the_sidebars_plus_opens_the_one_of_its_workspace(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let at = gpui_kit::point(px(200.), px(200.));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.open_workspace_add_menu(0, at, window, cx)
+    });
+    t.settle();
+    // New agent, New terminal, Continue last session, and this one last.
+    t.cx.simulate_keystrokes("up enter");
+    t.settle();
+    assert!(t.pane().is_some(), "the project's screen");
+    let root = t.ws.read_with(&t.cx, |ws, _| ws.spaces[0].root.clone());
+    let folder = t
+        .view()
+        .read_with(&t.cx, |view, _| view.folder().to_path_buf());
+    assert_eq!(folder, root);
+}

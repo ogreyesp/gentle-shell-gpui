@@ -12,13 +12,14 @@ use gentle_core::project_inventory::{
 };
 use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
-use super::data::Trust;
+use super::data::{Details, Text, Trust};
 use super::view::Files;
 use super::{Conversation, ProjectEvent, ProjectView};
 use crate::shared::language;
 
 mod changes;
 mod conversations;
+mod details;
 mod list;
 mod reasons;
 mod trust;
@@ -35,6 +36,8 @@ pub(crate) struct Fake {
     pub trusted: AtomicUsize,
     pub applied: Mutex<Vec<(Vec<Change>, Scope)>>,
     pub contexts: Mutex<Vec<(String, usize, usize)>>,
+    /// What there is of each item besides its row.
+    pub details: Mutex<HashMap<String, Details>>,
 }
 
 impl Fake {
@@ -58,6 +61,7 @@ impl Fake {
             trusted: AtomicUsize::new(0),
             applied: Mutex::default(),
             contexts: Mutex::default(),
+            details: Mutex::new([("docs".to_string(), document(SKILL))].into()),
         })
     }
 
@@ -71,8 +75,8 @@ impl Fake {
 
     pub fn files(self: &Arc<Self>) -> Files {
         let own = || self.clone();
-        let (read, used, talked, written, asked, given) =
-            (own(), own(), own(), own(), own(), own());
+        let (read, used, talked, written, asked, given, looked) =
+            (own(), own(), own(), own(), own(), own(), own());
         Files {
             inventory: Arc::new(move |_| {
                 read.reads.fetch_add(1, Ordering::SeqCst);
@@ -89,6 +93,10 @@ impl Fake {
                     window,
                     parts,
                 })
+            }),
+            details: Arc::new(move |_, id| {
+                let details = looked.details.lock().unwrap();
+                details.get(id).cloned().unwrap_or_default()
             }),
             with_changes: Arc::new(changed),
             apply: Arc::new(move |inventory, changes, scope| {
@@ -113,6 +121,17 @@ impl Fake {
     }
 }
 
+const SKILL: &str = "---\nname: docs\ndescription: Writes them\n---\n# Docs\n\nWrite them.\n";
+
+/// A file that has `text`.
+fn document(text: &str) -> Details {
+    Details {
+        text: Text::Is(text.into()),
+        file: true,
+        ..Default::default()
+    }
+}
+
 fn part(kind: PartKind, tokens: usize) -> Part {
     Part { kind, tokens }
 }
@@ -124,6 +143,7 @@ pub(crate) fn item(id: &str, kind: Kind, always: usize) -> Item {
         name: id.into(),
         origin: Origin::User,
         path: Some(format!("/skills/{id}/SKILL.md").into()),
+        settings: None,
         always,
         would_take: always,
         on_use: None,
@@ -256,7 +276,7 @@ fn screen_with(fake: Arc<Fake>, cx: &mut TestAppContext) -> Screen {
     cx.update(|window, cx| {
         window.activate_window();
         cx.subscribe(&view, move |_, event: &ProjectEvent, _| {
-            heard.lock().unwrap().push(*event)
+            heard.lock().unwrap().push(event.clone())
         })
         .detach();
     });

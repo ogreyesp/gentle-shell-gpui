@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gentle_core::backend::Backend;
+use gentle_core::project_inventory::config::{Config, Piece};
 use gentle_core::project_inventory::reasons::{Cause, Problem, Refusal};
 use gentle_core::project_inventory::{
     Change, Context, Fixed, Inventory, Item, Kind, Origin, Part, PartKind, Scope, State, Uses,
@@ -12,6 +13,7 @@ use gentle_core::project_inventory::{
 use pi_rpc::Homes;
 use serde_json::{Value, json};
 
+use super::details::{self, Details, Text};
 use super::place::Place;
 use super::write::Draft;
 use super::{Trust, listing, sessions, trusting, write};
@@ -72,6 +74,10 @@ impl World {
             &format!("{folder}/SKILL.md"),
             &format!("---\nname: {name}\ndescription: What {name} does\n---\nDo it.\n"),
         )
+    }
+
+    fn details(&self, inventory: &Inventory, id: &str) -> Details {
+        details::details(&self.place(), inventory, id)
     }
 
     /// Pi has a saved yes for the project.
@@ -1225,4 +1231,192 @@ fn a_read_only_file_is_not_replaced() {
     );
     assert_eq!(world.text("agent/settings.json"), USER_SETTINGS);
     assert_eq!(world.text("agent/mcp.json"), servers);
+}
+
+#[test]
+fn a_package_says_which_settings_name_it() {
+    let world = full_world();
+    world.write("agent/extensions/hello.ts", "");
+    let listed = world.write("work/listed.ts", "");
+    world.write("gentle-pi/more/package.json", "{}");
+    let own = world.path("gentle-pi/more").display().to_string();
+    let mut settings = world.value("agent/settings.json");
+    settings["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(own));
+    settings["extensions"] = json!([listed.display().to_string()]);
+    world.json("agent/settings.json", settings);
+    world.json(
+        "work/app/.pi/settings.json",
+        json!({"packages": ["npm:ours"]}),
+    );
+    let inventory = world.inventory();
+    let users = Some(world.path("agent/settings.json"));
+    let projects = Some(world.path("work/app/.pi/settings.json"));
+    for (name, origin, settings) in [
+        ("kit", Origin::User, users.clone()),
+        ("ours", Origin::Project, projects),
+        ("listed", Origin::User, users.clone()),
+        // Nobody wrote it down: it is in a folder Pi scans.
+        ("hello", Origin::User, None),
+        // Kept inside Gentle Shell's own package: it came with it.
+        ("more", Origin::GentleShell, users),
+        ("Gentle Shell", Origin::GentleShell, None),
+        ("Gentle Shell GPUI", Origin::App, None),
+    ] {
+        let item = named(&inventory, Kind::Package, name);
+        assert_eq!(
+            (&item.origin, &item.settings),
+            (&origin, &settings),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn gentle_shells_instructions_say_where_they_come_from_and_what_was_told() {
+    let world = World::new("told");
+    world.write("gentle-pi/assets/orchestrator.md", "# Orchestrator");
+    let id = "instructions:gentle-shell";
+    let inventory = world.inventory();
+    let item = inventory.items.iter().find(|item| item.id == id).unwrap();
+    assert_eq!(item.path, Some(world.path("gentle-pi/assets")));
+    assert_eq!(world.details(&inventory, id).text, Text::NotSeen);
+    let line = |value: Value| format!("{value}\n");
+    world.write(
+        "agent/sessions/--elsewhere--/one.jsonl",
+        &(line(json!({"type": "session", "cwd": "/elsewhere"})) + &line(prompt(&[]))),
+    );
+    // Another project's isn't what this one got.
+    assert_eq!(world.details(&inventory, id).text, Text::NotSeen);
+    world.session("mine", &[prompt(&[])]);
+    let told = world.details(&inventory, id);
+    assert_eq!(told.text, Text::Is("p".repeat(400)));
+    assert!(!told.file, "a folder isn't opened as a file");
+}
+
+#[test]
+fn the_panel_of_a_skill_has_its_file() {
+    let world = World::new("file");
+    let path = world.skill("home/.agents/skills/pdf", "pdf");
+    let inventory = world.inventory();
+    let id = named(&inventory, Kind::Skill, "pdf").id.clone();
+    let details = world.details(&inventory, &id);
+    // What is above goes on its own.
+    assert_eq!(details.description.as_deref(), Some("What pdf does"));
+    assert_eq!(
+        (details.text, details.file),
+        (Text::Is("Do it.\n".into()), true)
+    );
+
+    let big = details::LARGEST + 1;
+    world.write(
+        "home/.agents/skills/pdf/SKILL.md",
+        &"a".repeat(big as usize),
+    );
+    let details = world.details(&inventory, &id);
+    assert_eq!((details.text, details.file), (Text::TooBig(big), true));
+
+    std::fs::remove_file(&path).unwrap();
+    let details = world.details(&inventory, &id);
+    assert_eq!((details.text, details.file), (Text::Missing, false));
+    std::fs::create_dir(&path).unwrap();
+    let details = world.details(&inventory, &id);
+    assert_eq!((details.text, details.file), (Text::Missing, false));
+    assert_eq!(world.details(&inventory, "gone"), Details::default());
+}
+
+/// Its file holds a user and keys, in its arguments too: none gets here.
+#[test]
+fn the_panel_of_a_server_holds_nothing_that_may_be_a_key() {
+    let world = World::new("server").trusted();
+    let entry = |command: &str| {
+        json!({"command": command, "env": {"K": "s3cret"}, "args": [
+            "mcp-docs", "--user", "s3cret@example.com", "--token", "s3cret", "--key=s3cret"]})
+    };
+    world.json(
+        "agent/mcp.json",
+        json!({"mcpServers": {"docs": entry("uvx"), "web": {
+            "url": "https://ana:s3cret@example.com/s3cret", "headers": {"Auth": "s3cret"}}}}),
+    );
+    world.json(
+        "work/app/.pi/mcp.json",
+        json!({"mcpServers": {"own": entry("npx")}}),
+    );
+    let described = |name: &str, does: &str| json!({"name": name, "description": does});
+    world.session(
+        "one",
+        &[prompt(&[
+            described("read", "Reads"),
+            described("mcp__docs__find", "Finds pages"),
+            described("mcp__docs__get", "Gets one"),
+        ])],
+    );
+    let inventory = world.inventory();
+    let of = |name: &str| {
+        let id = &named(&inventory, Kind::Mcp, name).id;
+        world.details(&inventory, id)
+    };
+    let docs = of("docs");
+    let tools = docs.tools.clone().expect("its tools");
+    let tools: Vec<_> = tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool.description.as_str()))
+        .collect();
+    assert_eq!(tools, [("find", "Finds pages"), ("get", "Gets one")]);
+    assert_eq!((docs.text.clone(), docs.file), (Text::None, true));
+    let program = |details: &Details| match &details.config {
+        Some(Config::Program {
+            command: Piece::Shown(command),
+            arguments,
+            ..
+        }) => (command.clone(), arguments.len()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(program(&docs), ("uvx".into(), 4));
+    // The project's, from its own file; nobody saw its tools.
+    let own = of("own");
+    assert_eq!(
+        (program(&own), own.tools.clone()),
+        (("npx".into(), 4), None)
+    );
+    let web = of("web");
+    assert!(matches!(web.config, Some(Config::Address { .. })));
+    let all = format!("{docs:?}{own:?}{web:?}{inventory:?}");
+    assert!(all.contains("--token") && !all.contains("s3cret"), "{all}");
+    // A file broken since says nothing.
+    world.write("agent/mcp.json", "{\"mcpServers\": s3cret");
+    assert_eq!(of("docs").config, None);
+}
+
+#[test]
+fn the_panel_of_a_package_has_its_version_and_what_it_brings() {
+    let world = full_world();
+    let kit = "agent/npm/node_modules/kit";
+    world.json(
+        &format!("{kit}/package.json"),
+        json!({"name": "kit", "version": "1.2.3",
+            "pi": {"skills": ["./skills"], "extensions": ["./extensions", "./main/index.js"]}}),
+    );
+    world.write(&format!("{kit}/extensions/look.ts"), "");
+    world.write(&format!("{kit}/main/index.js"), "");
+    let inventory = world.inventory();
+    let of = |name: &str| {
+        let item = named(&inventory, Kind::Package, name);
+        world.details(&inventory, &item.id)
+    };
+    assert_eq!(
+        of("kit"),
+        Details {
+            version: Some("1.2.3".into()),
+            skills: vec!["kit".into(), "unused".into()],
+            extensions: vec!["look".into(), "main".into()],
+            ..Default::default()
+        }
+    );
+    assert_eq!(of("gone"), Details::default());
+    let app = of("Gentle Shell GPUI");
+    assert_eq!(app.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(of("Gentle Shell").skills, ["gentle-ai-pr"]);
 }

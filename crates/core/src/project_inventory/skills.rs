@@ -51,6 +51,18 @@ pub fn read(text: &str, declared: bool, folder: &str) -> Result<Option<Meta>, Pr
     }))
 }
 
+/// What a skill's file says below its header; all of it when it has none.
+pub fn body(text: &str) -> &str {
+    let text = text.trim_start_matches('\u{feff}');
+    let below = || {
+        let rest = text.strip_prefix("---")?;
+        let last = &rest[rest.find("\n---")? + 1..];
+        let below = last.split_once('\n').map_or("", |(_, below)| below);
+        Some(below.trim_start_matches(['\r', '\n']))
+    };
+    below().unwrap_or(text)
+}
+
 #[derive(Debug, PartialEq)]
 enum Scalar {
     Text(String),
@@ -354,6 +366,23 @@ mod tests {
             assert_eq!(read(text, true, "x"), Err(why), "{text}");
             // A lone `.md` with no description is a document, not a skill.
             assert_eq!(read(text, false, "x"), Ok(None), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_skills_body_is_what_is_below_its_header() {
+        for (text, expected) in [
+            (
+                "---\nname: a\n---\n# A\n\n---\nmore\n",
+                "# A\n\n---\nmore\n",
+            ),
+            ("\u{feff}---\r\nname: a\r\n---\r\n\r\nB", "B"),
+            ("---\nname: a\n---\n- one\n", "- one\n"),
+            ("---\nname: a\n---", ""),
+            ("# No header\n", "# No header\n"),
+            ("---\nnever closed", "---\nnever closed"),
+        ] {
+            assert_eq!(body(text), expected, "{text}");
         }
     }
 

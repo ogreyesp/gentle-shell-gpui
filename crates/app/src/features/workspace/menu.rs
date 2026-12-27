@@ -85,11 +85,13 @@ pub(super) fn deferred_item(
 
 /// The items of a workspace's `+` menu ([`Workspace::open_add_menu`]):
 /// without `terminal` New terminal isn't offered; without `resume`,
-/// Continue last session shows greyed.
+/// Continue last session shows greyed; without `project` (another machine's)
+/// its screen isn't offered.
 pub(super) struct AddMenu {
     pub agent: AddMenuAction,
     pub terminal: Option<AddMenuAction>,
     pub resume: Option<AddMenuAction>,
+    pub project: Option<AddMenuAction>,
 }
 
 /// Where a workspace menu was opened from: the inline rename field draws in
@@ -220,13 +222,18 @@ impl Workspace {
                     this.continue_last_session_in(index, window, cx);
                 }
             })),
+            project: Some(Rc::new(move |this, window, cx| {
+                if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
+                    this.open_space_project(index, window, cx);
+                }
+            })),
         };
         self.open_add_menu("workspace-add-menu", position, actions, window, cx);
     }
 
     /// A workspace's `+` menu, local or on another machine: New agent, New
-    /// terminal (when `actions` has one) and Continue last session (greyed
-    /// without one). An item closes the menu, then acts once the popup's
+    /// terminal (when `actions` has one), Continue last session (greyed
+    /// without one) and what its project loads (when `actions` has it). An item closes the menu, then acts once the popup's
     /// event dispatch is left (it may construct a session and its backend).
     pub(super) fn open_add_menu(
         &mut self,
@@ -249,6 +256,7 @@ impl Workspace {
                     agent,
                     terminal,
                     resume,
+                    project,
                 } = actions;
                 let new_agent = item(
                     "workspace.menu.new_agent",
@@ -273,7 +281,14 @@ impl Workspace {
                 if let Some(new_terminal) = new_terminal {
                     menu = menu.item(new_terminal);
                 }
-                menu.item(resume)
+                menu = menu.item(resume);
+                match project {
+                    Some(project) => {
+                        let item = SpaceMenuItem::Project.item(cx);
+                        menu.item(deferred_item(item, &weak, Some(project)))
+                    }
+                    None => menu,
+                }
             },
             window,
             cx,
@@ -422,17 +437,8 @@ impl Workspace {
             SpaceMenuItem::Project
                 .item(cx)
                 .on_click(move |_, window, cx| {
-                    let _ = project.update(cx, |this, cx| {
-                        // One already open shows where it is; a new one opens
-                        // in this workspace.
-                        let Some(root) = this.spaces.get(index).map(|s| s.root.clone()) else {
-                            return;
-                        };
-                        if !this.has_project(&root, cx) {
-                            this.switch_workspace(index, window, cx);
-                        }
-                        this.open_project(root, window, cx);
-                    });
+                    let _ =
+                        project.update(cx, |this, cx| this.open_space_project(index, window, cx));
                 }),
         )
         .separator()
