@@ -12,8 +12,12 @@ use gentle_core::table_query::{
     sql::{self, Bound, Condition, Held, Wrong, quote},
 };
 use std::{
-    sync::{Arc, Condvar, Mutex, PoisonError},
-    time::Duration,
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The memory a table's engine keeps to, more or less.
@@ -27,6 +31,11 @@ const VALUES: usize = 10;
 const NEAR: u64 = 1000;
 /// The orders that are kept: the last ones asked for.
 const ORDERS: usize = 3;
+
+/// How often a question is told again to stop.
+const STEP: Duration = Duration::from_millis(5);
+/// How long its store is waited for.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// A value for the engine.
 pub(super) enum Put<'a> {
@@ -103,8 +112,10 @@ pub(super) struct Store {
     rows: Lane,
     count: Lane,
     summary: Lane,
-    /// For the questions that nothing stops, each on a copy of it.
+    groups: Lane,
+    /// For the questions that no other of their kind stops, each on a clone.
     other: Mutex<Connection>,
+    alone: Mutex<Vec<Arc<Alone>>>,
     /// Only `rows` changes them.
     orders: Mutex<Orders>,
     columns: Vec<Held>,
@@ -115,7 +126,10 @@ pub(super) struct Store {
 
 #[derive(Default)]
 struct Orders {
+    /// Last, the one used last.
     saved: Vec<Saved>,
+    /// The tables of the ones that aren't, still to be dropped.
+    old: Vec<String>,
     next: u64,
 }
 
@@ -142,6 +156,8 @@ impl Store {
             rows: Lane::new(&db)?,
             count: Lane::new(&db)?,
             summary: Lane::new(&db)?,
+            groups: Lane::new(&db)?,
+            alone: Mutex::default(),
             other: Mutex::new(db),
             orders: Mutex::default(),
             columns: how.into_iter().enumerate().map(held).collect(),
@@ -159,9 +175,67 @@ impl Store {
         self.format.as_ref()
     }
 
-    /// A connection for one question.
-    pub(super) fn own(&self) -> Result<Connection, Problem> {
-        locked(&self.other).try_clone().map_err(problem)
+    /// Asks something that only [`Store::stop`] stops, on a connection of its
+    /// own.
+    pub(super) fn alone<T>(
+        &self,
+        question: impl FnOnce(&Connection, &Alone) -> Result<T, Problem>,
+    ) -> Result<T, Problem> {
+        let db = locked(&self.other).try_clone().map_err(problem)?;
+        let own = Arc::new(Alone {
+            stop: db.interrupt_handle(),
+            stopped: AtomicBool::new(false),
+        });
+        let _asking = Asking {
+            all: &self.alone,
+            own: own.clone(),
+        };
+        locked(&self.alone).push(own.clone());
+        let answer = question(&db, &own);
+        match answer {
+            Err(_) if own.is_stopped() => Err(Problem::Superseded),
+            answer => answer,
+        }
+    }
+
+    fn lanes(&self) -> [&Lane; 4] {
+        [&self.rows, &self.count, &self.summary, &self.groups]
+    }
+
+    /// Stops every question under way, and waits for none.
+    pub(super) fn stop(self: Arc<Self>) {
+        let lanes = self.lanes().map(Lane::supersede);
+        let alone = locked(&self.alone).clone();
+        alone
+            .iter()
+            .for_each(|one| one.stopped.store(true, Ordering::Relaxed));
+        if alone.is_empty() && lanes.iter().all(Option::is_none) {
+            return;
+        }
+        // Again and again until they do: one may be between two of its steps,
+        // where nothing hears it.
+        let pressing = thread::Builder::new().name("table-stopper".into());
+        let _ = pressing.spawn(move || {
+            loop {
+                let mut left = false;
+                for (lane, newest) in self.lanes().into_iter().zip(lanes) {
+                    left |= newest.is_some_and(|newest| lane.press(newest));
+                }
+                for one in &alone {
+                    if locked(&self.alone)
+                        .iter()
+                        .any(|other| Arc::ptr_eq(other, one))
+                    {
+                        one.stop.interrupt();
+                        left = true;
+                    }
+                }
+                if !left {
+                    return;
+                }
+                thread::sleep(STEP);
+            }
+        });
     }
 
     pub(super) fn condition(&self, query: &Query) -> Result<Condition, Problem> {
@@ -203,6 +277,7 @@ impl Store {
                 );
                 return page(db, &sql);
             }
+            self.clear(db);
             // Which rows they are, and then their cells: carrying these along
             // while the rows are ordered takes too much in a wide table.
             let which = if end <= NEAR && self.saved(query).is_none() {
@@ -236,10 +311,13 @@ impl Store {
         })
     }
 
+    /// The table of the order that is saved for it, which is now the last used.
     fn saved(&self, query: &Query) -> Option<(String, u64)> {
-        let orders = locked(&self.orders);
-        let found = orders.saved.iter().find(|saved| saved.query == *query);
-        found.map(|saved| (saved.table.clone(), saved.rows))
+        let mut orders = locked(&self.orders);
+        let at = orders.saved.iter().position(|one| one.query == *query)?;
+        orders.saved[at..].rotate_left(1);
+        let saved = orders.saved.last()?;
+        Some((saved.table.clone(), saved.rows))
     }
 
     /// Orders the rows once, for every page of them.
@@ -253,34 +331,45 @@ impl Store {
         let table = {
             let mut orders = locked(&self.orders);
             orders.next += 1;
-            format!("order_{}", orders.next)
+            let table = format!("order_{}", orders.next);
+            // To be dropped, unless it gets to be whole.
+            orders.old.push(table.clone());
+            table
         };
         db.execute_batch(&format!("CREATE TABLE {table} (r BIGINT)"))?;
-        let filled = db.execute(
+        let rows = db.execute(
             &format!(
                 "INSERT INTO {table} SELECT rowid FROM t WHERE {} ORDER BY {order}",
                 condition.sql
             ),
             params_from_iter(bound(&condition.bound)),
-        );
-        let rows = match filled {
-            Ok(rows) => rows as u64,
-            Err(error) => {
-                let _ = db.execute_batch(&format!("DROP TABLE {table}"));
-                return Err(error);
-            }
-        };
+        )?;
         let mut orders = locked(&self.orders);
+        orders.old.retain(|old| *old != table);
         if orders.saved.len() == ORDERS {
             let oldest = orders.saved.remove(0);
-            let _ = db.execute_batch(&format!("DROP TABLE {}", oldest.table));
+            orders.old.push(oldest.table);
         }
         orders.saved.push(Saved {
             query: query.clone(),
             table: table.clone(),
-            rows,
+            rows: rows as u64,
         });
+        drop(orders);
+        self.clear(db);
         Ok(table)
+    }
+
+    /// Drops the orders that aren't kept. One that can't be now, for its
+    /// question was stopped, is the next time.
+    fn clear(&self, db: &Connection) {
+        let old = locked(&self.orders).old.clone();
+        for table in old {
+            let dropped = db.execute_batch(&format!("DROP TABLE IF EXISTS {table}"));
+            if dropped.is_ok() {
+                locked(&self.orders).old.retain(|old| *old != table);
+            }
+        }
     }
 
     pub(super) fn count(&self, query: &Query) -> Result<u64, Problem> {
@@ -404,8 +493,7 @@ impl Store {
                 )
             }
         };
-        let db = self.own()?;
-        let ask = || -> duckdb::Result<Groups> {
+        self.groups.ask(|db| {
             let own = || params_from_iter(bound(&condition.bound));
             let mut group = quote(&held.name);
             if matches!(held.how, How::Date(_)) {
@@ -431,8 +519,7 @@ impl Store {
                 groups.total = row.get(2)?;
             }
             Ok(groups)
-        };
-        ask().map_err(problem)
+        })
     }
 
     pub(super) fn values(&self, column: usize, limit: usize) -> Result<Vec<(Cell, u64)>, Problem> {
@@ -440,7 +527,7 @@ impl Store {
         let sql = format!(
             "SELECT {name}, count(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1 NULLS LAST LIMIT {limit}"
         );
-        counted(&self.own()?, &sql, &[]).map_err(problem)
+        self.alone(|db, _| counted(db, &sql, &[]).map_err(problem))
     }
 
     #[cfg(test)]
@@ -465,14 +552,18 @@ impl Store {
         kind: usize,
         began: &std::sync::mpsc::Sender<()>,
     ) -> Result<(), Problem> {
-        [&self.rows, &self.count, &self.summary][kind].ask(|db| {
+        let question = |db: &Connection| {
             let _ = began.send(());
             db.query_row(
                 "SELECT sum(a.range % 7 * b.range) FROM range(10000000) a, range(10000000) b",
                 [],
                 |_| Ok(()),
             )
-        })
+        };
+        match self.lanes().get(kind) {
+            Some(lane) => lane.ask(question),
+            None => self.alone(|db, _| question(db).map_err(problem)),
+        }
     }
 }
 
@@ -495,6 +586,40 @@ fn counted(db: &Connection, sql: &str, values: &[Bound]) -> duckdb::Result<Vec<(
         Ok((row.get(0)?, row.get(1)?))
     })?;
     found.collect()
+}
+
+/// Lets go of a store whose files have to go away now: stops who still asks
+/// it, and waits for them a little.
+pub(super) fn let_go(store: Arc<Store>) {
+    store.clone().stop();
+    let start = Instant::now();
+    while Arc::strong_count(&store) > 1 && start.elapsed() < PATIENCE {
+        thread::sleep(STEP);
+    }
+}
+
+/// A question that no other stops.
+pub(super) struct Alone {
+    stop: Arc<InterruptHandle>,
+    stopped: AtomicBool,
+}
+
+impl Alone {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+}
+
+/// While it lives, its question is among the ones to stop.
+struct Asking<'a> {
+    all: &'a Mutex<Vec<Arc<Alone>>>,
+    own: Arc<Alone>,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        locked(self.all).retain(|one| !Arc::ptr_eq(one, &self.own));
+    }
 }
 
 /// The connection of one kind of question: a new one stops the one under way.
@@ -524,6 +649,27 @@ impl Lane {
         })
     }
 
+    /// Leaves whoever is asking behind, as a newer question would; the turn
+    /// that does, for `press`.
+    fn supersede(&self) -> Option<u64> {
+        let mut state = locked(&self.state);
+        state.db.is_none().then(|| {
+            state.newest += 1;
+            state.newest
+        })
+    }
+
+    /// Stops the one under way, unless there was a newer one since. Whether it
+    /// was still at it.
+    fn press(&self, newest: u64) -> bool {
+        let state = locked(&self.state);
+        let busy = state.db.is_none() && state.newest == newest;
+        if busy {
+            self.stop.interrupt();
+        }
+        busy
+    }
+
     fn ask<T>(&self, question: impl Fn(&Connection) -> duckdb::Result<T>) -> Result<T, Problem> {
         let mut state = locked(&self.state);
         state.newest += 1;
@@ -536,10 +682,9 @@ impl Lane {
                 break db;
             }
             // The one under way is older: only the newest goes on here. Again
-            // and again, for it may be between two of its steps, where nothing
-            // hears it.
+            // and again, as in `Store::stop`.
             self.stop.interrupt();
-            let waited = self.free.wait_timeout(state, Duration::from_millis(5));
+            let waited = self.free.wait_timeout(state, STEP);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
         };
         drop(state);

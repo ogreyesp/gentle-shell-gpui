@@ -56,6 +56,10 @@ fn round(least: f64, most: f64) -> Option<Vec<(f64, f64)>> {
     }
 }
 
+/// The days there are to filter by, from 0001-01-01 to the one after
+/// 9999-12-31: no bar goes out of them.
+const YEARS: (i64, i64) = (-719_162, 2_932_897);
+
 /// The same for days, counted from 1970-01-01.
 pub fn days(first: i64, last: i64) -> Vec<(f64, f64)> {
     const MOST: i64 = 13;
@@ -88,8 +92,9 @@ pub fn days(first: i64, last: i64) -> Vec<(f64, f64)> {
             ends.push(first_of(month));
         }
     }
+    let inside = |end: i64| end.clamp(YEARS.0, YEARS.1) as f64;
     ends.windows(2)
-        .map(|two| (two[0] as f64, two[1] as f64))
+        .map(|two| (inside(two[0]), inside(two[1])))
         .collect()
 }
 
@@ -170,6 +175,22 @@ mod tests {
         assert_eq!(days(monday, monday), vec![(20_458., 20_459.)]);
         for (first, last) in [(monday, monday + 400), (-700_000, 2_000_000), (0, 4_000)] {
             holds(&days(first, last), first as f64, last as f64);
+        }
+    }
+
+    #[test]
+    fn days_stay_in_the_years_that_a_filter_takes() {
+        let (first, last) = (-719_162, 2_932_896);
+        for (from, to) in [
+            (first, last),
+            (last - 3, last),
+            (first, first),
+            (last, last),
+        ] {
+            let bars = days(from, to);
+            holds(&bars, from as f64, to as f64);
+            assert!(bars[0].0 >= first as f64, "{bars:?}");
+            assert!(bars[bars.len() - 1].1 <= last as f64 + 1., "{bars:?}");
         }
     }
 }

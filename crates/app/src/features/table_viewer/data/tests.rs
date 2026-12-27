@@ -71,15 +71,17 @@ impl Drop for Folder {
 }
 
 const SMALL: Limits = Limits {
+    first: 20 << 20,
     memory: 100 << 20,
     part: 8 << 20,
-    spare: None,
+    free: scratch::free,
 };
 /// Everything to the disk, in parts of nothing.
 const LARGE: Limits = Limits {
+    first: 0,
     memory: 0,
     part: 4 << 10,
-    spare: None,
+    free: scratch::free,
 };
 
 fn next(told: &mpsc::Receiver<Progress>) -> Progress {
@@ -289,7 +291,7 @@ fn a_copy_that_does_not_fit_is_not_begun() {
     let (_table, told) = folder.open(
         Source::File(path),
         Limits {
-            spare: Some(10),
+            free: |_| Some(10),
             ..LARGE
         },
     );
@@ -875,9 +877,9 @@ fn a_newer_question_stops_the_one_under_way() {
     in_time(|| {
         let folder = Folder::new();
         let (table, _) = folder.ready("a.csv", cities(1000));
-        // A question that would last minutes, on the connection of each kind.
+        // A question that would last hours, in the place of each kind.
         type Ask = fn(&Table) -> Result<(), Problem>;
-        let asks: [Ask; 3] = [
+        let asks: [Ask; 4] = [
             |table| table.rows(&Query::default(), 0, 5).map(drop),
             |table| {
                 table
@@ -888,6 +890,10 @@ fn a_newer_question_stops_the_one_under_way() {
                     .map(drop)
             },
             |table| table.summary(&Query::default(), 1).map(drop),
+            |table| {
+                let groups = table.groups(&Query::default(), 1, Measure::Count, 5);
+                groups.map(drop)
+            },
         ];
         for (kind, ask) in asks.into_iter().enumerate() {
             let (begin, began) = mpsc::channel();
@@ -897,7 +903,7 @@ fn a_newer_question_stops_the_one_under_way() {
             });
             began.recv_timeout(LIMIT).expect("it begins");
             // While it goes on, the other kinds are answered.
-            asks[(kind + 1) % 3](&table).unwrap();
+            asks[(kind + 1) % 4](&table).unwrap();
             assert!(!long.is_finished());
             let start = Instant::now();
             assert_eq!(ask(&table), Ok(()));
@@ -1208,4 +1214,478 @@ fn groups_and_values_go_from_the_largest() {
             3
         )
     );
+}
+
+/// As the view does when it goes away: its last word, with a question of its
+/// still under way in another thread.
+#[test]
+fn closing_stops_whatever_is_asked() {
+    in_time(|| {
+        let folder = Folder::new();
+        // `rows`, `count`, `summary`, `groups`, and `values`.
+        for kind in 0..5 {
+            let (table, _) = folder.ready("a.csv", cities(10));
+            let (begin, began) = mpsc::channel();
+            let long = thread::spawn({
+                let table = table.clone();
+                move || table.long_question(kind, &begin)
+            });
+            began.recv_timeout(LIMIT).expect("it begins");
+            table.cancel();
+            // Whoever asks after it is answered.
+            assert_eq!(table.count(&sorted(1, true)), Ok(10));
+            assert_eq!(table.values(1, 9).map(|all| all.len()), Ok(3));
+            drop(table);
+            assert_eq!(long.join().unwrap(), Err(Problem::Superseded), "{kind}");
+            folder.wait_for_none_left();
+        }
+    });
+}
+
+/// The file that is written beside another until it is whole.
+fn half(folder: &Folder) -> Option<PathBuf> {
+    let all = fs::read_dir(&folder.0).unwrap().flatten();
+    let mut names = all.map(|entry| entry.path());
+    names.find(|path| path.extension().is_some_and(|end| end == "tmp"))
+}
+
+#[test]
+fn an_export_stops_with_its_table_and_is_nobody_elses_until_it_ends() {
+    in_time(|| {
+        let folder = Folder::new();
+        let (table, _) = folder.ready("a.csv", cities(500_000));
+        let to = folder.file("out.csv", "mine");
+        let writing = thread::spawn({
+            let (table, to) = (table.clone(), to.clone());
+            move || table.export(&sorted(1, true), &to)
+        });
+        let start = Instant::now();
+        let path = loop {
+            if let Some(path) = half(&folder) {
+                break path;
+            }
+            assert!(start.elapsed() < LIMIT && !writing.is_finished());
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).map(|file| file.permissions().mode() & 0o777);
+            assert_eq!(mode.ok(), Some(0o600));
+        }
+        let _ = &path;
+        table.cancel();
+        drop(table);
+        assert_eq!(writing.join().unwrap(), Err(Problem::Superseded));
+        assert_eq!(fs::read_to_string(&to).unwrap(), "mine");
+        assert_eq!(half(&folder), None);
+        folder.wait_for_none_left();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_keeps_the_permissions_and_the_links_there_are() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let folder = Folder::new();
+    let (table, _) = folder.ready("a.csv", "a\n1\n");
+    let export = |to: &Path| table.export(&Query::default(), to);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let (old, new) = (folder.file("old.csv", "mine"), folder.0.join("new.csv"));
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!((export(&old), export(&new)), (Ok(1), Ok(1)));
+    assert_eq!(mode(&old), 0o640);
+    // A new one is as any other file of the user's.
+    assert_eq!(mode(&new), mode(&folder.0.join("a.csv")));
+
+    // Through a link, in another folder and written from there.
+    let there = folder.0.join("there");
+    fs::create_dir(&there).unwrap();
+    symlink("../old.csv", there.join("link.csv")).unwrap();
+    symlink("link.csv", there.join("twice.csv")).unwrap();
+    symlink("none.csv", there.join("empty.csv")).unwrap();
+    symlink("round.csv", there.join("round.csv")).unwrap();
+    fs::write(&old, "mine").unwrap();
+    for (link, real) in [("twice.csv", &old), ("empty.csv", &there.join("none.csv"))] {
+        assert_eq!(export(&there.join(link)), Ok(1));
+        let kind = fs::symlink_metadata(there.join(link)).unwrap().file_type();
+        assert!(kind.is_symlink(), "{link}");
+        assert_eq!(fs::read_to_string(real).unwrap(), "a\n1\n");
+    }
+    assert!(
+        fs::symlink_metadata(there.join("link.csv"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(mode(&old), 0o640);
+    assert!(export(&there.join("round.csv")).is_err());
+}
+
+#[test]
+fn an_export_can_have_the_longest_name() {
+    let folder = Folder::new();
+    let (table, _) = folder.ready("a.csv", "a\n1\n");
+    let to = folder.0.join("n".repeat(251) + ".csv");
+    assert_eq!(table.export(&Query::default(), &to), Ok(1));
+    assert_eq!(fs::read_to_string(&to).unwrap(), "a\n1\n");
+}
+
+// Where the copies are
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_is_not_only_ours_is_not_used() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let folder = Folder::new();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let theirs = folder.0.join("theirs");
+    fs::create_dir(&theirs).unwrap();
+    let bait = theirs.join("table-1-1");
+    fs::create_dir(&bait).unwrap();
+    symlink(&theirs, folder.copies()).unwrap();
+    fs::create_dir(folder.0.join("copies-1")).unwrap();
+    fs::set_permissions(folder.0.join("copies-1"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(folder.0.join("copies-2"), "a file").unwrap();
+    let (table, _) = folder.ready("a.csv", "a\n1\n");
+    // Nothing went through the link, nor away.
+    assert_eq!(fs::read_dir(&theirs).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(folder.0.join("copies-1")).unwrap().count(), 0);
+    let own = folder.0.join("copies-3");
+    assert_eq!(mode(&own), 0o700);
+    let of_table = fs::read_dir(&own)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path());
+    let of_table: Vec<_> = of_table.filter(|path| path.is_dir()).collect();
+    assert_eq!((of_table.len(), mode(&of_table[0])), (1, 0o700));
+    drop(table);
+}
+
+#[test]
+fn a_lock_that_nobody_lets_go_is_not_waited_for() {
+    in_time(|| {
+        let folder = Folder::new();
+        drop(folder.ready("a.csv", "a\n1\n"));
+        folder.wait_for_none_left();
+        let held = fs::File::options()
+            .write(true)
+            .open(folder.copies().join("lock"));
+        let held = held.unwrap();
+        held.lock().unwrap();
+        let (table, _) = folder.ready("a.csv", "a\n1\n");
+        assert_eq!(table.count(&Query::default()), Ok(1));
+        assert!(folder.left().is_empty());
+        // What a crash leaves in the other folder goes away too.
+        let left = folder.0.join("copies-1").join("table-1-1");
+        fs::create_dir(&left).unwrap();
+        drop(held);
+        let _new = folder.ready("b.csv", "a\n1\n");
+        assert!(!left.exists());
+        assert_eq!(folder.left().len(), 1);
+    });
+}
+
+// A file that changes while it is read, and the disk
+
+#[test]
+fn a_file_that_changes_while_it_is_read_is_told() {
+    in_time(|| {
+        let folder = Folder::new();
+        let text = cities(100_000);
+        type Change = fn(&Path, &str);
+        let changes: [(&str, Change); 3] = [
+            ("shorter", |path, text| {
+                let file = fs::File::options().write(true).open(path).unwrap();
+                file.set_len(text.len() as u64 / 2).unwrap();
+            }),
+            ("written over", |path, text| {
+                fs::write(path, text.replace("Lima", "Roma")).unwrap()
+            }),
+            ("longer", |path, text| {
+                fs::write(path, text.repeat(2)).unwrap()
+            }),
+        ];
+        for (name, change) in changes {
+            let path = folder.file("large.csv", &text);
+            let (tell, told) = mpsc::channel();
+            let (changing, own) = (std::cell::Cell::new(true), text.clone());
+            let of = path.clone();
+            let source = Source::File(path);
+            let table = Table::open_in(folder.copies(), LARGE, source, move |progress| {
+                let middle = matches!(progress, Progress::Reading(Some(cent)) if cent >= 20);
+                if middle && changing.replace(false) {
+                    change(&of, &own);
+                }
+                let _ = tell.send(progress);
+            });
+            let end = last(&told);
+            assert!(
+                matches!(&end, Progress::Stopped(meta) if meta.rows > 0),
+                "{name}: {end:?}"
+            );
+            assert!(table.changed(), "{name}");
+            table.resume();
+            assert!(matches!(last(&told), Progress::Ready(_)), "{name}");
+            assert!(!table.changed(), "{name}");
+        }
+    });
+}
+
+#[test]
+fn the_former_copy_is_gone_before_the_disk_is_measured() {
+    in_time(|| {
+        /// No room for two copies.
+        fn free(root: &Path) -> Option<u64> {
+            let all = fs::read_dir(root).into_iter().flatten().flatten();
+            let copies = all.filter(|entry| entry.path().join("table.duckdb").exists());
+            Some(if copies.count() == 0 {
+                u64::MAX >> 1
+            } else {
+                0
+            })
+        }
+        let folder = Folder::new();
+        let path = folder.file("large.csv", cities(5000));
+        let (table, told) = folder.open(Source::File(path), Limits { free, ..LARGE });
+        assert_eq!(ready(&told).rows, 5000);
+        table.resume();
+        assert_eq!(ready(&told).rows, 5000);
+        // Nor is it kept by a question that goes on.
+        let (begin, began) = mpsc::channel();
+        let long = thread::spawn({
+            let table = table.clone();
+            move || table.long_question(1, &begin)
+        });
+        began.recv_timeout(LIMIT).expect("it begins");
+        table.resume();
+        assert_eq!(ready(&told).rows, 5000);
+        assert_eq!(long.join().unwrap(), Err(Problem::Superseded));
+    });
+}
+
+// The orders that are saved
+
+fn orders(table: &Table) -> Vec<String> {
+    let sql = "SELECT table_name FROM duckdb_tables() WHERE table_name <> 't' ORDER BY 1";
+    let all = table.sql(sql).unwrap().into_iter();
+    all.map(|mut row| row.remove(0).unwrap()).collect()
+}
+
+#[test]
+fn the_order_used_last_is_the_one_that_stays() {
+    let folder = Folder::new();
+    let (table, _) = folder.ready("a.csv", cities(3000));
+    let far = |query: &Query| table.rows(query, 2000, 10).unwrap();
+    far(&sorted(0, true));
+    far(&sorted(1, true));
+    far(&sorted(2, true));
+    assert_eq!(orders(&table), ["order_1", "order_2", "order_3"]);
+    // Asked again, also by its count, the first is the newest.
+    far(&sorted(0, true));
+    far(&sorted(3, true));
+    assert_eq!(orders(&table), ["order_1", "order_3", "order_4"]);
+}
+
+#[test]
+fn an_order_that_could_not_be_dropped_is_dropped_later() {
+    let folder = Folder::new();
+    let (table, _) = folder.ready("a.csv", cities(3000));
+    let far = |column, descending| {
+        let rows = table.rows(&sorted(column, descending), 2000, 10);
+        assert_eq!(rows.map(|rows| rows.len()), Ok(10));
+    };
+    (0..3).for_each(|column| far(column, true));
+    // Somebody else has it in hand: the engine refuses.
+    table.sql("BEGIN").unwrap();
+    table.sql("DROP TABLE order_1").unwrap();
+    far(3, true);
+    table.sql("ROLLBACK").unwrap();
+    assert!(orders(&table).contains(&"order_1".to_string()));
+    far(3, true);
+    assert_eq!(orders(&table), ["order_2", "order_3", "order_4"]);
+}
+
+// Verifier's
+
+#[test]
+fn a_folder_never_has_the_name_of_one_that_is_being_closed() {
+    let folder = Folder::new();
+    let one = scratch::Scratch::new(&folder.copies()).unwrap();
+    let first = one.copy();
+    drop(one);
+    let two = scratch::Scratch::new(&folder.copies()).unwrap();
+    assert_ne!(two.copy(), first);
+}
+
+#[cfg(unix)]
+#[test]
+fn it_never_writes_over_the_file_it_read_though_it_moved() {
+    let folder = Folder::new();
+    let text = cities(10);
+    let (table, _) = folder.ready("a.csv", &text);
+    let moved = folder.0.join("moved.csv");
+    fs::rename(folder.0.join("a.csv"), &moved).unwrap();
+    let done = table.export(&sorted(0, true), &moved);
+    assert!(matches!(done, Err(Problem::Other(_))), "{done:?}");
+    assert_eq!(fs::read_to_string(&moved).unwrap(), text);
+}
+
+#[test]
+fn every_bar_of_days_can_be_filtered_by() {
+    use gentle_core::table_ask::day_of;
+    let folder = Folder::new();
+    let text = "day,x\n0001-01-01,1\n2026-01-05,1\n9999-12-31,1\n";
+    let (table, _) = folder.ready("a.csv", text);
+    let Shape::Bars(bars) = table.summary(&Query::default(), 0).unwrap().shape else {
+        panic!("no bars")
+    };
+    for bar in bars {
+        let filter = Filter::Dates {
+            column: 0,
+            from: Some(day_of(bar.from)),
+            to: Some(day_of(bar.to - 1.)),
+        };
+        assert_eq!(table.count(&only(filter)), Ok(bar.count), "{bar:?}");
+    }
+}
+
+#[test]
+fn it_never_writes_over_the_file_it_read_by_any_way_to_it() {
+    let folder = Folder::new();
+    let text = cities(10);
+    let (table, _) = folder.ready("a.csv", &text);
+    let path = folder.0.join("a.csv");
+    let (moved, other) = (folder.0.join("moved.csv"), folder.0.join("other.csv"));
+    fs::rename(&path, &moved).unwrap();
+    // Another one has its name now: neither of them.
+    fs::write(&path, "new").unwrap();
+    for to in [&moved, &path] {
+        let done = table.export(&sorted(0, true), to);
+        assert!(matches!(done, Err(Problem::Other(_))), "{to:?}: {done:?}");
+    }
+    #[cfg(unix)]
+    {
+        fs::hard_link(&moved, folder.0.join("hard.csv")).unwrap();
+        std::os::unix::fs::symlink(&moved, folder.0.join("link.csv")).unwrap();
+        for to in ["hard.csv", "link.csv"] {
+            assert!(table.export(&sorted(0, true), &folder.0.join(to)).is_err());
+        }
+    }
+    assert_eq!(fs::read_to_string(&moved).unwrap(), text);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    assert_eq!(table.export(&sorted(0, true), &other), Ok(10));
+}
+
+#[test]
+fn a_file_between_small_and_large_tells_its_first_rows_at_once() {
+    let folder = Folder::new();
+    let path = folder.file("a.csv", cities(1000));
+    let (table, told) = folder.open(
+        Source::File(path),
+        Limits {
+            first: 1000,
+            ..SMALL
+        },
+    );
+    let Progress::First { rows, .. } = next(&told) else {
+        panic!("no first rows")
+    };
+    assert_eq!(rows.len(), 200);
+    assert_eq!(ready(&told).rows, 1000);
+    assert!(!folder.left()[0].join("table.duckdb").exists());
+    drop(table);
+}
+
+#[test]
+fn what_a_crash_left_goes_away_when_the_app_starts() {
+    let folder = Folder::new();
+    scratch::sweep(&folder.copies());
+    assert!(!folder.copies().exists());
+    let (table, _) = folder.ready("a.csv", "a\n1\n");
+    let left = folder.copies().join("table-1-1");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join("lock"), "").unwrap();
+    fs::write(left.join("table.duckdb"), "his data").unwrap();
+    scratch::sweep(&folder.copies());
+    assert_eq!(folder.left().len(), 1);
+    assert!(!left.exists());
+    drop(table);
+}
+
+#[test]
+fn what_a_killed_export_left_goes_away_with_the_next_to_its_name() {
+    let folder = Folder::new();
+    let (table, _) = folder.ready("a.csv", "a\n1\n");
+    let to = folder.0.join("out.csv");
+    let own = std::process::id();
+    let half = |name: &str, process, next| {
+        folder
+            .0
+            .join(export::half_name(&folder.0.join(name), process, next))
+    };
+    let held = half("out.csv", 1, 7);
+    let stay = [
+        held.clone(),
+        half("other.csv", 1, 0),
+        // One of this app's, that may be about to be locked.
+        half("out.csv", own, 1 << 40),
+        folder.0.join(".gentle-table-mine.tmp"),
+        half("out.csv", 1, 0).with_extension("tmp2"),
+    ];
+    let dead = half("out.csv", 1, 0);
+    for path in stay.iter().chain([&dead]) {
+        fs::write(path, "his data").unwrap();
+    }
+    let lock = fs::File::options().write(true).open(&held).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(table.export(&Query::default(), &to), Ok(1));
+    assert!(!dead.exists());
+    for path in stay {
+        assert!(path.exists(), "{path:?}");
+    }
+}
+
+#[test]
+fn sentences_with_commas_are_one_column() {
+    let folder = Folder::new();
+    let text = "note\nhello, world\nyes\n\"quoted, too\"\nno\na, b, c\nfine\n";
+    let (table, meta) = folder.ready("a.csv", text);
+    assert_eq!(
+        (names(&meta), meta.rows, meta.unread_total),
+        (vec!["note"], 6, 0)
+    );
+    let found = column(&table, &Query::default(), 0);
+    assert_eq!(
+        found,
+        [
+            "hello, world",
+            "yes",
+            "quoted, too",
+            "no",
+            "a, b, c",
+            "fine"
+        ]
+    );
+    let to = folder.0.join("out.csv");
+    assert_eq!(table.export(&Query::default(), &to), Ok(6));
+    let written = fs::read_to_string(&to).unwrap();
+    assert!(
+        written.starts_with("note\n\"hello, world\"\nyes\n"),
+        "{written}"
+    );
+}
+
+#[test]
+fn a_very_long_cell_is_a_cell() {
+    let folder = Folder::new();
+    let long = "line, one\n".repeat(600_000);
+    let text = format!("id,note\n1,\"{long}\"\n2,x\n");
+    let path = folder.file("a.csv", text);
+    for limits in [SMALL, LARGE] {
+        let (table, told) = folder.open(Source::File(path.clone()), limits);
+        let meta = ready(&told);
+        assert_eq!((meta.rows, meta.unread_total), (2, 0));
+        let rows = table.rows(&Query::default(), 0, 5).unwrap();
+        assert_eq!(rows[0].cells[1].as_deref(), Some(&*long));
+    }
 }

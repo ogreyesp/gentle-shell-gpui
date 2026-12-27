@@ -57,6 +57,19 @@ fn the_reading_is_stopped_and_goes_on(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_reading_that_stops_by_itself_says_that_the_file_changed(cx: &mut TestAppContext) {
+    let mut s = opened(Fake::new(), cx);
+    s.fake.tell(s.fake.first());
+    s.fake.tell(Progress::Stopped(s.fake.meta()));
+    let note = "El archivo cambió mientras se leía. Solo están las primeras 6 filas.";
+    assert_eq!(s.says("table-changed"), note);
+    assert!(!s.shows("table-stopped"), "nobody stopped it");
+    s.click("table-read-again");
+    assert!(s.fake.asked().contains(&Asked::Resume));
+    assert!(!s.shows("table-changed"));
+}
+
+#[gpui::test]
 fn the_rows_that_could_not_be_read_are_listed_with_why(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let unread = |line, why| Unread {

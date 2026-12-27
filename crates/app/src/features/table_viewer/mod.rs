@@ -31,6 +31,11 @@ pub use window::{close as close_window, open as open_window};
 pub fn init(cx: &mut App) {
     settings::init(cx);
     snapshots::sweep(cx);
+    // Not in the tests: it looks at the real folder of the copies.
+    #[cfg(not(test))]
+    cx.background_executor()
+        .spawn(async { data::sweep() })
+        .detach();
 }
 
 /// A pane with a viewer of the file at `path`, whose rows `engine` gives.
