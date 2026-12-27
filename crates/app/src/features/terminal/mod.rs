@@ -1146,6 +1146,15 @@ impl TerminalView {
         !self.exited && self.shell_idle.as_ref().is_some_and(|shell| !shell.idle())
     }
 
+    /// The process of this computer's shell, while it runs: every program
+    /// started here is under it.
+    pub(crate) fn shell_pid(&self) -> Option<u32> {
+        self.shell_idle
+            .as_ref()
+            .filter(|_| !self.exited)
+            .map(ShellIdle::pid)
+    }
+
     /// OSC title if the shell set one, otherwise `user@cwd-leaf`.
     pub fn title(&self) -> SharedString {
         if let Some(title) = self.osc_title.as_ref().filter(|t| !t.trim().is_empty()) {

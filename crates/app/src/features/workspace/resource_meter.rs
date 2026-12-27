@@ -1,0 +1,738 @@
+//! What the title bar's meter asks the window (`features/resource_meter`):
+//! which conversations and terminals run on this computer and in which
+//! process, and going to one of them.
+
+use gentle_core::remote_machines::THIS_MACHINE;
+use pi_rpc::remote::relay::SessionInfo;
+
+use super::*;
+use crate::features::remote::{self, MachineState};
+use crate::features::resource_meter::{Place, PlaceKey, Places};
+use crate::features::terminal::TerminalView;
+
+/// The sessions of this computer's server, while it is there to say them.
+fn served(cx: &App) -> &[SessionInfo] {
+    remote::this_computer(cx)
+        .filter(|machine| machine.state == MachineState::Connected)
+        .map_or(&[], |machine| &machine.sessions)
+}
+
+impl Workspace {
+    /// Every conversation and terminal of this computer with a process now:
+    /// never those of another machine. An agent asleep has none.
+    pub(crate) fn measured_places(&self, cx: &App) -> Places {
+        let served = served(cx);
+        let (sessions, spaces) = self.all_sessions(cx);
+        let mut known: Vec<Place> = sessions
+            .into_iter()
+            .filter(|session| session.machine.is_none())
+            .filter_map(|session| {
+                let pid = self.session_process(&session.key, served, cx)?;
+                let working = match session.running_subagents {
+                    0 => None,
+                    1 => Some(language::text(cx, "meter.helpers.one")),
+                    n => {
+                        let many = language::text(cx, "meter.helpers.many");
+                        Some(many.replace("{}", &n.to_string()))
+                    }
+                };
+                Some(Place {
+                    key: PlaceKey::Session(session.key),
+                    pid,
+                    title: session.title,
+                    about: [Some(session.workspace.name), working]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                })
+            })
+            .collect();
+        let mut panes: Vec<_> = self.panes.iter().collect();
+        panes.sort_by_key(|(id, _)| **id);
+        known.extend(panes.into_iter().filter_map(|(id, pane)| {
+            let terminal = pane.item.view.clone().downcast::<TerminalView>().ok()?;
+            let (space, _) = self.pane_location(*id)?;
+            Some(Place {
+                key: PlaceKey::Terminal(*id),
+                pid: terminal.read(cx).shell_pid()?,
+                title: language::text(cx, "meter.terminal"),
+                about: vec![spaces[space].name.clone(), pane.title.to_string()],
+            })
+        }));
+        known.extend(self.floating_terminal.as_ref().and_then(|float| {
+            let terminal = float.view.read(cx);
+            Some(Place {
+                key: PlaceKey::FloatingTerminal,
+                pid: terminal.shell_pid()?,
+                title: language::text(cx, "meter.floating_terminal"),
+                about: vec![terminal.title().to_string()],
+            })
+        }));
+        let mut awake = served
+            .iter()
+            .filter(|info| !info.hibernated && info.error.is_none())
+            .peekable();
+        Places {
+            known,
+            unnamed: awake.peek().is_some() && awake.all(|info| info.pid.is_none()),
+        }
+    }
+
+    /// The process of the agent of session `key`: its tab's own, or the one
+    /// this computer's server says.
+    fn session_process(&self, key: &SessionKey, served: &[SessionInfo], cx: &App) -> Option<u32> {
+        let listed = |id: &str| served.iter().find(|info| info.id == id)?.pid;
+        match key {
+            SessionKey::Pane(id) => {
+                let agent = self.pane_agent(*id, cx)?;
+                let agent = agent.read(cx);
+                if let Some((pid, ..)) = agent.resources().backend {
+                    return Some(pid);
+                }
+                let followed = agent.remote_session().map(|at| at.session.as_str());
+                listed(agent.served().or(followed)?)
+            }
+            SessionKey::Saved { tab, leaf } => {
+                let mut tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+                let TabState::Unbuilt(saved) = &tabs.find(|found| found.id == *tab)?.state else {
+                    return None;
+                };
+                listed(saved.layout.leaves().get(*leaf)?.served.as_deref()?)
+            }
+            SessionKey::Detached { machine, session } => {
+                (machine == THIS_MACHINE).then(|| listed(session)).flatten()
+            }
+        }
+    }
+
+    /// Show what `key` names, over which nothing stays: it may be asked from
+    /// the meter's own window. Nothing happens when it is gone.
+    pub(crate) fn show_measured(
+        &mut self,
+        key: &PlaceKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match key {
+            PlaceKey::Session(SessionKey::Pane(pane)) | PlaceKey::Terminal(pane) => {
+                self.uncover_pane(*pane, window, cx);
+            }
+            PlaceKey::Session(key) => {
+                self.dismiss_floating_terminal(cx);
+                self.open_by_key(key, window, cx);
+            }
+            PlaceKey::FloatingTerminal => {
+                if self.floating_terminal.is_some() && !self.floating_terminal_visible() {
+                    self.on_toggle_floating_terminal(&ToggleFloatingTerminal, window, cx);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use gentle_core::resource_meter::Fit;
+    use gpui_kit::{
+        Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px, size,
+    };
+
+    use super::super::render::tests::drawn_workspace;
+    use super::super::{PaletteAction, Space, Workspace};
+    use crate::features::resource_meter::tests::{
+        APP, GB, MB, SERVER, Told, app_alone, drawn, is_open, measuring, on, process, rows, says,
+        watch,
+    };
+    use crate::features::resource_meter::{self, setting};
+    use crate::shared::{language, themes};
+
+    /// Every frame there is to draw: one lays the bar out, the next draws
+    /// for it.
+    fn draw(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        cx.run_until_parked();
+    }
+
+    fn wait(seconds: u64, cx: &mut VisualTestContext) {
+        for _ in 0..seconds {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            draw(cx);
+        }
+    }
+
+    fn press(selector: &'static str, cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(at, Modifiers::none());
+        draw(cx);
+    }
+
+    fn turn(setting: gentle_core::resource_meter::Setting, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| resource_meter::set(setting, cx));
+        draw(cx);
+    }
+
+    /// A workspace drawn `width` px wide with the meter off.
+    fn window(
+        told: &Told,
+        store: Option<PathBuf>,
+        width: f32,
+        scale: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        cx.update(|cx| watch(store, told, cx));
+        let space = Space::new("A workspace with a long name".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspace(cx, space, width, scale);
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            language::use_for_test("es", cx);
+            // The window takes its size from the interface's in each frame.
+            themes::set_interface_size((scale * 100.) as u16, cx);
+            window.activate_window();
+        });
+        draw(&mut cx);
+        (workspace, cx)
+    }
+
+    /// The app has one main window: this one goes before the next.
+    fn close(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+    }
+
+    /// The bounds of what the title bar must never lose, and whether each is
+    /// whole in the window.
+    fn essentials(cx: &mut VisualTestContext) -> Vec<(Bounds<Pixels>, bool)> {
+        let width = cx.update(|window, _| window.viewport_size().width);
+        ["title-floating-terminal", "title-bar-actions"]
+            .map(|selector| {
+                let bounds = cx.debug_bounds(selector).expect(selector);
+                let whole = bounds.left() >= px(0.) && bounds.right() <= width;
+                (bounds, whole)
+            })
+            .into()
+    }
+
+    /// S1, S7: beside the other buttons, in every window and interface size.
+    /// Where there is little room the figures go first, then the icons, and
+    /// no button is lost or moved by it, whatever the figures say.
+    #[gpui_kit::test]
+    fn it_yields_before_any_button_and_moves_none(cx: &mut TestAppContext) {
+        let mut found = Vec::new();
+        for scale in [0.8, 1., 1.5] {
+            for width in [1400., 1100., 800., 480.] {
+                let told = Told::default();
+                told.say(app_alone(9., 2600 * MB));
+                let (_, mut cx) = window(&told, None, width, scale, cx);
+                let off = essentials(&mut cx);
+                let rem = cx.update(|window, _| window.rem_size());
+                assert_eq!(rem, px(16. * scale));
+                turn(on(), &mut cx);
+                wait(2, &mut cx);
+                let small = essentials(&mut cx);
+                let fit = cx.update(|_, cx| drawn(cx));
+                found.push((scale, width, fit));
+                let at = format!("{width} px at {scale}: {fit:?}");
+                for ((before, whole), (now, still)) in off.iter().zip(&small) {
+                    assert!(!whole || *still, "{at}: a button is lost");
+                    assert_eq!(before.right(), now.right(), "{at}: a button moved");
+                }
+                assert_eq!(off[0].0, small[0].0, "{at}: the terminal's moved");
+                assert_eq!(
+                    cx.debug_bounds("resource-meter").is_some(),
+                    fit != Fit::Hidden,
+                    "{at}"
+                );
+                if let Some(meter) = cx.debug_bounds("resource-meter") {
+                    assert!(meter.right() <= small[0].0.left(), "{at}");
+                    // The workspace keeps its place at the left.
+                    assert!(small[1].0.left() >= px(150. * scale), "{at}");
+                }
+
+                told.say(app_alone(100., 15900 * MB));
+                wait(5, &mut cx);
+                if fit != Fit::Hidden {
+                    assert!(cx.update(|_, cx| says(cx)).contains("100\u{a0}%"), "{at}");
+                }
+                assert_eq!(essentials(&mut cx), small, "{at}: the figures move it");
+                close(&mut cx);
+            }
+        }
+        use Fit::{Full, Hidden, Icons};
+        let of = |scale: f32| -> Vec<Fit> {
+            let of = found.iter().filter(|(own, ..)| *own == scale);
+            of.map(|(.., fit)| *fit).collect()
+        };
+        assert_eq!(of(0.8), [Full, Full, Full, Icons]);
+        assert_eq!(of(1.), [Full, Full, Full, Icons]);
+        assert_eq!(of(1.5), [Full, Full, Icons, Hidden]);
+    }
+
+    /// S7: following a window resized, in both directions.
+    #[gpui_kit::test]
+    fn it_follows_the_window(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (_, mut cx) = window(&told, None, 1200., 1., cx);
+        turn(on(), &mut cx);
+        let mut seen = Vec::new();
+        let widths = (0..=14).map(|step| 1000. - 50. * step as f32);
+        for width in widths.clone().chain(widths.rev()) {
+            cx.simulate_resize(size(px(width), px(600.)));
+            draw(&mut cx);
+            let fit = cx.update(|_, cx| drawn(cx));
+            assert_eq!(
+                cx.debug_bounds("resource-meter").is_some(),
+                fit != Fit::Hidden
+            );
+            if seen.last() != Some(&fit) {
+                seen.push(fit);
+            }
+            // Out of sight, it isn't measured.
+            let every = cx.update(|_, cx| measuring(cx));
+            assert_eq!(every.is_some(), fit != Fit::Hidden, "{width}");
+        }
+        use Fit::{Full, Hidden, Icons};
+        assert_eq!(seen, [Full, Icons, Hidden, Icons, Full]);
+    }
+
+    /// S6, S8: off, nothing runs; with the bar every 5 s; with the detail
+    /// every 2 s; and nothing again once it is off.
+    #[gpui_kit::test]
+    fn it_measures_only_for_who_looks(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (_, mut cx) = window(&told, None, 1400., 1., cx);
+        let every = |cx: &mut VisualTestContext| cx.update(|_, cx| measuring(cx));
+        assert_eq!(every(&mut cx), None);
+        wait(60, &mut cx);
+        assert_eq!(told.reads(), 0, "off, nothing is measured");
+        assert!(cx.debug_bounds("resource-meter").is_none());
+
+        turn(on(), &mut cx);
+        assert_eq!(every(&mut cx), Some(Duration::from_secs(5)));
+        // One at once and another for the CPU, a second later.
+        assert_eq!(told.reads(), 1);
+        wait(1, &mut cx);
+        assert_eq!(told.reads(), 2);
+        wait(20, &mut cx);
+        assert_eq!(told.reads(), 6);
+
+        press("resource-meter", &mut cx);
+        assert_eq!(every(&mut cx), Some(Duration::from_secs(2)));
+        assert_eq!(told.reads(), 7, "the detail opens with what there is now");
+        wait(10, &mut cx);
+        assert_eq!(told.reads(), 12);
+        press("resource-meter", &mut cx);
+        assert_eq!(every(&mut cx), Some(Duration::from_secs(5)));
+
+        turn(on().turned(false), &mut cx);
+        assert_eq!(every(&mut cx), None);
+        let reads = told.reads();
+        wait(60, &mut cx);
+        assert_eq!(told.reads(), reads);
+        assert!(cx.debug_bounds("resource-meter").is_none());
+    }
+
+    /// S4: a press opens the detail and another one, or Esc, closes it.
+    #[gpui_kit::test]
+    fn a_press_opens_the_detail_and_a_press_or_esc_closes_it(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(vec![
+            process(APP, 1, 12., 99 * MB),
+            process(SERVER, 1, 0., 15 * MB),
+        ]);
+        let (_, mut cx) = window(&told, None, 1400., 1., cx);
+        turn(on(), &mut cx);
+        wait(1, &mut cx);
+        let shown = |cx: &mut VisualTestContext| {
+            let open = cx.update(|_, cx| is_open(cx));
+            assert_eq!(open, cx.debug_bounds("resource-meter-detail").is_some());
+            // The web pages step aside for it.
+            let covers = cx.update(|_, cx| crate::features::browser::popovers_open(cx));
+            assert_eq!(open, covers);
+            open
+        };
+        assert!(!shown(&mut cx));
+        press("resource-meter", &mut cx);
+        assert!(shown(&mut cx));
+        let names = cx.update(|_, cx| rows(cx));
+        let row = |name: &str, about: &str, mb| (name.into(), about.into(), mb);
+        assert_eq!(
+            names,
+            [
+                row("La app", "ventanas y dibujo", 99),
+                row("El servidor", "guarda tus sesiones", 15)
+            ]
+        );
+        let detail = cx.debug_bounds("resource-meter-detail").unwrap();
+        for selector in [
+            "resource-meter-detail-cpu",
+            "resource-meter-detail-memory",
+            "resource-meter-row-0",
+            "resource-meter-row-1",
+            "resource-meter-window",
+            "resource-meter-hide",
+        ] {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            assert!(bounds.left() >= detail.left() && bounds.right() <= detail.right());
+            assert!(bounds.bottom() <= detail.bottom(), "{selector}");
+        }
+        press("resource-meter", &mut cx);
+        assert!(!shown(&mut cx));
+        press("resource-meter", &mut cx);
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert!(!shown(&mut cx));
+        // The app and the server have no tab: a press stays there.
+        press("resource-meter", &mut cx);
+        press("resource-meter-row-0", &mut cx);
+        assert!(shown(&mut cx));
+    }
+
+    /// S4, S7: the detail fits in a narrow window and with a big interface.
+    #[gpui_kit::test]
+    fn the_detail_stays_in_the_window(cx: &mut TestAppContext) {
+        for (width, scale) in [(480., 0.8), (480., 1.), (800., 1.5), (1400., 1.5)] {
+            let told = Told::default();
+            told.say(app_alone(9., GB));
+            let (_, mut cx) = window(&told, None, width, scale, cx);
+            turn(on(), &mut cx);
+            press("resource-meter", &mut cx);
+            let at = format!("{width} px at {scale}");
+            let state = cx.update(|_, cx| (is_open(cx), drawn(cx)));
+            let detail = cx.debug_bounds("resource-meter-detail");
+            let detail = detail.unwrap_or_else(|| panic!("{at}: {state:?}"));
+            assert!(
+                detail.left() >= px(0.) && detail.right() <= px(width),
+                "{width} px at {scale}: {detail:?}"
+            );
+            for selector in ["resource-meter-window", "resource-meter-hide"] {
+                let button = cx.debug_bounds(selector).expect(selector);
+                assert!(button.right() <= detail.right(), "{width} px at {scale}");
+            }
+            close(&mut cx);
+        }
+    }
+
+    /// S5, S6: "Quitar de la barra" turns it off, saved, and it isn't
+    /// measured any more.
+    #[gpui_kit::test]
+    fn removing_it_from_the_bar_is_saved(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let store = dir.0.join("settings.json");
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (_, mut cx) = window(&told, Some(store.clone()), 1400., 1., cx);
+        turn(on(), &mut cx);
+        press("resource-meter", &mut cx);
+        press("resource-meter-hide", &mut cx);
+        assert!(cx.debug_bounds("resource-meter").is_none());
+        assert!(cx.debug_bounds("resource-meter-detail").is_none());
+        assert_eq!(
+            cx.update(|_, cx| (is_open(cx), measuring(cx))),
+            (false, None)
+        );
+        assert!(!cx.update(|_, cx| crate::features::browser::popovers_open(cx)));
+        let saved = themes::read_key(&store, gentle_core::resource_meter::KEY).unwrap();
+        assert_eq!(saved["show"], false);
+        // As the next launch reads it.
+        cx.update(|_, cx| {
+            watch(Some(store.clone()), &told, cx);
+            assert!(!setting(cx).measures());
+        });
+    }
+
+    /// S5: the detail in a window of its own goes on with the bar off, and
+    /// closing it ends the measuring.
+    #[gpui_kit::test]
+    fn the_detail_goes_on_in_its_own_window(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (_, mut cx) = window(&told, None, 1400., 1., cx);
+        let main = cx.update(|window, _| window.window_handle());
+        let windows = cx.update(|_, cx| cx.windows().len());
+        turn(on(), &mut cx);
+        press("resource-meter", &mut cx);
+        press("resource-meter-window", &mut cx);
+        assert!(!cx.update(|_, cx| is_open(cx)), "the popover gives way");
+        let own = cx.update(|_, cx| {
+            assert_eq!(cx.windows().len(), windows + 1);
+            assert_eq!(crate::shared::ui::main_window(cx), Some(main));
+            let mut own = cx.windows().into_iter();
+            own.find(|own| crate::shared::ui::is_side_window(own.window_id(), cx))
+                .expect("its window")
+        });
+        let mut there = VisualTestContext::from_window(own, &cx);
+        draw(&mut there);
+        for selector in ["resource-meter-row-0", "resource-meter-hide"] {
+            assert!(there.debug_bounds(selector).is_some(), "{selector}");
+        }
+        assert!(there.debug_bounds("resource-meter-window").is_none());
+
+        // Off from there: gone from the bar at once, and it goes on here.
+        press("resource-meter-hide", &mut there);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("resource-meter").is_none());
+        let every = |cx: &mut VisualTestContext| cx.update(|_, cx| measuring(cx));
+        assert_eq!(every(&mut cx), Some(Duration::from_secs(2)));
+        draw(&mut there);
+        assert!(there.debug_bounds("resource-meter-hide").is_none());
+        let reads = told.reads();
+        wait(4, &mut cx);
+        assert_eq!(told.reads(), reads + 2);
+
+        there.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(every(&mut cx), None);
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), windows);
+    }
+
+    /// A palette command turns it on and off.
+    #[gpui_kit::test]
+    fn the_palette_turns_it_on_and_off(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (workspace, mut cx) = window(&told, None, 1400., 1., cx);
+        for show in [true, false] {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.run_palette_action(PaletteAction::ShowResourceMeter(show), window, cx)
+                })
+            });
+            draw(&mut cx);
+            assert_eq!(cx.debug_bounds("resource-meter").is_some(), show);
+        }
+    }
+
+    #[cfg(unix)]
+    mod served {
+        use std::rc::Rc;
+
+        use gpui_kit::{AppContext as _, Focusable as _};
+        use pi_rpc::remote::relay::{Activity, SessionInfo};
+
+        use super::super::super::all_sessions::tests::{listed, serve};
+        use super::super::super::command_center::tests::{act, change_saved, launched};
+        use super::super::super::{NewTerminalTab, PaneKind};
+        use super::*;
+        use crate::features::terminal::TerminalView;
+
+        fn runs(id: &str, pid: Option<u32>, cwd: &str) -> SessionInfo {
+            SessionInfo {
+                pid,
+                ..listed(id, Activity::Idle, Some(cwd))
+            }
+        }
+
+        fn table() -> Vec<gentle_core::diagnostics::Process> {
+            vec![
+                process(APP, 1, 12., 99 * MB),
+                process(SERVER, 1, 0., 15 * MB),
+                process(21, SERVER, 76., 2000 * MB),
+                process(22, SERVER, 0., 156 * MB),
+                process(23, 21, 0., 48 * MB),
+            ]
+        }
+
+        fn names(cx: &mut VisualTestContext) -> Vec<(String, String, u64)> {
+            cx.update(|_, cx| rows(cx))
+        }
+
+        fn row(name: &str, about: &str, mb: u64) -> (String, String, u64) {
+            (name.into(), about.into(), mb)
+        }
+
+        /// S4, S9: each conversation of this computer by its title and its
+        /// workspace, whether its tab is open or not, and never one of
+        /// another machine; a press on it goes to its tab.
+        #[gpui_kit::test]
+        fn conversations_are_named_and_a_press_goes_to_their_tab(cx: &mut TestAppContext) {
+            let told = Told::default();
+            told.say(table());
+            cx.update(|cx| watch(None, &told, cx));
+            let (workspace, mut cx, started) = launched(cx);
+            let inside = std::env::temp_dir().to_string_lossy().into_owned();
+            // The other machine's pid is one of this computer's by chance.
+            let (_dir, _, _servers) = serve(
+                vec![
+                    runs("surface", Some(21), &inside),
+                    runs("pending", Some(22), &inside),
+                ],
+                vec![runs("far", Some(APP), &inside)],
+                &mut cx,
+            );
+            act(&workspace, &mut cx, |ws, _, _| {
+                change_saved(ws, 21, |pane| {
+                    pane.served = Some("surface".into());
+                    pane.title = Some("Surface panes".into());
+                });
+            });
+            cx.simulate_resize(size(px(1400.), px(900.)));
+            turn(on(), &mut cx);
+            wait(1, &mut cx);
+            assert_eq!(
+                names(&mut cx),
+                [
+                    row("Surface panes", "B", 2048),
+                    row("pending", "A", 156),
+                    row("The app", "windows and drawing", 99),
+                    row("The server", "keeps your sessions", 15),
+                ]
+            );
+            assert_eq!(
+                cx.update(|_, cx| says(cx)),
+                "Gentle Shell uses 9% of the CPU and 2.3\u{a0}GB of memory"
+            );
+
+            assert_eq!(started.get(), 0, "measuring starts no agent");
+            press("resource-meter", &mut cx);
+            press("resource-meter-row-0", &mut cx);
+            assert!(!cx.update(|_, cx| is_open(cx)));
+            workspace.read_with(&cx, |ws, _| {
+                assert_eq!((ws.current, ws.tab().unwrap().id), (1, 21));
+                assert!(ws.home.is_none());
+            });
+        }
+
+        /// S4: from the detail's own window too, which leaves the main one in
+        /// front of whatever covered it.
+        #[gpui_kit::test]
+        fn a_press_in_its_own_window_goes_to_the_tab(cx: &mut TestAppContext) {
+            let told = Told::default();
+            told.say(table());
+            cx.update(|cx| watch(None, &told, cx));
+            let (workspace, mut cx, _) = launched(cx);
+            let inside = std::env::temp_dir().to_string_lossy().into_owned();
+            let _served = serve(vec![runs("surface", Some(21), &inside)], vec![], &mut cx);
+            act(&workspace, &mut cx, |ws, _, _| {
+                change_saved(ws, 12, |pane| pane.served = Some("surface".into()));
+            });
+            cx.simulate_resize(size(px(1400.), px(900.)));
+            turn(on(), &mut cx);
+            press("resource-meter", &mut cx);
+            press("resource-meter-window", &mut cx);
+            let own = cx.update(|_, cx| {
+                let mut own = cx.windows().into_iter();
+                own.find(|own| crate::shared::ui::is_side_window(own.window_id(), cx))
+                    .expect("its window")
+            });
+            let mut there = VisualTestContext::from_window(own, &cx);
+            draw(&mut there);
+            press("resource-meter-row-0", &mut there);
+            draw(&mut cx);
+            workspace.read_with(&cx, |ws, _| {
+                assert_eq!((ws.current, ws.tab().unwrap().id), (0, 12));
+            });
+        }
+
+        /// A server from before the list said each agent's process: its
+        /// agents share one row, that goes nowhere.
+        #[gpui_kit::test]
+        fn an_older_servers_agents_share_a_row(cx: &mut TestAppContext) {
+            let told = Told::default();
+            told.say(table());
+            cx.update(|cx| watch(None, &told, cx));
+            let (_workspace, mut cx, _) = launched(cx);
+            let _served = serve(
+                vec![runs("surface", None, "/a"), runs("pending", None, "/b")],
+                vec![],
+                &mut cx,
+            );
+            cx.simulate_resize(size(px(1400.), px(900.)));
+            turn(on(), &mut cx);
+            assert_eq!(
+                names(&mut cx),
+                [
+                    row("Agents", "of all your conversations", 2204),
+                    row("The app", "windows and drawing", 99),
+                    row("The server", "keeps your sessions", 15),
+                ]
+            );
+        }
+
+        /// S2, S4: a terminal is what runs in its shell, in its workspace;
+        /// the real shell of a pane, found by its process.
+        #[gpui_kit::test]
+        fn a_terminal_is_its_shells_process(cx: &mut TestAppContext) {
+            use crate::shared::pane::{PaneFactories, PaneItem};
+            let told = Told::default();
+            cx.update(|cx| watch(None, &told, cx));
+            let (workspace, mut cx) = {
+                cx.executor().allow_parking();
+                let space = Space::new("api".into(), std::env::temp_dir());
+                drawn_workspace(cx, space, 1400., 1.)
+            };
+            cx.update(|_, cx| {
+                cx.set_reduce_motion(true);
+                cx.set_global(PaneFactories {
+                    terminal: Some(Rc::new(|cwd, window, cx| {
+                        let shell = || ("/bin/sh".to_owned(), Vec::new());
+                        let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
+                        PaneItem {
+                            kind: PaneKind::Terminal,
+                            focus: view.focus_handle(cx),
+                            view: view.into(),
+                            title: Rc::new(|_| "claude".into()),
+                            unsaved: None,
+                        }
+                    })),
+                    ..Default::default()
+                });
+            });
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.on_new_terminal_tab(&NewTerminalTab, window, cx)
+            });
+            let places = workspace.read_with(&cx, |ws, cx| ws.measured_places(cx));
+            let [terminal] = &places.known[..] else {
+                panic!("one terminal: {places:?}");
+            };
+            assert_eq!(terminal.title, "Terminal");
+            assert_eq!(terminal.about, ["api", "claude"]);
+            let shell = terminal.pid;
+            told.say(vec![
+                process(APP, 1, 0., 99 * MB),
+                process(shell, APP, 0., 2 * MB),
+                // No real process, such as the next shell's, has this pid.
+                process(u32::MAX, shell, 5., 116 * MB),
+            ]);
+            turn(on(), &mut cx);
+            assert_eq!(names(&mut cx)[0], row("Terminal", "api · claude", 118));
+
+            // Another tab on screen; the press comes back to it.
+            let pane = workspace.read_with(&cx, |ws, _| ws.focused_pane());
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.on_new_terminal_tab(&NewTerminalTab, window, cx)
+            });
+            assert_ne!(workspace.read_with(&cx, |ws, _| ws.focused_pane()), pane);
+            press("resource-meter", &mut cx);
+            press("resource-meter-row-0", &mut cx);
+            assert_eq!(workspace.read_with(&cx, |ws, _| ws.focused_pane()), pane);
+            cx.update(|window, cx| {
+                let focus = &workspace.read(cx).panes[&pane.unwrap()].item.focus;
+                assert!(focus.contains_focused(window, cx), "with the keyboard");
+            });
+        }
+    }
+
+    /// A press where the detail isn't closes it, as every popover of the bar.
+    #[gpui_kit::test]
+    fn a_press_elsewhere_closes_the_detail(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (_, mut cx) = window(&told, None, 1400., 1., cx);
+        turn(on(), &mut cx);
+        press("resource-meter", &mut cx);
+        cx.simulate_click(point(px(300.), px(500.)), Modifiers::none());
+        draw(&mut cx);
+        assert!(!cx.update(|_, cx| is_open(cx)));
+        assert!(cx.debug_bounds("resource-meter-detail").is_none());
+    }
+}

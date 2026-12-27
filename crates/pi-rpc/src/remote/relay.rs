@@ -2706,8 +2706,8 @@ impl Activity {
     }
 }
 
-/// One entry of `sessions`. `cwd`, `activity`, `since`, `error` and
-/// `sessionFile` are optional on the wire.
+/// One entry of `sessions`. `cwd`, `activity`, `since`, `error`,
+/// `sessionFile` and `pid` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2733,6 +2733,10 @@ pub struct SessionInfo {
     /// What it waits on, which a client answers without attaching when the
     /// server takes that ([`super::plain::answers_listed`]).
     pub question: Option<Question>,
+    /// Its agent's process on the server's machine, while it is awake: what
+    /// the app on that machine measures it by. `None` from a server that
+    /// doesn't say.
+    pub pid: Option<u32>,
 }
 
 impl SessionInfo {
@@ -2750,6 +2754,7 @@ impl SessionInfo {
             hibernated: false,
             session_file: None,
             question: None,
+            pid: None,
         }
     }
 
@@ -2782,6 +2787,9 @@ impl SessionInfo {
         if let Some(question) = &self.question {
             entry["question"] = question.to_json();
         }
+        if let Some(pid) = self.pid {
+            entry["pid"] = json!(pid);
+        }
         entry
     }
 }
@@ -2813,6 +2821,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
                 question: Question::parse(&entry["question"]),
+                pid: entry["pid"].as_u64().and_then(|pid| pid.try_into().ok()),
             })
         })
         .collect()
@@ -4672,6 +4681,35 @@ mod tests {
     }
 
     #[test]
+    fn a_session_says_its_agents_process_and_an_older_list_says_none() {
+        let list = [
+            SessionInfo {
+                pid: Some(4321),
+                ..SessionInfo::named("s", "web")
+            },
+            SessionInfo::named("asleep", "api"),
+        ];
+        let sent = sessions(&list);
+        assert_eq!(sent["sessions"][0]["pid"], 4321);
+        assert_eq!(sent["sessions"][1].get("pid"), None);
+        assert_eq!(parse_sessions(&sent), list);
+        for (pid, read) in [
+            ("7", Some(7)),
+            ("-1", None),
+            ("\"7\"", None),
+            ("5e10", None),
+        ] {
+            let odd = format!(
+                r#"{{"type":"sessions","sessions":[{{"id":"c","title":"t","pid":{pid}}}]}}"#
+            );
+            let odd = serde_json::from_str(&odd).unwrap();
+            assert_eq!(parse_sessions(&odd)[0].pid, read, "{pid}");
+        }
+        let old = json!({"type": "sessions", "sessions": [{"id": "c", "title": "t"}]});
+        assert_eq!(parse_sessions(&old), [SessionInfo::named("c", "t")]);
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -4686,6 +4724,7 @@ mod tests {
                 closed: true,
                 hibernated: false,
                 session_file: None,
+                pid: Some(77),
                 question: Question::parse(
                     &json!({"id": "q", "method": "select", "title": "Which?",
                     "options": ["A", "B"], "asked": 7}),

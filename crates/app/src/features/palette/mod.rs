@@ -92,6 +92,8 @@ pub enum PaletteAction {
     /// Resume the newest saved session of the shown workspace not already open.
     ContinueLastSession,
     ToggleSidebar,
+    /// Turn the title bar's CPU and memory figures on or off.
+    ShowResourceMeter(bool),
     /// Compact the vertical tab sidebar to its icon rail, or expand it.
     ToggleCompactSidebar,
     /// Move through the tab sidebar from the keyboard.
