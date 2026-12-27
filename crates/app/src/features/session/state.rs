@@ -375,6 +375,11 @@ impl Usage {
 pub(super) struct Dialog {
     pub(super) id: String,
     pub(super) method: UiMethod,
+    /// In Unix milliseconds, as a server says when a question came: an
+    /// `Instant` stops while the computer sleeps.
+    pub(super) asked_at: u64,
+    /// Whether `asked_at` is when it came, not when this tab got to it.
+    pub(super) known: bool,
 }
 
 /// What extensions put on screen through UI requests.
@@ -382,6 +387,12 @@ pub(super) struct Dialog {
 pub(super) struct ExtensionUi {
     /// Dialogs waiting for an answer; the front one shows.
     pub(super) dialogs: VecDeque<Dialog>,
+    /// When the ones a reconnection took away came, by id, and whether that is
+    /// known: it asks again those still open.
+    pub(super) asked_before: HashMap<String, (u64, bool)>,
+    /// Something came after what the tab attached to: a question from here
+    /// on is a new one. Until then it was already waiting there.
+    pub(super) live: bool,
     pub(super) statuses: BTreeMap<String, String>,
     pub(super) widgets: BTreeMap<String, Vec<String>>,
     /// Rate-limit usage extensions reported, by window (`seven_day`).
@@ -401,6 +412,8 @@ pub(super) struct TurnActivity {
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
+    /// The helpers being launched, until they are listed.
+    pub(super) launches: gentle_core::command_center::Launches,
     /// Helpers (`gentle-agents` widget).
     pub(super) agents: Option<gentle_core::activity::Activity>,
 }
@@ -421,9 +434,6 @@ pub(super) struct TodoIsland {
     pub(super) area: std::rc::Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     /// The panel column was drawn last frame (its width counts as the pane's).
     pub(super) panel_shown: std::cell::Cell<bool>,
-    /// The folded island floats over the conversation's top, which leaves it
-    /// room at its start.
-    pub(super) over_top: bool,
     /// ...over the conversation's right side, where a wide pane leaves room
     /// beside the centered column (else it takes its own width).
     pub(super) panel_floats: std::cell::Cell<bool>,
@@ -450,7 +460,6 @@ impl Default for TodoIsland {
             motion_at: Instant::now(),
             fresh: Vec::new(),
             area: Default::default(),
-            over_top: false,
             panel_shown: Default::default(),
             panel_floats: Default::default(),
             folded_outside_at: None,
@@ -1546,6 +1555,10 @@ pub(in crate::features::session) mod desktop {
         /// them; `None`-filled until a read carried them.
         pub(in crate::features::session) fn sections(&self) -> &sections::Sections {
             &self.sections
+        }
+
+        pub(in crate::features::session) fn sections_mut(&mut self) -> &mut sections::Sections {
+            &mut self.sections
         }
 
         /// Whether the session sections moved since the last call.

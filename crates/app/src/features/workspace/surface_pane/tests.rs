@@ -271,6 +271,40 @@ fn it_is_in_one_place_at_a_time(cx: &mut TestAppContext) {
     assert!(t.drawn(CARD) && !t.drawn(HERE));
 }
 
+/// With the Command center in the place of the tabs, the agent closing the
+/// surface takes its pane out behind it, and the window's tool leaves it for
+/// the session's tab, with the pane beside it.
+#[gpui::test]
+fn a_surface_moves_behind_the_command_center(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let home = |t: &mut Test| {
+        t.ws.update_in(&mut t.cx, |ws, window, cx| {
+            ws.show_command_center(window, cx)
+        });
+        t.settle();
+    };
+    let at_home = |t: &Test| t.ws.read_with(&t.cx, |ws, _| ws.home.is_some());
+    t.show(board(1));
+    t.click(PANE);
+    home(&mut t);
+    t.show(closed(2));
+    assert_eq!((t.panes(), at_home(&t)), (1, true));
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.reveal_pane(t.agent, window, cx)
+    });
+    t.show(board(3));
+    t.click(WINDOW);
+    home(&mut t);
+    let mut own = t.own_window();
+    own.update(|window, _| window.activate_window());
+    own.run_until_parked();
+    let at = own.debug_bounds(PANE).expect("the tool").center();
+    own.simulate_click(at, Modifiers::none());
+    let pane = t.pane();
+    assert_eq!((t.windows(), at_home(&t)), (1, false));
+    assert_eq!(t.leaves(), [t.agent, pane]);
+}
+
 /// Closing the pane is Back here: the agent goes on, asked nothing, with
 /// what was being done in it.
 #[gpui::test]

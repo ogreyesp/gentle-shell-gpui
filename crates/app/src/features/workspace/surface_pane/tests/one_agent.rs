@@ -757,6 +757,65 @@ mod server {
         }
     }
 
+    impl Test {
+        /// The conversation is chosen in Sessions, from the Command center.
+        fn choose(&mut self, saved: &Path) {
+            self.ws.update_in(&mut self.cx, |ws, window, cx| {
+                ws.show_command_center(window, cx);
+                ws.open_conversation(saved.into(), ws.root(), window, cx)
+            });
+            self.settle();
+        }
+    }
+
+    isolated_test! {
+        /// Chosen in Sessions, the conversation of a tab that knows only its
+        /// session shows that tab.
+        fn sessions_shows_the_tab_that_follows_its_session(t, dir, saved) {
+            t.saved_with_pane(&saved);
+            t.run("mine");
+            t.close(t.agent);
+            let _asked = t.serve(vec![session("mine", Some(&saved))]);
+            t.ws.update_in(&mut t.cx, |ws, window, cx| {
+                let cwd = ws.root();
+                let view = cx.new(|cx| {
+                    SessionView::new_served(cwd.clone(), "mine".into(), None, window, cx)
+                });
+                let tab = ws.agent_pane(view, cwd, None, window, cx);
+                ws.push_pane_tab(tab, window, cx);
+            });
+            let tab = t.focused();
+            t.choose(&saved);
+            assert_eq!((t.focused(), t.agents()), (tab, 1));
+        }
+    }
+
+    isolated_test! {
+        /// And that of a tab that couldn't start tries that one again.
+        fn sessions_tries_again_the_tab_that_could_not_start(t, dir, saved) {
+            use crate::features::remote::{MachineState, set_this_machine};
+
+            t.saved_with_pane(&saved);
+            t.close(t.agent);
+            t.cx.executor().allow_parking();
+            t.cx.update(|_, cx| {
+                cx.remove_global::<InertTestBackend>();
+                remote::load(None, None, false, cx);
+                set_this_machine(MachineState::Refused("down.".into()), cx);
+            });
+            t.click(OPEN);
+            let began = Instant::now();
+            while !t.drawn("backend-restart") {
+                assert!(began.elapsed() < Duration::from_secs(20), "it never failed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let asked = t.serve(Vec::new());
+            let chosen = t.starts(&asked, |t| t.choose(&saved));
+            assert_eq!(chosen, format!("open  {}", saved.display()));
+            assert_eq!(t.agents(), 1);
+        }
+    }
+
     isolated_test! {
         /// A canvas's agent is followed as well, in the canvas.
         fn a_canvas_follows_its_agent(t, dir, saved) {

@@ -1,5 +1,5 @@
-//! The folded task island floats over the top of the conversation, which
-//! leaves it room there: at its start, nothing is under it.
+//! The folded task island and the start of the conversation: nothing is under
+//! it there, also when the tasks arrive with the start in view.
 
 use gentle_core::tools::TodoTask;
 use gpui_kit::{
@@ -27,7 +27,7 @@ fn tasks(view: &Entity<SessionView>, cx: &mut VisualTestContext, titles: &[&str]
     });
 }
 
-/// Frames until the conversation has the room the island asks for.
+/// Frames until the conversation is drawn as the island leaves it.
 fn settle(cx: &mut VisualTestContext) {
     for _ in 0..4 {
         cx.run_until_parked();

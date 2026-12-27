@@ -72,7 +72,8 @@ impl Workspace {
         let Some((space, index)) = self.pane_location(pane) else {
             return;
         };
-        let shown = self.current == space && self.spaces[space].active == index;
+        let shown =
+            self.home.is_none() && self.current == space && self.spaces[space].active == index;
         let elsewhere = window.focused(cx).filter(|_| {
             let surface = self.panes[&pane].surface_view();
             surface.is_some_and(|view| !view.read(cx).focus_handle().contains_focused(window, cx))

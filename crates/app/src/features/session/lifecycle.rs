@@ -98,7 +98,7 @@ impl SessionView {
         }
         if self.transcript.items.is_empty() {
             if self.needs_new_agent() {
-                self.start_again(window, cx);
+                self.start_unshown(window, cx);
             }
         } else {
             let waiting = language::text(cx, "session.lifecycle.reload_models");
@@ -156,7 +156,7 @@ impl SessionView {
         };
         if self.backend.started && never_ran {
             self.attach_served = self.follows_again(cx);
-            self.start_again(window, cx);
+            self.start_unshown(window, cx);
         }
     }
 
@@ -179,7 +179,7 @@ impl SessionView {
 
     /// Start a tab that shows nothing yet again: on the conversation its last
     /// start was to resume, or on a new one when there was none.
-    fn start_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_unshown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.backend.wanted_session.is_some() {
             self.restart_backend(window, cx);
         } else {
@@ -420,7 +420,7 @@ impl SessionView {
             // A tab not started yet starts in the saved mode anyway.
         } else if self.transcript.items.is_empty() {
             if self.needs_new_agent() {
-                self.start_again(window, cx);
+                self.start_unshown(window, cx);
             }
         } else {
             let waiting = mode_switch(cx, mode);
@@ -534,6 +534,7 @@ impl SessionView {
         self.expanded.clear();
         self.live = view::Live::default();
         self.extension.dialogs.clear();
+        self.extension.asked_before.clear();
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.activity.agents = None;
@@ -639,6 +640,7 @@ impl SessionView {
                 let _ = this.update(cx, |this, cx| {
                     this.backend.status = BackendStatus::Failed(why);
                     this.backend.launching_session = None;
+                    this.sync_chrome(cx);
                     cx.notify();
                 });
                 return;
@@ -757,6 +759,7 @@ impl SessionView {
                             let _ = this.update(cx, |this, cx| {
                                 this.backend.status = BackendStatus::Failed(why);
                                 this.backend.launching_session = None;
+                                this.sync_chrome(cx);
                                 cx.notify();
                             });
                             return;
@@ -879,8 +882,12 @@ impl SessionView {
         if let Some(path) = self.backend.pending_session.clone() {
             self.open_session(path, cx);
         }
+        self.run_pending_prompt(cx);
+    }
+
+    pub(super) fn run_pending_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(prompt) = self.backend.pending_prompt.take() {
-            self.run_text(prompt, cx);
+            self.run_from_outside(prompt, cx);
         }
     }
 
@@ -891,6 +898,7 @@ impl SessionView {
             return;
         };
         self.reconnecting = false;
+        self.remote_shown = None;
         self._io = Task::ready(());
         match crate::features::remote::follow(&at, cx) {
             Ok((session, rx)) => {
@@ -1002,6 +1010,8 @@ impl SessionView {
             seeded: self.prompt_history.clone(),
         });
         self.backend.startup.file_shown();
+        // A tab in the background isn't drawn, which would do it.
+        self.sync_view(cx);
         cx.notify();
     }
 
@@ -1079,9 +1089,19 @@ impl SessionView {
         self.runs_on
             .get_or_insert(gentle_core::backend::Backend::Command { prefix: Vec::new() });
         self.backend.status = BackendStatus::Ready(Link::Local(process));
+        self.run_pending_actions(cx);
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;
         });
+    }
+
+    /// Write `mark` to the stand-in backend, the way answers go: whatever was
+    /// sent before reaches it first. False when nothing reads it any more.
+    #[cfg(all(test, unix))]
+    pub(crate) fn mark(&self, mark: &str) -> bool {
+        let answer = pi_rpc::UiAnswer::Value(String::new());
+        self.link()
+            .is_some_and(|link| link.respond_ui(mark, answer).is_ok())
     }
 }
 
