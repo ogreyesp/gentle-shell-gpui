@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 
 use super::json_edit::{Doc, Step};
+use super::reasons::{Field, ServerProblem};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Server {
@@ -15,7 +16,7 @@ pub struct Server {
     /// How the user's file leaves it, when that is where it is defined.
     pub everywhere: Option<bool>,
     /// Why Pi doesn't load it.
-    pub problem: Option<String>,
+    pub problem: Option<ServerProblem>,
 }
 
 /// What the tools of `server` start with.
@@ -45,7 +46,7 @@ pub fn servers(user: Option<&Value>, project: Option<&Value>) -> Vec<Server> {
             let known = found
                 .iter()
                 .position(|server| server.name == name && server.problem.is_none());
-            let refused = |problem: String| Server {
+            let refused = |problem: ServerProblem| Server {
                 name: name.clone(),
                 project,
                 on: false,
@@ -66,10 +67,7 @@ pub fn servers(user: Option<&Value>, project: Option<&Value>) -> Vec<Server> {
                             found[at].on = on;
                         }
                     }
-                    None => found.push(refused(
-                        "This project only turns it on or off, and it isn't among your servers."
-                            .into(),
-                    )),
+                    None => found.push(refused(ServerProblem::OnlyChanges)),
                 }
                 continue;
             }
@@ -79,11 +77,10 @@ pub fn servers(user: Option<&Value>, project: Option<&Value>) -> Vec<Server> {
                     && tool_prefix(&other.name) == tool_prefix(&name)
             });
             let problem = problem(&name, &entry)
-                .or_else(|| clash.map(|other| format!("Its name is taken by \"{}\".", other.name)))
+                .or_else(|| clash.map(|other| ServerProblem::NameTaken(other.name.clone())))
                 .or_else(|| {
-                    (project && entry.get("url").is_some() && entry.get("auth").is_some()).then(
-                        || "A project's server can't use your sign-ins (\"auth\").".to_string(),
-                    )
+                    (project && entry.get("url").is_some() && entry.get("auth").is_some())
+                        .then_some(ServerProblem::ProjectAuth)
                 });
             if let Some(problem) = problem {
                 found.push(refused(problem));
@@ -106,17 +103,17 @@ pub fn servers(user: Option<&Value>, project: Option<&Value>) -> Vec<Server> {
 }
 
 /// Why Pi refuses `entry`, naming its fields and never what they hold.
-fn problem(name: &str, entry: &Value) -> Option<String> {
-    let said = |text: &str| Some(text.to_string());
+fn problem(name: &str, entry: &Value) -> Option<ServerProblem> {
+    let field = |field: Field| Some(ServerProblem::Field(field));
     if name.is_empty()
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     {
-        return said("Its name may only have letters, digits, \"_\" and \"-\".");
+        return Some(ServerProblem::BadName);
     }
     let Some(fields) = entry.as_object() else {
-        return said("Its entry isn't an object.");
+        return Some(ServerProblem::NotObject);
     };
     let texts = |value: &Value| {
         value
@@ -127,28 +124,28 @@ fn problem(name: &str, entry: &Value) -> Option<String> {
         fields.get(key).is_some_and(|value| !right(value))
     };
     if wrong("enabled", &Value::is_boolean) {
-        return said("Its \"enabled\" isn't true or false.");
+        return field(Field::Enabled);
     }
     if wrong("description", &Value::is_string) {
-        return said("Its \"description\" isn't text.");
+        return field(Field::Description);
     }
     if wrong("timeout", &|value| {
         value.as_f64().is_some_and(|seconds| seconds > 0.0)
     }) {
-        return said("Its \"timeout\" isn't a number of seconds.");
+        return field(Field::Timeout);
     }
     let kind = fields.get("type").map(|kind| kind.as_str().unwrap_or(""));
     if kind == Some("sse") {
-        return said("It uses SSE, which isn't supported: it needs its HTTP address.");
+        return Some(ServerProblem::Sse);
     }
     if let Some(url) = fields.get("url").and_then(Value::as_str)
         && matches!(kind, None | Some("http" | "streamable-http"))
     {
         if !url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
-            return said("Its \"url\" isn't an http or https address.");
+            return field(Field::Url);
         }
         if wrong("headers", &texts) {
-            return said("Its \"headers\" aren't all text.");
+            return field(Field::Headers);
         }
         return None;
     }
@@ -158,17 +155,17 @@ fn problem(name: &str, entry: &Value) -> Option<String> {
                 .as_array()
                 .is_some_and(|args| args.iter().all(Value::is_string))
         }) {
-            return said("Its \"args\" aren't a list of texts.");
+            return field(Field::Args);
         }
         if wrong("env", &texts) {
-            return said("Its \"env\" isn't all text.");
+            return field(Field::Env);
         }
         if wrong("cwd", &Value::is_string) {
-            return said("Its \"cwd\" isn't text.");
+            return field(Field::Cwd);
         }
         return None;
     }
-    said("It has neither a \"command\" nor a \"url\" to connect to.")
+    Some(ServerProblem::NoConnection)
 }
 
 const SERVERS: Step = Step::Key("mcpServers");
@@ -297,8 +294,28 @@ mod tests {
                 "auth"
             ]
         );
+        let field = |field| Some(ServerProblem::Field(field));
+        let why: Vec<_> = all
+            .iter()
+            .filter_map(|server| server.problem.clone())
+            .collect();
+        assert_eq!(why[0], ServerProblem::BadName);
+        assert_eq!(why[1], ServerProblem::NotObject);
+        assert_eq!(why[2], ServerProblem::NoConnection);
+        assert_eq!(why[3], ServerProblem::Sse);
+        for (at, wrong) in [
+            (4, Field::Url),
+            (5, Field::Args),
+            (6, Field::Env),
+            (7, Field::Enabled),
+        ] {
+            assert_eq!(Some(why[at].clone()), field(wrong));
+        }
+        assert_eq!(why[8], ServerProblem::NameTaken("same-name".into()));
+        assert_eq!(why[9], ServerProblem::OnlyChanges);
+        assert_eq!(why[10], ServerProblem::ProjectAuth);
         for server in &all {
-            let problem = server.problem.clone().unwrap_or_default();
+            let problem = format!("{:?}", server.problem);
             assert!(!problem.contains("s3cret"), "{problem}");
         }
         // An override with more than Pi lets it change is left out: the

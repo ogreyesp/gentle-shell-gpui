@@ -58,11 +58,12 @@ fn trusting_applies_and_tells_once(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn trust_that_isnt_saved_is_said_and_applies_nothing(cx: &mut TestAppContext) {
     let mut s = asked(&[], cx);
-    *s.fake.trust_fails.lock().unwrap() = Some("No se pudo guardar trust.json".into());
+    *s.fake.trust_fails.lock().unwrap() = Some(Refusal::NotJson("trust.json".into()));
     s.click("project-trust-give");
     assert_eq!(
         s.says("project-footer"),
-        "No se pudo guardar trust.json 1 cambio · libera 365 tokens en cada conversación"
+        "trust.json no es un JSON válido. No se aplicó nada: corrígelo y vuelve a intentarlo. \
+         1 cambio · libera 365 tokens en cada conversación"
     );
     assert!(untouched(&s));
 }

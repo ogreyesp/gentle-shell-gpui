@@ -89,14 +89,15 @@ fn it_can_be_saved_for_every_project(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn what_fails_is_said_and_the_changes_stay(cx: &mut TestAppContext) {
     let mut s = screen(cx);
-    *s.fake.fails.lock().unwrap() = Some("No se pudo escribir settings.json".into());
+    *s.fake.fails.lock().unwrap() =
+        Some(Refusal::Unwritable("settings.json".into(), Cause::Denied));
     s.click("project-switch-confluence");
     s.click("project-apply");
     assert!(s.shows("project-failed") && !is_on(&mut s, "project-switch-confluence"));
     assert_eq!(
         s.says("project-footer"),
-        "No se pudo escribir settings.json \
-         1 cambio · libera 4,6 k tokens en cada conversación"
+        "No se pudo escribir settings.json: falta permiso. No se aplicó nada: \
+         revisa el archivo y vuelve a intentarlo. 1 cambio · libera 4,6 k tokens en cada conversación"
     );
     assert_eq!((s.applied_told(), s.fake.reads()), (0, 1));
     *s.fake.fails.lock().unwrap() = None;

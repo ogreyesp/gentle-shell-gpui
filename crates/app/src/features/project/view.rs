@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gentle_core::project_inventory::reasons::Refusal;
 use gentle_core::project_inventory::{Change, Context as Usage, Inventory, Scope, Uses};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -15,11 +16,14 @@ use super::data::{self, Trust};
 use crate::shared::{language, ui};
 
 mod list;
+mod reasons;
 mod render;
 
 pub(super) use list::Filter;
 #[cfg(test)]
 pub(super) use list::{adjusted, rows, tokens};
+#[cfg(test)]
+pub(super) use reasons::{problem, refusal};
 
 /// Shown again this long after it was read, it reads again.
 pub(super) const STALE: Duration = Duration::from_secs(5 * 60);
@@ -65,7 +69,7 @@ type Asked<R> = Arc<dyn Fn(&Path) -> R + Send + Sync>;
 type Count = dyn Fn(&Inventory) -> HashMap<String, Uses> + Send + Sync;
 type Measure = dyn Fn(&Path, usize, usize) -> Option<Usage> + Send + Sync;
 type Preview = dyn Fn(&Inventory, &[Change]) -> Inventory + Send + Sync;
-type Write = dyn Fn(&Inventory, &[Change], Scope) -> Result<(), String> + Send + Sync;
+type Write = dyn Fn(&Inventory, &[Change], Scope) -> Result<(), Refusal> + Send + Sync;
 
 /// The calls that read and write the files, all blocking: [`data`]'s with the
 /// homes of now, and a test's own.
@@ -78,7 +82,7 @@ pub(crate) struct Files {
     pub with_changes: Arc<Preview>,
     pub apply: Arc<Write>,
     pub trust: Asked<Trust>,
-    pub give_trust: Asked<Result<(), String>>,
+    pub give_trust: Asked<Result<(), Refusal>>,
 }
 
 /// The homes agents read where they run, once the app knows them.
@@ -146,7 +150,7 @@ pub struct ProjectView {
     scope: Scope,
     step: Step,
     /// Why the last Apply wrote nothing.
-    failed: Option<String>,
+    failed: Option<Refusal>,
     filter: Filter,
     query: String,
     /// The search field, made in the window it is drawn in: it hears the
@@ -420,14 +424,14 @@ impl ProjectView {
         let writing = cx.background_executor().spawn(work);
         // Not the view's: what is half written goes on to its end.
         cx.spawn(async move |this, cx| {
-            let done: Result<Option<Vec<String>>, String> = writing.await;
+            let done: Result<Option<Vec<String>>, Refusal> = writing.await;
             let _ = this.update(cx, |this, cx| this.was_written(done, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn was_written(&mut self, done: Result<Option<Vec<String>>, String>, cx: &mut Context<Self>) {
+    fn was_written(&mut self, done: Result<Option<Vec<String>>, Refusal>, cx: &mut Context<Self>) {
         self.step = Step::Changes;
         match done {
             Ok(Some(there)) => self.step = Step::Trust(there),

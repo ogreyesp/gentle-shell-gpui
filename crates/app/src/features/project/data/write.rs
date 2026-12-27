@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gentle_core::project_inventory::json_edit::{Doc, Step};
 use gentle_core::project_inventory::patterns::{self, Rule, Target};
+use gentle_core::project_inventory::reasons::Refusal;
 use gentle_core::project_inventory::sources::Source;
 use gentle_core::project_inventory::{Change, Scope, mcp};
 use serde_json::{Value, json};
@@ -37,7 +38,7 @@ struct Edited {
 }
 
 impl Edited {
-    fn open(place: &Place, file: &str, project: bool) -> Result<Self, String> {
+    fn open(place: &Place, file: &str, project: bool) -> Result<Self, Refusal> {
         let name = match (file, project) {
             ("mcp.json", true) => ".pi/mcp.json",
             ("mcp.json", false) => "mcp.json",
@@ -45,8 +46,7 @@ impl Edited {
             (_, false) => "settings.json",
         };
         let path = place.file(file, project);
-        let found =
-            read(&path).map_err(|unread| format!("{} Nothing was changed.", unread.why(name)))?;
+        let found = read(&path).map_err(|unread| unread.refusal(name))?;
         let (before, doc) = found.map_or((None, Doc::new()), |(text, doc)| (Some(text), doc));
         Ok(Self {
             path,
@@ -58,15 +58,15 @@ impl Edited {
     }
 
     /// The error of a value that isn't what Pi expects there.
-    fn wrong(&self, key: &str) -> String {
-        format!(
-            "\"{key}\" in {} isn't what Pi expects, so it is left as it is. Nothing was changed.",
-            self.name
-        )
+    fn wrong(&self, key: &'static str) -> Refusal {
+        Refusal::Unexpected {
+            file: self.name.into(),
+            key,
+        }
     }
 
     /// Refuse to put a `key` where there is something of another shape.
-    fn expect(&self, key: &str, right: fn(&Value) -> bool) -> Result<(), String> {
+    fn expect(&self, key: &'static str, right: fn(&Value) -> bool) -> Result<(), Refusal> {
         match self.doc.value().get(key) {
             Some(value) if !right(value) => Err(self.wrong(key)),
             _ => Ok(()),
@@ -94,7 +94,7 @@ struct Files<'a> {
 }
 
 impl Files<'_> {
-    fn file(&mut self, name: &str, project: bool) -> Result<&mut Edited, String> {
+    fn file(&mut self, name: &str, project: bool) -> Result<&mut Edited, Refusal> {
         let path = self.place.file(name, project);
         let at = match self.open.iter().position(|file| file.path == path) {
             Some(at) => at,
@@ -107,7 +107,7 @@ impl Files<'_> {
     }
 }
 
-pub(super) fn apply(place: &Place, changes: &[Change], scope: Scope) -> Result<(), String> {
+pub(super) fn apply(place: &Place, changes: &[Change], scope: Scope) -> Result<(), Refusal> {
     let trusted = trusting::trusted(place);
     let value = |name: &str, project: bool| match read(&place.file(name, project)) {
         Ok(found) => found
@@ -136,21 +136,13 @@ pub(super) fn apply(place: &Place, changes: &[Change], scope: Scope) -> Result<(
         });
         match server {
             Some(server) => switch_server(&mut files, server, change.on, scope)?,
-            None => {
-                return Err(
-                    "Something you changed is no longer there. Nothing was changed: look at the list again."
-                        .into(),
-                );
-            }
+            None => return Err(Refusal::Gone),
         }
     }
     let writes_here = files.open.iter().any(|file| file.project);
     let drafts: Vec<Draft> = files.open.into_iter().filter_map(Edited::draft).collect();
     if writes_here && !drafts.is_empty() && trusting::trust(place) != Trust::Given {
-        return Err(
-            "This folder isn't trusted, so its agents wouldn't read the change. Nothing was changed."
-                .into(),
-        );
+        return Err(Refusal::Untrusted);
     }
     commit(&drafts)
 }
@@ -160,7 +152,7 @@ fn switch_server(
     server: &mcp::Server,
     on: bool,
     scope: Scope,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     // The project's own is only in the project.
     let own = server.everywhere.unwrap_or(server.on);
     if own != on && (server.project || scope == Scope::Everywhere) {
@@ -189,12 +181,9 @@ fn switch_skill(
     skill: &Skill,
     on: bool,
     scope: Scope,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     if skill.owner == Owner::Shell {
-        return Err(
-            "The skills that come with Gentle Shell can't be turned off. Nothing was changed."
-                .into(),
-        );
+        return Err(Refusal::BuiltIn);
     }
     let project = skill.owner.project();
     if project || scope == Scope::Everywhere {
@@ -211,7 +200,7 @@ fn switch_skill(
 }
 
 /// Turn `skill` in the file of whoever it belongs to.
-fn switch_own(files: &mut Files, skills: &[Skill], skill: &Skill, on: bool) -> Result<(), String> {
+fn switch_own(files: &mut Files, skills: &[Skill], skill: &Skill, on: bool) -> Result<(), Refusal> {
     let home = files.place.home_text();
     let project = skill.owner.project();
     let beside = |other: &&Skill| {
@@ -288,7 +277,7 @@ fn set_package_skills(doc: &mut Doc, at: usize, source: &str, list: Option<&[Str
 }
 
 /// Have the project say `want` of a skill of the user's, or nothing.
-fn say_here(files: &mut Files, skill: &Skill, want: Option<bool>) -> Result<(), String> {
+fn say_here(files: &mut Files, skill: &Skill, want: Option<bool>) -> Result<(), Refusal> {
     let place = files.place;
     let home = place.home_text();
     let file = files.file("settings.json", true)?;
@@ -354,7 +343,7 @@ fn say_here(files: &mut Files, skill: &Skill, want: Option<bool>) -> Result<(), 
 
 /// Write every draft or none: each file is read again first, and what was
 /// written goes back when a later one can't be.
-pub(super) fn commit(drafts: &[Draft]) -> Result<(), String> {
+pub(super) fn commit(drafts: &[Draft]) -> Result<(), Refusal> {
     let mut made = Vec::new();
     let result = write_all(drafts, &mut made);
     // A folder goes when nothing is left in it: the ones this made, if it
@@ -377,7 +366,7 @@ pub(super) fn commit(drafts: &[Draft]) -> Result<(), String> {
     result
 }
 
-fn write_all(drafts: &[Draft], made: &mut Vec<PathBuf>) -> Result<(), String> {
+fn write_all(drafts: &[Draft], made: &mut Vec<PathBuf>) -> Result<(), Refusal> {
     let mut locks = Vec::new();
     for draft in drafts {
         make_folder(&draft.path, made).map_err(|error| failed(draft, &error))?;
@@ -387,41 +376,33 @@ fn write_all(drafts: &[Draft], made: &mut Vec<PathBuf>) -> Result<(), String> {
     }
     for draft in drafts {
         if text_of(&draft.path).map_err(|error| failed(draft, &error))? != draft.before {
-            return Err(format!(
-                "{} changed while you were choosing. Nothing was changed: look at the list again.",
-                draft.name
-            ));
+            return Err(Refusal::Changed(draft.name.clone()));
         }
     }
     for (at, draft) in drafts.iter().enumerate() {
         let Err(error) = put(&draft.path, draft.after.as_deref()) else {
             continue;
         };
-        let left: Vec<&str> = drafts[..at]
+        let left: Vec<String> = drafts[..at]
             .iter()
             .filter(|draft| put(&draft.path, draft.before.as_deref()).is_err())
-            .map(|draft| draft.name.as_str())
+            .map(|draft| draft.name.clone())
             .collect();
         return Err(if left.is_empty() {
             failed(draft, &error)
         } else {
-            format!(
-                "{} couldn't be written ({}), and neither could {} be put back as it was.",
-                draft.name,
-                error.kind(),
-                left.join(", ")
-            )
+            Refusal::NotPutBack {
+                file: draft.name.clone(),
+                cause: error.kind().into(),
+                left,
+            }
         });
     }
     Ok(())
 }
 
-fn failed(draft: &Draft, error: &io::Error) -> String {
-    format!(
-        "{} couldn't be written ({}). Nothing was changed.",
-        draft.name,
-        error.kind()
-    )
+fn failed(draft: &Draft, error: &io::Error) -> Refusal {
+    Refusal::Unwritable(draft.name.clone(), error.kind().into())
 }
 
 fn text_of(path: &Path) -> io::Result<Option<String>> {

@@ -14,6 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::list::{self, tokens};
+use super::reasons;
 use super::*;
 use crate::shared::button::ActionButton;
 
@@ -126,7 +127,7 @@ fn states(item: &Item, cx: &App) -> Vec<(String, Hsla)> {
 /// Why a row isn't doing what its switch says.
 fn why(item: &Item, cx: &App) -> Option<String> {
     match &item.state {
-        State::Failed(why) => Some(why.clone()),
+        State::Failed(why) => Some(reasons::problem(why, cx)),
         State::Shadowed(by) => {
             Some(language::text(cx, "project.state.shadowed.why").replace("{path}", &short(by)))
         }
@@ -1018,11 +1019,12 @@ impl ProjectView {
             move |this, ix, cx| this.save_for(scopes[ix], cx),
             cx,
         );
-        foot.aria_label(match &self.failed {
+        let failed = self.failed.as_ref().map(|why| reasons::refusal(why, cx));
+        foot.aria_label(match &failed {
             Some(why) => format!("{why} {said}"),
             None => said,
         })
-        .children(self.failed.clone().map(|why| {
+        .children(failed.map(|why| {
             h_flex()
                 .debug_selector(|| "project-failed".into())
                 .items_start()

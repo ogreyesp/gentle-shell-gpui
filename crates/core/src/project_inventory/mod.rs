@@ -12,6 +12,7 @@ pub mod conversation;
 pub mod json_edit;
 pub mod mcp;
 pub mod patterns;
+pub mod reasons;
 pub mod skills;
 pub mod sources;
 pub mod trust;
@@ -50,8 +51,8 @@ pub enum State {
     Off,
     /// Another of the same name is loaded instead, from this file.
     Shadowed(PathBuf),
-    /// It is on and can't be loaded: why, to be shown.
-    Failed(String),
+    /// It is on and can't be loaded, and why.
+    Failed(reasons::Problem),
     /// An MCP server known to answer now.
     Connected,
 }

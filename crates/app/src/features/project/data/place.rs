@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use gentle_core::project_inventory::json_edit::Doc;
+use gentle_core::project_inventory::reasons::{Cause, Problem, Refusal};
 use gentle_core::sessions::ProjectCwds;
 use pi_rpc::Homes;
 
@@ -96,21 +97,31 @@ pub(super) fn read(path: &Path) -> Result<Option<(String, Doc)>, Unread> {
             .map(Some)
             .ok_or(Unread::NotJson),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Unread::Refused(error.kind())),
+        Err(error) => Err(Unread::Refused(error.kind().into())),
     }
 }
 
+/// Why a file couldn't be read; which one, whoever asked knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Unread {
     NotJson,
-    Refused(std::io::ErrorKind),
+    Refused(Cause),
 }
 
 impl Unread {
-    pub fn why(self, file: &str) -> String {
+    /// For the row of `file`.
+    pub fn problem(self, file: &str) -> Problem {
         match self {
-            Self::NotJson => format!("{file} isn't valid JSON, so Pi doesn't read it."),
-            Self::Refused(kind) => format!("{file} couldn't be read ({kind})."),
+            Self::NotJson => Problem::NotJson(file.into()),
+            Self::Refused(cause) => Problem::Unreadable(file.into(), cause),
+        }
+    }
+
+    /// For a change that needed `file`.
+    pub fn refusal(self, file: &str) -> Refusal {
+        match self {
+            Self::NotJson => Refusal::NotJson(file.into()),
+            Self::Refused(cause) => Refusal::Unreadable(file.into(), cause),
         }
     }
 }

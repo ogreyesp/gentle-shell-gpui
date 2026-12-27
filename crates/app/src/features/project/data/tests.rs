@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gentle_core::backend::Backend;
+use gentle_core::project_inventory::reasons::{Cause, Problem, Refusal};
 use gentle_core::project_inventory::{
     Change, Context, Fixed, Inventory, Item, Kind, Origin, Part, PartKind, Scope, State, Uses,
 };
@@ -102,7 +103,7 @@ impl World {
         listing::inventory(&self.place(), &self.path("work/app"))
     }
 
-    fn apply(&self, changes: &[(&str, bool)], scope: Scope) -> Result<(), String> {
+    fn apply(&self, changes: &[(&str, bool)], scope: Scope) -> Result<(), Refusal> {
         let changes: Vec<Change> = changes
             .iter()
             .map(|(id, on)| Change {
@@ -190,7 +191,7 @@ fn every_skill_is_listed_in_pis_order_with_where_it_comes_from() {
     let inventory = world.inventory();
     let shadowing = world.path("work/app/.agents/skills/both/SKILL.md");
     let package = || Origin::Package("kit".into());
-    let failed = State::Failed("Its SKILL.md has no description, so it isn't loaded.".into());
+    let failed = State::Failed(Problem::NoDescription);
     let found: Vec<_> = of_kind(&inventory, Kind::Skill)
         .into_iter()
         .map(|item| {
@@ -341,7 +342,7 @@ fn packages_extensions_and_broken_files_have_their_rows() {
         )
     };
     assert_eq!(row("kit"), (Origin::User, State::On, Some(Fixed::Kind), 2));
-    assert!(matches!(row("gone").1, State::Failed(_)));
+    assert_eq!(row("gone").1, State::Failed(Problem::NotInstalled));
     assert_eq!(
         row("hello"),
         (Origin::User, State::On, Some(Fixed::Kind), 0)
@@ -357,7 +358,7 @@ fn packages_extensions_and_broken_files_have_their_rows() {
     let broken = named(&inventory, Kind::Mcp, "mcp.json");
     assert_eq!(
         broken.state,
-        State::Failed("mcp.json isn't valid JSON, so Pi doesn't read it.".into())
+        State::Failed(Problem::NotJson("mcp.json".into()))
     );
 }
 
@@ -768,25 +769,34 @@ fn what_cant_be_changed_says_so_and_writes_nothing() {
     let inventory = world.inventory();
     let fixed = named(&inventory, Kind::Skill, "gentle-ai-pr").id.clone();
     let mine = named(&inventory, Kind::Skill, "mine").id.clone();
-    assert!(
-        world
-            .apply(&[(&mine, false), (&fixed, false)], Scope::Everywhere)
-            .is_err()
+    assert_eq!(
+        world.apply(&[(&mine, false), (&fixed, false)], Scope::Everywhere),
+        Err(Refusal::BuiltIn)
     );
-    assert!(
-        world
-            .apply(&[(&mine, false), ("skill:/gone", false)], Scope::Everywhere)
-            .is_err()
+    assert_eq!(
+        world.apply(&[(&mine, false), ("skill:/gone", false)], Scope::Everywhere),
+        Err(Refusal::Gone)
     );
     assert_eq!(world.text("agent/settings.json"), USER_SETTINGS);
 
     let broken = "{\"skills\": [\"s3cret\"";
     world.write("agent/settings.json", broken);
-    let error = world
-        .apply(&[(&mine, false)], Scope::Everywhere)
-        .unwrap_err();
-    assert!(!error.contains("s3cret"), "{error}");
+    assert_eq!(
+        world.apply(&[(&mine, false)], Scope::Everywhere),
+        Err(Refusal::NotJson("settings.json".into()))
+    );
     assert_eq!(world.text("agent/settings.json"), broken);
+
+    let strange = r#"{"skills": "all"}"#;
+    world.write("agent/settings.json", strange);
+    assert_eq!(
+        world.apply(&[(&mine, false)], Scope::Everywhere),
+        Err(Refusal::Unexpected {
+            file: "settings.json".into(),
+            key: "skills"
+        })
+    );
+    assert_eq!(world.text("agent/settings.json"), strange);
 }
 
 #[test]
@@ -794,7 +804,10 @@ fn a_folder_that_isnt_trusted_is_not_written() {
     let world = World::new("asks");
     world.skill("home/.agents/skills/mine", "mine");
     let mine = named(&world.inventory(), Kind::Skill, "mine").id.clone();
-    assert!(world.apply(&[(&mine, false)], Scope::Project).is_err());
+    assert_eq!(
+        world.apply(&[(&mine, false)], Scope::Project),
+        Err(Refusal::Untrusted)
+    );
     assert!(!world.path("work/app/.pi").exists());
     trusting::give(&world.place()).unwrap();
     world.apply(&[(&mine, false)], Scope::Project).unwrap();
@@ -817,7 +830,10 @@ fn a_file_changed_meanwhile_is_not_written_over() {
         before: Some(before.into()),
         after: Some("{\"x\": 1}".into()),
     };
-    assert!(write::commit(&[draft(&first, "{}"), draft(&second, "{}")]).is_err());
+    assert_eq!(
+        write::commit(&[draft(&first, "{}"), draft(&second, "{}")]),
+        Err(Refusal::Changed("b.json".into()))
+    );
     assert_eq!(world.text("a.json"), "{}");
     assert_eq!(world.text("b.json"), "{\"new\": 1}");
 }
@@ -848,7 +864,10 @@ fn when_a_file_cant_be_written_the_ones_before_go_back() {
         draft(&second, Some("{}")),
     ]);
     mode(&world.path("shut"), 0o755);
-    assert!(result.is_err());
+    assert_eq!(
+        result,
+        Err(Refusal::Unwritable("a file".into(), Cause::Denied))
+    );
     assert_eq!(world.text("a.json"), "{}");
     assert!(!world.path("new").exists());
     assert_eq!(world.text("shut/b.json"), "{}");
@@ -951,8 +970,19 @@ fn trust_is_saved_as_pi_saves_it() {
     );
 
     world.write("agent/trust.json", "{ nothing");
-    assert!(trusting::give(&world.place()).is_err());
+    assert_eq!(
+        trusting::give(&world.place()),
+        Err(Refusal::NotJson("trust.json".into()))
+    );
     assert_eq!(world.text("agent/trust.json"), "{ nothing");
+
+    let strange = r#"{"/another": "yes"}"#;
+    world.write("agent/trust.json", strange);
+    assert_eq!(
+        trusting::give(&world.place()),
+        Err(Refusal::Unknown("trust.json".into()))
+    );
+    assert_eq!(world.text("agent/trust.json"), strange);
 }
 
 #[test]
@@ -960,7 +990,10 @@ fn a_file_pi_is_writing_is_waited_for_and_then_refused() {
     let world = switched();
     std::fs::create_dir(world.path("agent/settings.json.lock")).unwrap();
     let mine = named(&world.inventory(), Kind::Skill, "mine").id.clone();
-    assert!(world.apply(&[(&mine, false)], Scope::Everywhere).is_err());
+    assert_eq!(
+        world.apply(&[(&mine, false)], Scope::Everywhere),
+        Err(Refusal::Unwritable("settings.json".into(), Cause::InUse))
+    );
     assert_eq!(world.text("agent/settings.json"), USER_SETTINGS);
     std::fs::remove_dir(world.path("agent/settings.json.lock")).unwrap();
     world.apply(&[(&mine, false)], Scope::Everywhere).unwrap();

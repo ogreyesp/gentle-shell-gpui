@@ -85,6 +85,7 @@ pub fn resolve(items: &mut [Item]) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::reasons::Problem;
     use super::super::{Brings, Fixed, Item, Origin, Part};
     use super::*;
     use std::path::PathBuf;
@@ -119,7 +120,7 @@ mod tests {
                 skill("a2", "a", 20, State::Shadowed("/a1".into())),
                 skill("a3", "a", 30, State::Shadowed("/a1".into())),
                 skill("b", "b", 40, State::Off),
-                skill("bad", "bad", 0, State::Failed("no".into())),
+                skill("bad", "bad", 0, State::Failed(Problem::NoDescription)),
                 item(Kind::Mcp, "docs", "docs", 500, State::Connected),
                 item(Kind::Mcp, "wiki", "wiki", 0, State::Off),
             ],

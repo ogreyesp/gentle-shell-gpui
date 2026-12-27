@@ -14,6 +14,7 @@ mod write;
 use std::collections::HashMap;
 use std::path::Path;
 
+use gentle_core::project_inventory::reasons::Refusal;
 use gentle_core::project_inventory::{Change, Context, Inventory, Scope, Uses, changes};
 use pi_rpc::Homes;
 
@@ -53,13 +54,13 @@ pub fn with_changes(inventory: &Inventory, changes: &[Change]) -> Inventory {
 }
 
 /// Write `changes` for this folder or for every project: only what changed, in
-/// one go per file. An error, ready to be shown, leaves every file as it was.
+/// one go per file. An error leaves every file as it was.
 pub fn apply(
     inventory: &Inventory,
     changes: &[Change],
     scope: Scope,
     homes: &Homes,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     write::apply(&Place::here(&inventory.folder, homes), changes, scope)
 }
 
@@ -72,6 +73,6 @@ pub fn trust(folder: &Path, homes: &Homes) -> Trust {
 
 /// Save that `folder` is trusted, as Pi's `/trust` does. Only on the user's
 /// word.
-pub fn give_trust(folder: &Path, homes: &Homes) -> Result<(), String> {
+pub fn give_trust(folder: &Path, homes: &Homes) -> Result<(), Refusal> {
     trusting::give(&Place::here(folder, homes))
 }

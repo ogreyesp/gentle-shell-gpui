@@ -99,7 +99,8 @@ fn the_screen_says_what_the_project_takes_and_lists_it(cx: &mut TestAppContext) 
         ("project-row-zeta", "zeta, Skill, apagada, Siempre 500"),
         (
             "project-row-broken",
-            "broken, Skill, no se puede cargar, Siempre 0, SKILL.md has no description",
+            "broken, Skill, no se puede cargar, Siempre 0, \
+             Su SKILL.md no tiene descripción y no se carga. Añádele una.",
         ),
         (
             "project-row-covered",

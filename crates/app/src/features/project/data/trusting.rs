@@ -3,6 +3,7 @@
 //! terminal, where Pi can't ask: a folder nobody decided on is trusted only
 //! while it keeps nothing.
 
+use gentle_core::project_inventory::reasons::Refusal;
 use gentle_core::project_inventory::trust::{PROTECTED, decision, trusting};
 
 use super::Trust;
@@ -59,20 +60,14 @@ pub(super) fn trust(place: &Place) -> Trust {
     }
 }
 
-pub(super) fn give(place: &Place) -> Result<(), String> {
+pub(super) fn give(place: &Place) -> Result<(), Refusal> {
     let path = place.agent.join("trust.json");
     let before = match read(&path) {
         Ok(found) => found.map(|(text, _)| text),
-        Err(unread) => {
-            return Err(format!(
-                "{} The folder isn't trusted yet.",
-                unread.why("trust.json")
-            ));
-        }
+        Err(unread) => return Err(unread.refusal("trust.json")),
     };
-    let after = trusting(before.as_deref(), &place.folder, IGNORES_CASE).ok_or(
-        "trust.json has something Pi doesn't read, so the folder isn't trusted yet. Fix that file first.",
-    )?;
+    let after = trusting(before.as_deref(), &place.folder, IGNORES_CASE)
+        .ok_or_else(|| Refusal::Unknown("trust.json".into()))?;
     write::commit(&[Draft {
         path,
         name: "trust.json".into(),

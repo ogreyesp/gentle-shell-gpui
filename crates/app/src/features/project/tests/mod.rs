@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gentle_core::project_inventory::reasons::{Cause, Problem, Refusal};
 use gentle_core::project_inventory::{
     Brings, Change, Context as Usage, Fixed, Inventory, Item, Kind, Origin, Part, PartKind, Scope,
     State, Uses,
@@ -19,6 +20,7 @@ use crate::shared::language;
 mod changes;
 mod conversations;
 mod list;
+mod reasons;
 mod trust;
 
 /// The files of a project that exist only here: what is in them, and what was
@@ -27,8 +29,8 @@ pub(crate) struct Fake {
     pub inventory: Mutex<Option<Inventory>>,
     pub uses: Mutex<HashMap<String, Uses>>,
     pub trust: Mutex<Trust>,
-    pub fails: Mutex<Option<String>>,
-    pub trust_fails: Mutex<Option<String>>,
+    pub fails: Mutex<Option<Refusal>>,
+    pub trust_fails: Mutex<Option<Refusal>>,
     pub reads: AtomicUsize,
     pub trusted: AtomicUsize,
     pub applied: Mutex<Vec<(Vec<Change>, Scope)>>,
@@ -168,7 +170,7 @@ pub(crate) fn inventory() -> Inventory {
         ..item("zeta", Kind::Skill, 0)
     };
     let broken = Item {
-        state: State::Failed("SKILL.md has no description".into()),
+        state: State::Failed(Problem::NoDescription),
         ..item("broken", Kind::Skill, 0)
     };
     let covered = Item {

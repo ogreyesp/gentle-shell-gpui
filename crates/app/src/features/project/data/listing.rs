@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use gentle_core::project_inventory::conversation::Prompt;
 use gentle_core::project_inventory::patterns::{self, Rule, Target};
+use gentle_core::project_inventory::reasons::Problem;
 use gentle_core::project_inventory::sources::{self, Source};
 use gentle_core::project_inventory::{
     Brings, Fixed, Inventory, Item, Kind, Origin, Part, PartKind, State, changes, mcp, skills,
@@ -138,7 +139,7 @@ impl Skill {
 /// The settings of the user or the project, as far as they can be read.
 pub(super) struct Layer {
     pub value: Value,
-    problem: Option<String>,
+    problem: Option<Problem>,
 }
 
 fn layer(path: &Path, name: &str) -> Layer {
@@ -151,7 +152,7 @@ fn layer(path: &Path, name: &str) -> Layer {
         },
         Err(unread) => Layer {
             value: Value::Null,
-            problem: Some(unread.why(name)),
+            problem: Some(unread.problem(name)),
         },
     }
 }
@@ -477,7 +478,7 @@ fn item(kind: Kind, id: String, name: &str, origin: Origin, state: State) -> Ite
 }
 
 /// The row of a file that can't be read.
-fn unread(kind: Kind, name: &str, why: String) -> Item {
+fn unread(kind: Kind, name: &str, why: Problem) -> Item {
     let origin = if name.starts_with(".pi") {
         Origin::Project
     } else {
@@ -541,7 +542,10 @@ fn skill_items(found: &[Skill], trusted: bool) -> (Vec<Item>, Vec<String>) {
             .to_string_lossy();
         let read = std::fs::read(&skill.path)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .map_err(|error| format!("Its SKILL.md couldn't be read ({}).", error.kind()))
+            .map_err(|error| {
+                let file = skill.path.file_name().unwrap_or_default().to_string_lossy();
+                Problem::Unreadable(file.into_owned(), error.kind().into())
+            })
             .and_then(|text| Ok((skills::read(&text, declared, &folder)?, text)));
         let owner = match &skill.owner {
             Owner::Shell => Origin::GentleShell,
@@ -645,7 +649,7 @@ fn server_items(place: &Place, trusted: bool, prompt: Option<&Prompt>) -> Vec<It
                 &server.name,
                 origin(server.project),
                 match server.problem {
-                    Some(why) => State::Failed(why),
+                    Some(why) => State::Failed(Problem::Server(why)),
                     None if on => State::On,
                     None => State::Off,
                 },
@@ -673,7 +677,7 @@ fn package_items(
         let state = if package.root.exists() {
             State::On
         } else {
-            State::Failed("It isn't where Pi keeps its packages, so it isn't loaded yet.".into())
+            State::Failed(Problem::NotInstalled)
         };
         let free: Vec<&str> = prompt
             .map(|prompt| prompt.tools.iter().map(|(name, _)| name.as_str()))
@@ -800,7 +804,7 @@ fn instruction_items(place: &Place, parts: &[Part]) -> (Vec<Item>, usize) {
                 match &read {
                     Ok(_) => State::On,
                     Err(error) => {
-                        State::Failed(format!("{name} couldn't be read ({}).", error.kind()))
+                        State::Failed(Problem::Unreadable(name.to_string(), error.kind().into()))
                     }
                 },
             );

@@ -2,6 +2,8 @@
 //! conversation starts with (`skills.js`, `formatSkillsForPrompt`), and the
 //! skills that look like the same one.
 
+use super::reasons::Problem;
+
 /// What a skill says of itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meta {
@@ -15,13 +17,9 @@ pub struct Meta {
 /// Read `text`, the file of a skill. `declared` is a `SKILL.md`; any other
 /// `.md` is one only when it has a description. `folder` names a skill that
 /// doesn't. The error says why Pi leaves it out; None is no skill at all.
-pub fn read(text: &str, declared: bool, folder: &str) -> Result<Option<Meta>, String> {
-    let refused = |why: &str| {
-        if declared {
-            Err(why.to_string())
-        } else {
-            Ok(None)
-        }
+pub fn read(text: &str, declared: bool, folder: &str) -> Result<Option<Meta>, Problem> {
+    let refused = |why: Problem| {
+        if declared { Err(why) } else { Ok(None) }
     };
     let text = text
         .trim_start_matches('\u{feff}')
@@ -37,11 +35,11 @@ pub fn read(text: &str, declared: bool, folder: &str) -> Result<Option<Meta>, St
         scalar(header, "description"),
         scalar(header, "disable-model-invocation"),
     ) else {
-        return refused("The header of its SKILL.md can't be read, so it isn't loaded.");
+        return refused(Problem::BadHeader);
     };
     let description = match description {
         Some(Scalar::Text(text)) if !text.trim().is_empty() => text,
-        _ => return refused("Its SKILL.md has no description, so it isn't loaded."),
+        _ => return refused(Problem::NoDescription),
     };
     Ok(Some(Meta {
         name: match name {
@@ -341,13 +339,19 @@ mod tests {
 
     #[test]
     fn a_skill_pi_leaves_out_says_why() {
-        for text in [
-            "no front matter",
-            "---\nname: a\n---\n",
-            "---\nname: a\ndescription: ''\n---\n",
-            "---\nname: a\ndescription: use it when: asked\n---\n",
+        for (text, why) in [
+            ("no front matter", Problem::NoDescription),
+            ("---\nname: a\n---\n", Problem::NoDescription),
+            (
+                "---\nname: a\ndescription: ''\n---\n",
+                Problem::NoDescription,
+            ),
+            (
+                "---\nname: a\ndescription: use it when: asked\n---\n",
+                Problem::BadHeader,
+            ),
         ] {
-            assert!(read(text, true, "x").is_err(), "{text}");
+            assert_eq!(read(text, true, "x"), Err(why), "{text}");
             // A lone `.md` with no description is a document, not a skill.
             assert_eq!(read(text, false, "x"), Ok(None), "{text}");
         }
