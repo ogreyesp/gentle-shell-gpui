@@ -30,6 +30,10 @@ pub(super) const APP_TOOLS: [&str; 6] = [
     "canvas_shot",
 ];
 
+/// The rows of this app and of Gentle Shell, by their names.
+pub(super) const APP: &str = "Gentle Shell GPUI";
+pub(super) const SHELL: &str = "Gentle Shell";
+
 /// Pi's own, whoever's code names them too.
 const PI_TOOLS: [&str; 10] = [
     "read",
@@ -142,7 +146,7 @@ pub(super) struct Layer {
     problem: Option<Problem>,
 }
 
-fn layer(path: &Path, name: &str) -> Layer {
+pub(super) fn layer(path: &Path, name: &str) -> Layer {
     match read(path) {
         Ok(found) => Layer {
             value: found
@@ -175,23 +179,29 @@ fn listed(settings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-struct Package {
+pub(super) struct Package {
     source: String,
     kind: Source,
-    project: bool,
-    root: PathBuf,
-    entry: Value,
+    pub project: bool,
+    pub root: PathBuf,
+    pub entry: Value,
 }
 
 impl Package {
-    fn is_change(&self) -> bool {
+    pub fn is_change(&self) -> bool {
         self.entry["autoload"] == Value::Bool(false)
+    }
+
+    /// The id of its row.
+    pub fn id(&self, place: &Place) -> String {
+        let base = place.base(self.project);
+        format!("package:{}", self.kind.identity(&base, &place.home))
     }
 }
 
 /// The packages both files name, the project's first; one the project names
 /// too is the project's, unless it only changes the user's.
-fn packages(place: &Place, user: &Value, project: Option<&Value>) -> Vec<Package> {
+pub(super) fn packages(place: &Place, user: &Value, project: Option<&Value>) -> Vec<Package> {
     let mut found: Vec<Package> = Vec::new();
     let mut identities: HashMap<String, usize> = HashMap::new();
     for (is_project, settings) in [(true, project), (false, Some(user))] {
@@ -245,7 +255,7 @@ fn packages(place: &Place, user: &Value, project: Option<&Value>) -> Vec<Package
 
 /// Gentle Shell's own package, unless the settings already load it: then it
 /// is one more package.
-fn shell_package(place: &Place, user: &Value) -> Option<PathBuf> {
+pub(super) fn shell_package(place: &Place, user: &Value) -> Option<PathBuf> {
     let shell = place.shell.clone()?;
     let loaded = packages(place, user, None).iter().any(|package| {
         package.kind == Source::Npm("gentle-pi".into())
@@ -437,16 +447,10 @@ pub(super) fn inventory(place: &Place, folder: &Path) -> Inventory {
         measured_prompt.map_or((0, 0), |prompt| prompt.share(|name| mine(name)))
     };
     let app = |name: &str| APP_TOOLS.contains(&name);
-    items.push(built_in(
-        "Gentle Shell GPUI",
-        Origin::App,
-        None,
-        share(&app),
-        0,
-    ));
+    items.push(built_in(APP, Origin::App, None, share(&app), 0));
     let rest = |name: &str| !app(name) && !name.starts_with("mcp__") && !taken.contains(name);
     items.push(built_in(
-        "Gentle Shell",
+        SHELL,
         Origin::GentleShell,
         place.shell.clone(),
         share(&rest),
@@ -504,6 +508,10 @@ fn unread(kind: Kind, name: &str, why: Problem) -> Item {
     }
 }
 
+pub(super) fn built_in_id(name: &str) -> String {
+    format!("builtin:{name}")
+}
+
 /// Gentle Shell or this app, with its tools (how many and what they take).
 fn built_in(
     name: &str,
@@ -521,13 +529,7 @@ fn built_in(
             tools: (tools.0 > 0).then_some(tools.0),
             skills,
         },
-        ..item(
-            Kind::Package,
-            format!("builtin:{name}"),
-            name,
-            origin,
-            State::On,
-        )
+        ..item(Kind::Package, built_in_id(name), name, origin, State::On)
     }
 }
 
@@ -723,12 +725,7 @@ fn package_items(
             },
             ..item(
                 Kind::Package,
-                format!(
-                    "package:{}",
-                    package
-                        .kind
-                        .identity(&place.base(package.project), &place.home)
-                ),
+                package.id(place),
                 &name,
                 if shells {
                     Origin::GentleShell

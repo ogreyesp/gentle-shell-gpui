@@ -4,6 +4,7 @@
 
 mod details;
 mod folders;
+mod hooks;
 mod listing;
 mod place;
 mod sessions;
@@ -15,6 +16,7 @@ mod write;
 use std::collections::HashMap;
 use std::path::Path;
 
+use gentle_core::project_inventory::hooks::Acts;
 use gentle_core::project_inventory::reasons::Refusal;
 use gentle_core::project_inventory::{Change, Context, Inventory, Scope, Uses, changes};
 use pi_rpc::Homes;
@@ -41,6 +43,17 @@ pub fn inventory(folder: &Path, homes: &Homes) -> Inventory {
 /// their ids; one that isn't there was not seen.
 pub fn uses(inventory: &Inventory, homes: &Homes) -> HashMap<String, Uses> {
     sessions::uses(&Place::here(&inventory.folder, homes), inventory)
+}
+
+/// At which moments the extensions of the inventory's items act, by the items'
+/// ids, as their code says without running it. An item with none isn't there.
+pub fn hooks(inventory: &Inventory, homes: &Homes) -> HashMap<String, Acts> {
+    let place = Place::here(&inventory.folder, homes);
+    hooks::hooks(
+        &place,
+        inventory,
+        &pi_rpc::LaunchOptions::current().extensions,
+    )
 }
 
 /// The context of the conversation saved at `session`: `used` and `window` as

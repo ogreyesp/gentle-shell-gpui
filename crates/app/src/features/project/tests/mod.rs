@@ -13,13 +13,14 @@ use gentle_core::project_inventory::{
 use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
 use super::data::{Details, Text, Trust};
-use super::view::Files;
+use super::view::{Files, Hooks};
 use super::{Conversation, ProjectEvent, ProjectView};
 use crate::shared::language;
 
 mod changes;
 mod conversations;
 mod details;
+mod hooks;
 mod list;
 mod reasons;
 mod trust;
@@ -29,6 +30,8 @@ mod trust;
 pub(crate) struct Fake {
     pub inventory: Mutex<Option<Inventory>>,
     pub uses: Mutex<HashMap<String, Uses>>,
+    /// When each item's extensions act.
+    pub hooks: Mutex<Hooks>,
     pub trust: Mutex<Trust>,
     pub fails: Mutex<Option<Refusal>>,
     pub trust_fails: Mutex<Option<Refusal>>,
@@ -54,6 +57,7 @@ impl Fake {
                 )]
                 .into(),
             ),
+            hooks: Mutex::default(),
             trust: Mutex::new(Trust::Given),
             fails: Mutex::default(),
             trust_fails: Mutex::default(),
@@ -75,14 +79,15 @@ impl Fake {
 
     pub fn files(self: &Arc<Self>) -> Files {
         let own = || self.clone();
-        let (read, used, talked, written, asked, given, looked) =
-            (own(), own(), own(), own(), own(), own(), own());
+        let (read, used, talked, written, asked, given, looked, acts) =
+            (own(), own(), own(), own(), own(), own(), own(), own());
         Files {
             inventory: Arc::new(move |_| {
                 read.reads.fetch_add(1, Ordering::SeqCst);
                 read.inventory.lock().unwrap().clone()
             }),
             uses: Arc::new(move |_| used.uses.lock().unwrap().clone()),
+            hooks: Arc::new(move |_| acts.hooks.lock().unwrap().clone()),
             context: Arc::new(move |file, used, window| {
                 let file = file.display().to_string();
                 talked.contexts.lock().unwrap().push((file, used, window));

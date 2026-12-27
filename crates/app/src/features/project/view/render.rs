@@ -39,9 +39,9 @@ const SWITCH: f32 = 44.;
 
 /// What the width leaves room for.
 #[derive(Clone, Copy)]
-struct Fit {
+pub(super) struct Fit {
     /// A pane at its smallest, at a big interface size.
-    tiny: bool,
+    pub tiny: bool,
     narrow: bool,
     origin: bool,
 }
@@ -79,6 +79,7 @@ fn filter_key(filter: Filter) -> &'static str {
         Filter::Of(Kind::Mcp) => "project.filter.mcp",
         Filter::Of(Kind::Package) => "project.filter.packages",
         Filter::Of(Kind::Instructions) => "project.kind.instructions",
+        Filter::Hooks => "project.filter.hooks",
         Filter::Twins => "project.filter.twins",
     }
 }
@@ -403,7 +404,15 @@ impl ProjectView {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        let rows = self.render_list(fit, window, cx);
+        let hooks = self.filter == Filter::Hooks;
+        let rows = match hooks {
+            true => self.render_moments(fit, window, cx),
+            false => self.render_list(fit, window, cx).into_any_element(),
+        };
+        let read = hooks.then(|| {
+            let note = language::text(cx, "project.hooks.note");
+            details::said("project-hooks-note", note)
+        });
         div()
             .relative()
             .flex_1()
@@ -428,6 +437,7 @@ impl ProjectView {
                             .child(self.render_context(cx))
                             .child(self.render_filters(fit, window, cx))
                             .child(rows)
+                            .children(read)
                             .child(div().text_xs().text_color(ui::muted()).child(note)),
                     ),
             )
@@ -655,11 +665,12 @@ impl ProjectView {
         let items = items.unwrap_or_default();
         let filters = Filter::ALL.map(|filter| {
             let on = self.filter == filter;
-            let label = format!(
-                "{} {}",
-                language::text(cx, filter_key(filter)),
-                filter.count(items)
-            );
+            let count = match filter {
+                Filter::Hooks => self.moments_count(),
+                filter => Some(filter.count(items)),
+            };
+            let count = count.map_or_else(|| "\u{2026}".into(), |count| count.to_string());
+            let label = format!("{} {count}", language::text(cx, filter_key(filter)));
             ui::tab_stop(
                 ActionButton::new(filter_key(filter))
                     .small()
@@ -716,6 +727,36 @@ impl ProjectView {
         list::rows(read, shown, self.filter, &self.query)
     }
 
+    /// The keys of the rows shown.
+    pub(super) fn keys_shown(&self, cx: &App) -> Vec<String> {
+        if self.filter == Filter::Hooks {
+            return self.moment_keys(cx);
+        }
+        let rows = self.rows_shown().into_iter();
+        rows.map(|item| item.id.clone()).collect()
+    }
+
+    /// What is said when the filter and the search leave nothing.
+    pub(super) fn render_empty(&self, cx: &App) -> AnyElement {
+        let query = self.query.trim();
+        let (icon, text) = if query.is_empty() {
+            (IconName::Inbox, language::text(cx, "project.empty.filter"))
+        } else {
+            let text = language::text(cx, "project.empty.search").replace("{query}", query);
+            (IconName::Search, text)
+        };
+        v_flex()
+            .debug_selector(|| "project-empty".into())
+            .items_center()
+            .py_8()
+            .gap_2()
+            .text_sm()
+            .text_color(ui::muted())
+            .child(Icon::new(icon).text_color(ui::faint()))
+            .child(text)
+            .into_any_element()
+    }
+
     fn render_list(
         &mut self,
         fit: Fit,
@@ -724,32 +765,10 @@ impl ProjectView {
     ) -> impl IntoElement + use<> {
         let rows: Vec<Item> = self.rows_shown().into_iter().cloned().collect();
         if rows.is_empty() {
-            let query = self.query.trim();
-            let (icon, text) = if query.is_empty() {
-                (IconName::Inbox, language::text(cx, "project.empty.filter"))
-            } else {
-                let text = language::text(cx, "project.empty.search").replace("{query}", query);
-                (IconName::Search, text)
-            };
-            return v_flex()
-                .debug_selector(|| "project-empty".into())
-                .items_center()
-                .py_8()
-                .gap_2()
-                .text_sm()
-                .text_color(ui::muted())
-                .child(Icon::new(icon).text_color(ui::faint()))
-                .child(text)
-                .into_any_element();
+            return self.render_empty(cx);
         }
-        for row in &rows {
-            if !self.rows.contains_key(&row.id) {
-                self.rows.insert(row.id.clone(), cx.focus_handle());
-                self.names
-                    .insert(row.id.clone(), cx.focus_handle().tab_stop(true));
-            }
-        }
-        self.follow_keyboard(&rows, window, cx);
+        let keys: Vec<String> = rows.iter().map(|item| item.id.clone()).collect();
+        self.follow_keyboard(&keys, window, cx);
         let head = self.render_columns(fit, cx);
         ui::card()
             .id("project-list")
@@ -763,15 +782,21 @@ impl ProjectView {
             .into_any_element()
     }
 
-    /// Bring the row the keyboard came to in sight, once each time.
-    fn follow_keyboard(&mut self, rows: &[Item], window: &Window, cx: &App) {
-        let at = rows.iter().find(|item| {
-            let focus = self.rows.get(&item.id);
+    /// Bring the row the keyboard came to in sight, once each time. `keys` are
+    /// those of the rows drawn.
+    pub(super) fn follow_keyboard(&mut self, keys: &[String], window: &Window, cx: &App) {
+        for key in keys {
+            if !self.rows.contains_key(key) {
+                self.rows.insert(key.clone(), cx.focus_handle());
+                let name = cx.focus_handle().tab_stop(true);
+                self.names.insert(key.clone(), name);
+            }
+        }
+        let at = keys.iter().find(|key| {
+            let focus = self.rows.get(*key);
             focus.is_some_and(|focus| focus.contains_focused(window, cx))
         });
-        let at = at
-            .filter(|_| window.last_input_was_keyboard())
-            .map(|item| item.id.clone());
+        let at = at.filter(|_| window.last_input_was_keyboard()).cloned();
         if self.followed != at {
             self.followed = at.clone();
             self.bring = at;
@@ -847,6 +872,28 @@ impl ProjectView {
             .child(cell(SWITCH))
     }
 
+    /// What scrolls to the row of `key` as it is laid out, once, when the
+    /// keyboard came to it. For a row that is `relative()`.
+    pub(super) fn bring_in_sight(
+        &mut self,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        self.bring.take_if(|bring| bring == key)?;
+        let (scroll, view) = (self.scroll.clone(), cx.entity_id());
+        let look = move |row: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            let sight = scroll.bounds();
+            let past =
+                (row.bottom() - sight.bottom()).max(px(0.)) - (sight.top() - row.top()).max(px(0.));
+            if past != px(0.) {
+                let at = scroll.offset();
+                scroll.set_offset(point(at.x, at.y - past));
+                window.on_next_frame(move |_, cx| cx.notify(view));
+            }
+        };
+        Some(canvas(look, |_, _, _, _| {}).absolute().inset_0())
+    }
+
     fn render_row(&mut self, item: &Item, fit: Fit, cx: &mut Context<Self>) -> AnyElement {
         let on = self.switch_on(&item.id);
         let taken = matches!(item.state, State::Off | State::Shadowed(_));
@@ -889,8 +936,7 @@ impl ProjectView {
         } else {
             item.path.as_deref().map(short)
         };
-        let bring = self.bring.take_if(|id| *id == item.id).is_some();
-        let (scroll, view) = (self.scroll.clone(), cx.entity_id());
+        let bring = self.bring_in_sight(&item.id, cx);
         h_flex()
             .id(row.clone())
             .debug_selector(move || row.to_string())
@@ -908,25 +954,7 @@ impl ProjectView {
             .when_some(tip, |d, tip| {
                 d.tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
             })
-            .when(bring, |d| {
-                d.child(
-                    canvas(
-                        move |row, window, _| {
-                            let sight = scroll.bounds();
-                            let past = (row.bottom() - sight.bottom()).max(px(0.))
-                                - (sight.top() - row.top()).max(px(0.));
-                            if past != px(0.) {
-                                let at = scroll.offset();
-                                scroll.set_offset(point(at.x, at.y - past));
-                                window.on_next_frame(move |_, cx| cx.notify(view));
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
-            })
+            .children(bring)
             .child(
                 v_flex()
                     .flex_1()
@@ -940,7 +968,13 @@ impl ProjectView {
                                     .min_w_0()
                                     .max_w_full()
                                     .gap_0p5()
-                                    .child(self.render_name(item, taken, cx))
+                                    .child(self.render_name(
+                                        &item.id,
+                                        &item.id,
+                                        named(item, cx),
+                                        taken,
+                                        cx,
+                                    ))
                                     .children(self.render_copy(item, cx)),
                             )
                             .when(fit.narrow, |d| d.flex_wrap().gap_y_1())
@@ -998,19 +1032,26 @@ impl ProjectView {
             .into_any_element()
     }
 
-    /// The name, which opens the item's panel.
-    fn render_name(&self, item: &Item, taken: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let id = SharedString::from(format!("project-name-{}", item.id));
-        let (selector, of) = (id.clone(), item.id.clone());
-        let name = named(item, cx);
+    /// The name of the item `of` in the row of `key`, which opens its panel.
+    pub(super) fn render_name(
+        &self,
+        key: &str,
+        of: &str,
+        name: String,
+        taken: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = SharedString::from(format!("project-name-{key}"));
+        let (selector, open) = (id.clone(), self.shows_details(of));
+        let (key, of) = (key.to_string(), of.to_string());
         ui::tab_stop(
             div()
                 .id(id)
                 .debug_selector(move || selector.to_string())
                 .role(Role::Button)
                 .aria_label(name.clone())
-                .aria_expanded(self.shows_details(&item.id))
-                .when_some(self.names.get(&item.id), |d, focus| d.track_focus(focus))
+                .aria_expanded(open)
+                .when_some(self.names.get(&key), |d, focus| d.track_focus(focus))
                 .min_w_0()
                 .truncate()
                 .rounded_md()
@@ -1022,7 +1063,9 @@ impl ProjectView {
                 .when(taken, |d| d.text_color(ui::faint()).line_through())
                 .hover(|d| d.text_color(ui::accent())),
         )
-        .on_click(cx.listener(move |this, _, window, cx| this.open_details(&of, window, cx)))
+        .on_click(
+            cx.listener(move |this, _, window, cx| this.open_details_from(&of, &key, window, cx)),
+        )
         .child(name)
         .test_support()
     }

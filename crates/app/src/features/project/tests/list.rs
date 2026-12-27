@@ -147,6 +147,7 @@ fn the_filters_count_and_narrow_the_list(cx: &mut TestAppContext) {
         ("project.filter.skills", "Skills 6"),
         ("project.filter.mcp", "MCP 1"),
         ("project.filter.packages", "Paquetes 1"),
+        ("project.filter.hooks", "Hooks 0"),
         ("project.kind.instructions", "Instrucciones 1"),
         ("project.filter.twins", "Repetidas 2"),
     ];

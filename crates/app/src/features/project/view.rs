@@ -16,13 +16,14 @@ use super::data::{self, Details, Trust};
 use crate::shared::{language, ui};
 
 mod details;
+mod hooks;
 mod list;
 mod reasons;
 mod render;
 
 pub(super) use list::Filter;
 #[cfg(test)]
-pub(super) use list::{adjusted, is_known, rows, tokens};
+pub(super) use list::{Acting, Hooks, Moment, adjusted, is_known, moments, rows, tokens};
 #[cfg(test)]
 pub(super) use reasons::{problem, refusal};
 #[cfg(test)]
@@ -74,6 +75,7 @@ enum Subject {
 
 type Asked<R> = Arc<dyn Fn(&Path) -> R + Send + Sync>;
 type Count = dyn Fn(&Inventory) -> HashMap<String, Uses> + Send + Sync;
+type When = dyn Fn(&Inventory) -> list::Hooks + Send + Sync;
 type Measure = dyn Fn(&Path, usize, usize) -> Option<Usage> + Send + Sync;
 type Look = dyn Fn(&Inventory, &str) -> Details + Send + Sync;
 type Preview = dyn Fn(&Inventory, &[Change]) -> Inventory + Send + Sync;
@@ -86,6 +88,8 @@ pub(crate) struct Files {
     /// `None` when the folder isn't there.
     pub inventory: Asked<Option<Inventory>>,
     pub uses: Arc<Count>,
+    /// At which moments the extensions act, as their code says.
+    pub hooks: Arc<When>,
     pub context: Arc<Measure>,
     pub details: Arc<Look>,
     pub with_changes: Arc<Preview>,
@@ -107,6 +111,7 @@ impl Default for Files {
                 folder.is_dir().then(|| data::inventory(folder, &homes()))
             }),
             uses: Arc::new(|inventory| data::uses(inventory, &homes())),
+            hooks: Arc::new(|inventory| data::hooks(inventory, &homes())),
             context: Arc::new(data::context),
             details: Arc::new(|inventory, id| data::details(inventory, id, &homes())),
             with_changes: Arc::new(data::with_changes),
@@ -158,6 +163,8 @@ pub struct ProjectView {
     gone: bool,
     /// `None` until they are counted.
     uses: Option<HashMap<String, Uses>>,
+    /// `None` until the code of the extensions is read.
+    hooks: Option<list::Hooks>,
     reading: bool,
     read_at: Option<Instant>,
     /// Its pane is in the tab on screen.
@@ -179,7 +186,8 @@ pub struct ProjectView {
     picked: Option<usize>,
     context: Option<Read>,
     scroll: ScrollHandle,
-    /// Each row's, to know which has the keyboard.
+    /// Each row's by its key, to know which has the keyboard: its item's id,
+    /// or that and the moment it is under ([`hooks::key`]).
     rows: HashMap<String, FocusHandle>,
     /// Each name's, where the keyboard goes back from the panel.
     names: HashMap<String, FocusHandle>,
@@ -212,6 +220,7 @@ impl ProjectView {
             shown: None,
             gone: false,
             uses: None,
+            hooks: None,
             reading: false,
             read_at: None,
             on_screen: false,
@@ -302,8 +311,8 @@ impl ProjectView {
         self.step != Step::Changes
     }
 
-    /// Read the folder again: the list first, then how often each thing was
-    /// used. What shows stays meanwhile.
+    /// Read the folder again: the list first, then when its extensions act,
+    /// and then how often each thing was used. What shows stays meanwhile.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.waits() {
             return;
@@ -319,6 +328,17 @@ impl ProjectView {
             let (Ok(()), Some(inventory)) = (told, counted) else {
                 return;
             };
+            let inventory = Arc::new(inventory);
+            let (ask, of) = (files.clone(), inventory.clone());
+            let work = async move { (ask.hooks)(&of) };
+            let hooks = cx.background_executor().spawn(work).await;
+            let told = this.update(cx, |this, cx| {
+                this.hooks = Some(hooks);
+                cx.notify();
+            });
+            if told.is_err() {
+                return;
+            }
             let work = async move { (files.uses)(&inventory) };
             let uses = cx.background_executor().spawn(work).await;
             let _ = this.update(cx, |this, cx| {
@@ -620,9 +640,19 @@ impl ProjectView {
         Some(uses.get(id).map_or(0, |uses| uses.times))
     }
 
+    /// How many moments it knows; `None` until they are read.
+    pub(super) fn known_moments(&self) -> Option<usize> {
+        self.moments_count()
+    }
+
     /// How many things it lists.
     pub(super) fn listed(&self) -> usize {
         self.read.as_ref().map_or(0, |read| read.items.len())
+    }
+
+    /// Open the panel of `id` as its row does.
+    pub(super) fn open_details(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_details_from(id, id, window, cx);
     }
 
     /// The panes of the conversations it knows, in their order.

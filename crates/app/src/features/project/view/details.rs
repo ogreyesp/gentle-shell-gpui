@@ -33,6 +33,8 @@ pub(super) fn beside(width: f32) -> Option<f32> {
 
 pub(super) struct Open {
     id: String,
+    /// The key of the row it was opened from.
+    from: String,
     /// `None` until it is read.
     read: Option<Details>,
     /// Its text drawn, while it has one.
@@ -89,10 +91,12 @@ impl ProjectView {
         self.details.as_ref().is_some_and(|open| open.id == id)
     }
 
-    /// Open the panel of `id`; close it when it was its own.
-    pub(in crate::features::project) fn open_details(
+    /// Open the panel of `id` from the row of the key `from`; close it when it
+    /// was its own.
+    pub(super) fn open_details_from(
         &mut self,
         id: &str,
+        from: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -101,6 +105,7 @@ impl ProjectView {
         }
         self.details = Some(Open {
             id: id.into(),
+            from: from.into(),
             read: None,
             text: None,
             scroll: ScrollHandle::new(),
@@ -119,8 +124,8 @@ impl ProjectView {
         };
         if self.details_focus.contains_focused(window, cx) {
             // Back to the name it came from, when the list has it.
-            let listed = self.rows_shown().iter().any(|item| item.id == open.id);
-            let name = self.names.get(&open.id).filter(|_| listed);
+            let listed = self.keys_shown(cx).contains(&open.from);
+            let name = self.names.get(&open.from).filter(|_| listed);
             window.focus(name.unwrap_or(&self.focus), cx);
         }
         cx.notify();
@@ -353,6 +358,7 @@ impl ProjectView {
                     .child(v_flex().gap_1p5().children(facts.into_iter().map(fact_row)))
                     .children(self.render_notes(item, cx))
                     .children(self.render_actions(item, open, cx))
+                    .children(self.render_acts(item, cx))
                     .children(render_when(open, cx))
                     .children(render_config(item, open, cx))
                     .children(render_tools(item, open, search, cx))
@@ -496,7 +502,7 @@ impl ProjectView {
 }
 
 /// A part of the panel under its title.
-fn section(id: &'static str, title: Option<String>, content: AnyElement) -> Div {
+pub(super) fn section(id: &'static str, title: Option<String>, content: AnyElement) -> Div {
     v_flex()
         .min_w_0()
         .gap_2()
@@ -747,7 +753,7 @@ fn render_tools(
 }
 
 /// A sentence of the panel.
-fn said(id: &'static str, text: String) -> impl IntoElement {
+pub(super) fn said(id: &'static str, text: String) -> impl IntoElement {
     div()
         .id(id)
         .debug_selector(move || id.into())

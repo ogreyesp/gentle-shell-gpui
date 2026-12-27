@@ -242,6 +242,8 @@ An MCP server's panel shows its configuration and its tools, with a search. Only
 
 A package says who put it there only as far as that is known: **Gentle Shell** for what comes with it, **This app**, **The project's**, or **Installed in Gentle Shell** for the ones in your settings, whose tooltip names the settings file that lists them.
 
+The panel of a package, an extension, Gentle Shell or this app also says **when it acts**: at which moments of a conversation its extensions do something (when it starts, when you write a message, before a tool is used…), with the name Pi gives each one. The **Hooks** filter shows it the other way round: every moment in the order they happen, and what acts at each one; click a name for its panel. It is read from their code without running it, and only for what is on; where the code can't be read, the screen says it isn't known.
+
 </details>
 
 ---

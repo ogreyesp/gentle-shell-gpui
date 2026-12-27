@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use gentle_core::project_inventory::hooks::{self, Acts, Unread};
 use gentle_core::project_inventory::{Context, Inventory, Item, Kind, Origin, Part, State};
 
 /// What the list is narrowed to.
@@ -10,16 +11,19 @@ use gentle_core::project_inventory::{Context, Inventory, Item, Kind, Origin, Par
 pub enum Filter {
     All,
     Of(Kind),
+    /// Not the items: the moments, and what acts at each one ([`moments`]).
+    Hooks,
     /// Those that look like another one.
     Twins,
 }
 
 impl Filter {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::All,
         Self::Of(Kind::Skill),
         Self::Of(Kind::Mcp),
         Self::Of(Kind::Package),
+        Self::Hooks,
         Self::Of(Kind::Instructions),
         Self::Twins,
     ];
@@ -28,6 +32,7 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Of(kind) => item.kind == kind,
+            Self::Hooks => false,
             Self::Twins => item.twin.is_some(),
         }
     }
@@ -61,6 +66,97 @@ pub fn rows<'a>(
     let weight = |item: &Item| always.get(item.id.as_str()).copied().unwrap_or_default();
     rows.sort_by_cached_key(|item| (std::cmp::Reverse(weight(item)), item.name.to_lowercase()));
     rows
+}
+
+/// What the hooks say of each item, by its id.
+pub type Hooks = HashMap<String, Acts>;
+
+/// Something that acts at a moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Acting {
+    /// The item's id and its name.
+    pub id: String,
+    pub name: String,
+    /// Its extensions that act then, when it has more than one.
+    pub extensions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// One of Pi's events, by its name.
+    Event(String),
+    /// At which others isn't known, and why.
+    Unknown(Unread),
+}
+
+impl Moment {
+    fn order(&self) -> (usize, String, Option<Unread>) {
+        match self {
+            Self::Event(event) => (hooks::order(event), event.clone(), None),
+            Self::Unknown(why) => (usize::MAX, String::new(), Some(*why)),
+        }
+    }
+}
+
+/// The moments of one item in the order they happen, what isn't known at the
+/// end, and which of its extensions act at each one, when it has several.
+pub fn moments_of(acts: &Acts) -> Vec<(Moment, Vec<String>)> {
+    let mut found: Vec<(Moment, Vec<String>)> = Vec::new();
+    for extension in &acts.loaded {
+        let events = extension.hooks.events.iter().cloned().map(Moment::Event);
+        let unread = extension.hooks.unread.iter().copied();
+        for moment in events.chain(unread.map(Moment::Unknown)) {
+            let at = found.iter().position(|(own, _)| *own == moment);
+            let at = at.unwrap_or_else(|| {
+                found.push((moment, Vec::new()));
+                found.len() - 1
+            });
+            if acts.loaded.len() > 1 {
+                found[at].1.push(extension.name.clone());
+            }
+        }
+    }
+    found.sort_by_key(|(moment, _)| moment.order());
+    found
+}
+
+/// The moments at which something of `inventory` acts, in the order they
+/// happen, and what acts at each one by its name; what isn't known, at the end.
+/// `query` narrows them to what is called so: a moment, by `named`, an item or
+/// one of its extensions.
+pub fn moments(
+    inventory: &Inventory,
+    hooks: &Hooks,
+    query: &str,
+    named: impl Fn(&Moment) -> String,
+) -> Vec<(Moment, Vec<Acting>)> {
+    let mut found: Vec<(Moment, Vec<Acting>)> = Vec::new();
+    for item in &inventory.items {
+        let own = hooks.get(&item.id).map(moments_of).unwrap_or_default();
+        for (moment, extensions) in own {
+            let acting = Acting {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                extensions,
+            };
+            match found.iter_mut().find(|(other, _)| *other == moment) {
+                Some((_, all)) => all.push(acting),
+                None => found.push((moment, vec![acting])),
+            }
+        }
+    }
+    let query = query.trim().to_lowercase();
+    let has = |text: &str| text.to_lowercase().contains(&query);
+    for (moment, all) in &mut found {
+        let event = matches!(moment, Moment::Event(event) if has(event));
+        if !event && !has(&named(moment)) {
+            all.retain(|acting| has(&acting.name) || acting.extensions.iter().any(|one| has(one)));
+        }
+        all.sort_by_cached_key(|acting| acting.name.to_lowercase());
+    }
+    found.retain(|(_, all)| !all.is_empty());
+    found.sort_by_key(|(moment, _)| moment.order());
+    found
 }
 
 /// Whether what it takes was measured or read, and isn't just missing.

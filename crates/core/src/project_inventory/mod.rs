@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub mod changes;
 pub mod config;
 pub mod conversation;
+pub mod hooks;
 pub mod json_edit;
 pub mod mcp;
 pub mod patterns;

@@ -178,15 +178,45 @@ fn texts(list: &Value) -> Option<Vec<String>> {
 /// The skills a package brings, before the person's own choice. `filtered` is
 /// an entry of the settings that chooses.
 pub(super) fn package_skills(root: &Path, filtered: bool) -> Vec<PathBuf> {
+    package_files(root, "skills", filtered, listed_skills)
+}
+
+/// The same with its extensions, each by the file Pi starts it from.
+pub(super) fn package_extensions(root: &Path, filtered: bool) -> Vec<PathBuf> {
+    if root.is_file() {
+        return vec![root.to_path_buf()];
+    }
+    let found = package_files(root, "extensions", filtered, |paths| {
+        paths.iter().flat_map(|path| extensions(path)).collect()
+    });
+    // One that says and keeps nothing as packages do is an extension itself.
+    let kinds = ["extensions", "skills", "prompts", "themes"];
+    let pi = &manifest(root)["pi"];
+    let plain = kinds
+        .iter()
+        .all(|kind| pi[*kind].is_null() && !root.join(kind).exists());
+    match plain {
+        true => extension_entries(root).unwrap_or_default(),
+        false => found,
+    }
+}
+
+/// What a package brings of a `kind`, found with `files`.
+fn package_files(
+    root: &Path,
+    kind: &str,
+    filtered: bool,
+    files: impl Fn(&[PathBuf]) -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
     let manifest = &manifest(root)["pi"];
-    let declared = texts(&manifest["skills"]);
+    let declared = texts(&manifest[kind]);
     let says_something = ["extensions", "skills", "prompts", "themes"]
         .iter()
         .any(|key| texts(&manifest[*key]).is_some());
     let entries = match declared {
         Some(entries) if !(entries.is_empty() && filtered) => entries,
         None if says_something && !filtered => return Vec::new(),
-        _ => return skills(&root.join("skills"), Style::Pi),
+        _ => return files(&[root.join(kind)]),
     };
     let (signed, plain): (Vec<String>, Vec<String>) = entries
         .into_iter()
@@ -195,7 +225,7 @@ pub(super) fn package_skills(root: &Path, filtered: bool) -> Vec<PathBuf> {
         .iter()
         .flat_map(|entry| expanded(entry, root))
         .collect();
-    listed_skills(&paths)
+    files(&paths)
         .into_iter()
         .filter(|path| {
             let target = Target::new(path, root);

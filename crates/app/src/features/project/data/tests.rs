@@ -18,6 +18,8 @@ use super::place::Place;
 use super::write::Draft;
 use super::{Trust, listing, sessions, trusting, write};
 
+mod hooks;
+
 /// A home, an agent's home, a project and Gentle Shell's package.
 struct World {
     root: PathBuf,
