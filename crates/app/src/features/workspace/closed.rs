@@ -477,6 +477,7 @@ mod tests {
                 title: None,
                 served: None,
                 surface: None,
+                had_messages: false,
             }),
             pinned: false,
             focused: 0,
@@ -667,6 +668,7 @@ mod tests {
             seen_run: 0,
             todo: None,
             _subscriptions: Vec::new(),
+            had_messages: false,
         }
     }
 
@@ -723,6 +725,7 @@ mod tests {
                 served: None,
                 surface: None,
                 title: None,
+                had_messages: false,
             };
             ws.closed.push(Closed {
                 space: 0,
@@ -849,6 +852,7 @@ mod tests {
             surface: None,
             session: None,
             title: None,
+            had_messages: false,
         }
     }
 

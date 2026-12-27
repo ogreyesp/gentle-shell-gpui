@@ -902,6 +902,7 @@ impl SessionView {
         if !self.refresh_live() {
             self.live.ticker = None;
             self.live.ticking = false;
+            self.restart_once_idle(cx);
             return;
         }
         if self.live.ticking {
@@ -936,16 +937,22 @@ impl SessionView {
             self.live.stamp = Some(stamp);
             cx.notify();
         }
-        // No event follows a command that starts no turn.
-        if had_pending && self.live.pending.is_none() && self.backend.is_ready() {
+        if !live {
+            self.live.ticking = false;
+            self.restart_once_idle(cx);
+        }
+        live
+    }
+
+    /// Nothing is live any more: a restart that waited for it follows. No
+    /// event may tell, as after a command that starts no turn, a prompt the
+    /// agent refused or a `!command`.
+    fn restart_once_idle(&self, cx: &mut Context<Self>) {
+        if self.backend.is_ready() && self.restart_due() {
             self.in_window(cx, |this, window, cx| {
                 this.restart_if_due(window, cx);
             });
         }
-        if !live {
-            self.live.ticking = false;
-        }
-        live
     }
 
     /// Decode images of user and tool items `from..` off the UI thread (all

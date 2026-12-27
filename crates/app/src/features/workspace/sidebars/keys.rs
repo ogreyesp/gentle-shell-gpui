@@ -619,6 +619,7 @@ mod tests {
                     title: None,
                     served: None,
                     surface: None,
+                    had_messages: false,
                 }),
                 pinned: false,
                 focused: 0,

@@ -226,6 +226,7 @@ impl Workspace {
             seen_run,
             todo: None,
             _subscriptions: subscriptions,
+            had_messages: false,
         };
         pane.sync_chrome(cx);
         self.panes.insert(id, pane);
@@ -302,9 +303,10 @@ impl Workspace {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
             SessionEvent::ChromeChanged => {
-                let (file, conversation) = {
+                let (file, had_messages, conversation) = {
                     let session = session.read(cx);
-                    (session.conversation_here().0, session.conversation())
+                    let file = session.conversation_here().0;
+                    (file, session.had_messages(), session.conversation())
                 };
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
@@ -317,8 +319,9 @@ impl Workspace {
                 // Answered (here or from a paired device, also while it was out
                 // of reach): its notices are moot.
                 let answered = waited && !pane.asked;
-                if pane.session_file != file {
+                if pane.session_file != file || pane.had_messages != had_messages {
                     pane.session_file = file;
+                    pane.had_messages = had_messages;
                     self.schedule_save(cx);
                 }
                 if answered && self.read_notices_of(id, cx) {
@@ -562,6 +565,7 @@ impl Workspace {
             seen_run: 0,
             todo: None,
             _subscriptions: subscriptions,
+            had_messages: false,
         };
         pane.sync_chrome(cx);
         if kind == PaneKind::Canvas
@@ -649,6 +653,7 @@ impl Workspace {
             seen_run: 0,
             todo: None,
             _subscriptions: Vec::new(),
+            had_messages: false,
         };
         pane.sync_chrome(cx);
         self.panes.insert(id, pane);
@@ -949,7 +954,11 @@ impl Workspace {
                 // Kept too when its file isn't there: `SessionView::start` says
                 // what is made of that.
                 let (resume, unwritten) = match saved.session.clone() {
-                    Some(path) if saved.title.is_none() && !may_resume(&path, &saved.cwd) => {
+                    Some(path)
+                        if saved.title.is_none()
+                            && !saved.had_messages
+                            && !may_resume(&path, &saved.cwd) =>
+                    {
                         (None, Some(path))
                     }
                     session => (session, None),
@@ -958,10 +967,12 @@ impl Workspace {
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
                     let (title, served) = (saved.title.clone(), saved.served.clone());
+                    let had_messages = saved.session.clone().filter(|_| saved.had_messages);
                     session.update(cx, |s, cx| {
                         s.set_restored_title(title, cx);
                         s.follow_served(served);
                         s.keep_unwritten(unwritten);
+                        s.keep_had_messages(had_messages);
                     });
                 }
                 if let Some(pane) = self.panes.get_mut(&id) {
@@ -1000,12 +1011,13 @@ impl Workspace {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.cwd = saved.cwd.clone();
                     pane.session_file = resume.clone();
+                    pane.had_messages = saved.had_messages;
                 }
                 if let Some(canvas) = self.canvas_view(id) {
                     canvas.update(cx, |canvas, _| {
                         canvas.set_cwd(saved.cwd.clone());
                         if let Some(resume) = resume {
-                            canvas.resume_agent(resume);
+                            canvas.resume_agent(resume, saved.had_messages);
                         }
                     });
                 }
@@ -2704,6 +2716,7 @@ mod tests {
                     title: None,
                     served: None,
                     surface: None,
+                    had_messages: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2968,6 +2981,7 @@ mod tests {
             title: Some("Saved conversation".into()),
             served: None,
             surface: None,
+            had_messages: false,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2996,6 +3010,7 @@ mod tests {
             served: None,
             surface: None,
             title: None,
+            had_messages: false,
         };
         let space = Space::new("shop".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -3037,6 +3052,7 @@ mod tests {
             served: Some("one".into()),
             surface: None,
             title: Some("Saved conversation".into()),
+            had_messages: false,
         };
         cx.executor().allow_parking();
         let space = Space::new("shop".into(), root.clone());
@@ -3103,6 +3119,11 @@ mod tests {
             served: None,
             surface: None,
             title: (kind == PaneKind::Agent).then(|| "Saved conversation".into()),
+            had_messages: false,
+        };
+        let deleted = |kind: PaneKind| SavedPane {
+            had_messages: true,
+            ..saved(kind, &root.join("deleted.jsonl"))
         };
         let panes = [
             saved(PaneKind::Agent, &away),
@@ -3113,6 +3134,13 @@ mod tests {
             },
             saved(PaneKind::Canvas, &there),
             saved(PaneKind::Canvas, &away),
+            // Deleted or moved, with its folder there.
+            deleted(PaneKind::Agent),
+            SavedPane {
+                title: None,
+                ..deleted(PaneKind::Agent)
+            },
+            deleted(PaneKind::Canvas),
         ];
         cx.executor().allow_parking();
         let space = Space::new("shop".into(), root.clone());
@@ -3159,7 +3187,11 @@ mod tests {
                     let now = workspace.saved_pane(*id, cx).unwrap();
                     assert_eq!(now.session, saved.session, "{when}: {:?}", saved.kind);
                     // What a canvas saves once its agent is closed.
-                    assert_eq!(workspace.panes[id].session_file, saved.session, "{when}");
+                    let pane = &workspace.panes[id];
+                    assert_eq!(pane.session_file, saved.session, "{when}");
+                    for marked in [now.had_messages, pane.had_messages] {
+                        assert_eq!(marked, saved.had_messages, "{when}: {:?}", saved.kind);
+                    }
                 });
             }
         };
@@ -3179,6 +3211,16 @@ mod tests {
             cx.run_until_parked();
         }
         check("failed", cx);
+        // The mark is saved when it alone changes.
+        let tabs = tabs.borrow();
+        let (workspace, session, id, _) = tabs.iter().find(|tab| tab.3.had_messages).unwrap();
+        workspace.update(cx, |workspace, _| workspace.save_task = None);
+        session.update(cx, |session, cx| session.unmark(cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.save_task.is_some());
+            assert!(!workspace.saved_pane(*id, cx).unwrap().had_messages);
+        });
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -994,6 +994,7 @@ pub(super) mod tests {
                     title: None,
                     served: None,
                     surface: None,
+                    had_messages: false,
                 }),
                 pinned,
                 focused: 0,
@@ -1653,6 +1654,7 @@ pub(super) mod tests {
                     seen_run: 0,
                     todo: None,
                     _subscriptions: Vec::new(),
+                    had_messages: false,
                 },
             );
             assert!(!ws.may_close(window, cx));
@@ -1677,6 +1679,7 @@ pub(super) mod tests {
                     served: None,
                     surface: None,
                     title: None,
+                    had_messages: false,
                 }),
                 pinned: false,
                 focused: 0,

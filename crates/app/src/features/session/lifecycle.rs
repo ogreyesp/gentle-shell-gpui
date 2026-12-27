@@ -490,7 +490,7 @@ impl SessionView {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remote.is_none() && crate::features::onboarding::setup_running(cx) {
+        if self.waits_for_setup(cx) {
             self.start_after_setup(window, cx);
             return;
         }
@@ -533,6 +533,7 @@ impl SessionView {
         self.markdown.clear();
         self.expanded.clear();
         self.live = view::Live::default();
+        self.active_shell = None;
         self.extension.dialogs.clear();
         self.extension.asked_before.clear();
         self.extension.statuses.clear();
@@ -578,16 +579,17 @@ impl SessionView {
         // and is resumed from it only when it no longer runs there.
         let resume = resume.or(self.served_file.take());
         let mut launched = resume.clone();
-        // A conversation gets its path before its first message, and its file
-        // and its project's folder with it: neither missing says it is lost,
-        // nor does a title, which a renamed tab has before any message. The
-        // folder that holds every project's is there from the first one: when
-        // it is gone too, as with a disk not connected, a conversation with a
-        // title (a canvas saves none) is said instead of opened empty.
-        let had_messages = self.restored_title.is_some() || self.canvas.is_some();
-        let lost = move |file: &PathBuf| {
-            had_messages && !file.ancestors().take(3).any(|path| path.exists())
-        };
+        // One known to have had messages is lost when its file isn't there.
+        let had_messages = self.had_messages.clone();
+        // Of another, saved by an older version or never written, only the
+        // folders tell. A conversation gets its path before its first message,
+        // and its file and its project's folder with it: neither missing says
+        // it is lost, nor does a title, which a renamed tab has before any
+        // message. The folder that holds every project's is there from the
+        // first one: when it is gone too, as with a disk not connected, a
+        // conversation with a title (a canvas saves none) is said instead of
+        // opened empty.
+        let titled = self.restored_title.is_some() || self.canvas.is_some();
         self.backend.launching_session = launched.clone();
         match launched.as_ref() {
             Some(path) => self.preload_session(path.clone(), cx),
@@ -662,7 +664,18 @@ impl SessionView {
                     let resolved = std::time::Instant::now();
                     // A conversation listed from this computer's view of the
                     // backend's home reads there as the backend's path.
-                    let missing = resume.clone().filter(|file| here && lost(file));
+                    // The mark counts for any backend: the file was seen from
+                    // here. The folders are only this computer's own agents'.
+                    let (there, missing) = match resume.clone() {
+                        Some(file) if file.exists() => (Some(file), None),
+                        Some(file) => {
+                            let mut folders = file.ancestors().skip(1).take(2);
+                            let lost = had_messages.as_ref() == Some(&file)
+                                || here && titled && !folders.any(|path| path.exists());
+                            (None, lost.then_some(file))
+                        }
+                        None => (None, None),
+                    };
                     let resume = resume.map(|path| {
                         let path = path.to_string_lossy();
                         runs_on.path(&path).unwrap_or_else(|| path.into_owned())
@@ -670,10 +683,10 @@ impl SessionView {
                     // What this machine's server adds to its own launch for
                     // the tab.
                     let launch = here.then(|| served_launch(&env, &files));
-                    anyhow::Ok((spec, runs_on, resume, missing, resolved, launch))
+                    anyhow::Ok((spec, runs_on, resume, (there, missing), resolved, launch))
                 })
                 .await;
-            let (mut spec, runs_on, resume, missing, resolved, launch) = match built {
+            let (mut spec, runs_on, resume, (there, missing), resolved, launch) = match built {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -685,6 +698,9 @@ impl SessionView {
                     return;
                 }
             };
+            if let Some(file) = there {
+                let _ = this.update(cx, |this, cx| this.saw_messages(file, cx));
+            }
             let notices = crate::features::backend::engram::take_notices();
             if !notices.is_empty() {
                 let _ = this.update(cx, |this, cx| {
@@ -722,8 +738,7 @@ impl SessionView {
                             // Its server would start it without the file: once
                             // that is back, it is what opens.
                             this.follow_served(None);
-                            let why = language::text(cx, "session.lifecycle.file_missing");
-                            return Err(why.replace("{path}", &file.display().to_string()));
+                            return Err(file_missing(&file, cx));
                         }
                         if attach
                             && served.is_some()
@@ -790,6 +805,13 @@ impl SessionView {
                         Ok(followed) => followed
                             .map(|(session, rx)| (Link::Remote(session), rx))
                             .map_err(anyhow::Error::msg),
+                    }
+                }
+                // Its agent would start another one in its place.
+                None if let Some(file) = &missing => {
+                    match this.update(cx, |_, cx| file_missing(file, cx)) {
+                        Ok(why) => Err(anyhow::Error::msg(why)),
+                        Err(_) => return,
                     }
                 }
                 None => {
@@ -1022,10 +1044,27 @@ impl SessionView {
     /// keeps running until then.
     fn start_after_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.backend.started = true;
-        self.backend.after_setup = true;
         if !self.backend.is_ready() {
             self.backend.status = BackendStatus::Starting;
         }
+        self.once_set_up(window, cx, Self::start);
+        self.sync_chrome(cx);
+        cx.notify();
+    }
+
+    /// Whether starting an agent of this tab waits for setup.
+    pub(super) fn waits_for_setup(&self, cx: &App) -> bool {
+        self.remote.is_none() && crate::features::onboarding::setup_running(cx)
+    }
+
+    /// Do `then` once setup stops installing, instead of what waited for it.
+    pub(super) fn once_set_up(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        self.backend.after_setup = true;
         self._after_setup = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(SETUP_POLL).await;
@@ -1035,10 +1074,8 @@ impl SessionView {
                     Err(_) => return,
                 }
             }
-            let _ = this.update_in(cx, |this, window, cx| this.start(window, cx));
+            let _ = this.update_in(cx, then);
         });
-        self.sync_chrome(cx);
-        cx.notify();
     }
 
     /// Switch to `path` as soon as the backend is ready.
@@ -1150,6 +1187,12 @@ fn listed_file(served: Option<&str>, cx: &App) -> Option<PathBuf> {
     let mut sessions = this_server(cx)?.sessions.iter();
     let session = sessions.find(|session| Some(session.id.as_str()) == served)?;
     session.session_file.as_ref().map(PathBuf::from)
+}
+
+/// What a tab says whose conversation `file` isn't there.
+fn file_missing(file: &std::path::Path, cx: &App) -> String {
+    let why = language::text(cx, "session.lifecycle.file_missing");
+    why.replace("{path}", &file.display().to_string())
 }
 
 /// How long a tab waits for this machine's server before it says the
@@ -3655,6 +3698,546 @@ esac
         view.update_in(cx, |view, window, cx| view.retry_start(window, cx));
         let restarts = format!("restart running {}", file.display());
         assert_eq!(first_asked(&server, cx), restarts);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A conversation is known to have had messages once its file is seen
+    /// here, as it starts or once a turn ended, or its session tells them. It
+    /// is known while the tab is on that file, there or not, and of no other.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_conversation_is_marked_once_its_file_is_seen(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("marked");
+        let name = "a_conversation_is_marked_once_its_file_is_seen";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let marked = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.had_messages())
+        };
+        let turns_to = |file: &std::path::Path, cx: &mut gpui::VisualTestContext| {
+            let state = serde_json::json!({"sessionFile": file});
+            view.update(cx, |view, cx| view.apply_session_file(&state, cx));
+        };
+        let event = |kind: &str, cx: &mut gpui::VisualTestContext| {
+            let event = serde_json::json!({"type": kind});
+            view.update_in(cx, |view, window, cx| {
+                view.handle_batch([pi_rpc::Incoming::Event(event)], window, cx)
+            });
+        };
+        let first = dir.join("first.jsonl");
+        turns_to(&first, cx);
+        event("agent_start", cx);
+        assert!(!marked(cx), "nothing was written yet");
+        std::fs::write(&first, "").unwrap();
+        event("agent_settled", cx);
+        assert!(marked(cx), "its first turn ended");
+        std::fs::remove_file(&first).unwrap();
+        turns_to(&first, cx);
+        assert!(marked(cx), "its file went");
+
+        let second = dir.join("second.jsonl");
+        turns_to(&second, cx);
+        assert!(!marked(cx), "another conversation, not written yet");
+        let said = |messages: serde_json::Value, streaming: bool| {
+            serde_json::json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+                "state": {"sessionId": "s", "sessionFile": second, "isStreaming": streaming}})
+        };
+        let answered = serde_json::json!([{"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]}]);
+        for (messages, streaming, expected) in [
+            (serde_json::json!([]), false, false),
+            (answered.clone(), true, false),
+            (answered, false, true),
+        ] {
+            view.update(cx, |view, cx| {
+                view.awaiting_workspace_snapshot = true;
+                view.apply_snapshot(&said(messages, streaming), cx);
+            });
+            assert_eq!(marked(cx), expected, "what its session told");
+        }
+        view.update_in(cx, |view, window, cx| {
+            view.change_cwd(dir.clone(), window, cx)
+        });
+        assert!(!marked(cx), "another folder starts another one");
+
+        let one = dir.join("one.jsonl");
+        let server = serve(Vec::new(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_session = Some(one.clone());
+            view.start(window, cx);
+        });
+        assert_eq!(first_asked(&server, cx), format!("open  {}", one.display()));
+        assert!(marked(cx), "seen as it starts");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A conversation that had messages and whose file was deleted or moved is
+    /// said, in a tab and in a canvas, with every folder there and also from
+    /// the Command center; it opens once it is back, with what was written to
+    /// it. One the tab went on to and was never written opens empty.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_deleted_conversation_is_said_and_opens_once_back(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let dir = temp_dir("deleted");
+        let name = "a_deleted_conversation_is_said_and_opens_once_back";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("deleted.jsonl");
+        let said = file.display().to_string();
+        let restored = |marked: &std::path::Path, cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                view.session_file = None;
+                view.follow_served(Some("one".into()));
+                view.keep_had_messages(Some(marked.to_path_buf()));
+                view.backend.pending_session = Some(file.clone());
+                view.start(window, cx);
+            });
+        };
+        for canvas in [false, true] {
+            if canvas {
+                view.update(cx, |view, _| view.set_canvas(dir.join("canvas.json")));
+            }
+            for listed in [Vec::new(), vec![SessionInfo::named("one", "one")]] {
+                for again in [
+                    super::SessionView::retry_start,
+                    super::SessionView::restart_stopped,
+                    super::SessionView::start_again,
+                ] {
+                    let server = serve(listed.clone(), cx);
+                    restored(&file, cx);
+                    fails_with(&view, &said, cx);
+                    view.update_in(cx, again);
+                    fails_with(&view, &said, cx);
+                    view.read_with(cx, |view, _| {
+                        assert_eq!(view.conversation_here().0, Some(file.clone()));
+                        assert!(view.had_messages(), "it is saved as one that had them");
+                    });
+                    assert!(server.try_recv().is_err(), "another one was opened");
+                    std::fs::write(&file, "").unwrap();
+                    view.update_in(cx, again);
+                    assert_eq!(first_asked(&server, cx), format!("open  {said}"));
+                    std::fs::remove_file(&file).unwrap();
+                }
+            }
+            let server = serve(Vec::new(), cx);
+            restored(&dir.join("left.jsonl"), cx);
+            assert_eq!(first_asked(&server, cx), format!("open  {said}"));
+        }
+
+        // Written to from the Command center before its tab was shown.
+        let server = serve(Vec::new(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.backend.started = false;
+            view.backend.status = super::BackendStatus::Starting;
+            view.session_file = None;
+            view.keep_had_messages(Some(file.clone()));
+            view.backend.pending_session = Some(file.clone());
+            assert!(view.send_message("go on", window, cx).is_ok());
+        });
+        fails_with(&view, &said, cx);
+        view.read_with(cx, |view, _| assert!(view.holds_message()));
+        std::fs::write(&file, "").unwrap();
+        view.update_in(cx, super::SessionView::start_again);
+        assert_eq!(first_asked(&server, cx), format!("open  {said}"));
+        view.read_with(cx, |view, _| assert!(view.holds_message()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same where the app runs the agent itself, with the file as
+    /// `--session`: its path was seen from this computer.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_deleted_conversation_is_said_by_a_command_backend_too(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("deleted-direct");
+        let program = args_launcher(&dir);
+        let file = dir.join("one.jsonl");
+        let said = file.display().to_string();
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.keep_had_messages(Some(file.clone()));
+            view.backend.pending_session = Some(file.clone());
+            view.start(window, cx);
+        });
+        fails_with(&view, &said, cx);
+        view.update_in(cx, super::SessionView::restart_stopped);
+        fails_with(&view, &said, cx);
+        assert_eq!(log(&dir), Vec::<String>::new(), "an agent started");
+        std::fs::write(&file, "").unwrap();
+        view.update_in(cx, super::SessionView::restart_stopped);
+        let resumes = format!("--session {said}");
+        assert!(within(|| {
+            cx.run_until_parked();
+            log(&dir).iter().any(|line| line.contains(&resumes))
+        }));
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The title a tab was saved with goes when the first snapshot names
+    /// another file, and stays when it is the same one.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_saved_title_goes_with_its_conversation(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("title-file");
+        let name = "the_saved_title_goes_with_its_conversation";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let one = dir.join("one.jsonl");
+        for (now, title) in [
+            (one.clone(), Some("Saved".to_string())),
+            (dir.join("two.jsonl"), None),
+        ] {
+            let (server, _says) = serve_running(&now, false, cx);
+            view.update_in(cx, |view, window, cx| {
+                view.session_file = None;
+                view.follow_served(Some("running".into()));
+                view.backend.pending_session = Some(one.clone());
+                view.set_restored_title(Some("Saved".into()), cx);
+                view.start(window, cx);
+            });
+            assert_eq!(first_asked(&server, cx), "attach running");
+            assert!(within(|| {
+                cx.run_until_parked();
+                view.read_with(cx, |view, _| {
+                    view.backend.is_ready() && !view.awaiting_workspace_snapshot
+                })
+            }));
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.session_file(), Some(now.clone()));
+                assert_eq!(view.named_title(), title, "{}", now.display());
+            });
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// This machine's server from here on, its session `running` on `file`:
+    /// it only tells what it is asked, with the id of a prompt or a command,
+    /// and the test says the rest.
+    #[cfg(unix)]
+    fn serve_by_hand(
+        file: &std::path::Path,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (
+        std::sync::mpsc::Receiver<String>,
+        std::os::unix::net::UnixStream,
+    ) {
+        use crate::features::remote::{get, reconnect};
+        use gentle_core::remote_machines::THIS_MACHINE;
+        use pi_rpc::remote::relay::{self, SessionInfo};
+        use std::io::{BufRead as _, Write as _};
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            "this machine".into(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let (says, mut answers) = (theirs.try_clone().unwrap(), theirs.try_clone().unwrap());
+        let file = file.display().to_string();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                let message: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                let kind = message["type"].as_str().unwrap_or_default();
+                let command = message["command"]["type"].as_str().unwrap_or_default();
+                if kind == "list" {
+                    let listed = relay::sessions(&[SessionInfo {
+                        session_file: Some(file.clone()),
+                        ..SessionInfo::named("running", "running")
+                    }]);
+                    let _ = writeln!(answers, "{listed}");
+                } else if ["attach", "restart", "open"].contains(&kind) {
+                    let _ = sent.send(kind.to_string());
+                } else if ["prompt", "bash"].contains(&command) {
+                    let id = message["id"].as_str().unwrap_or_default();
+                    let _ = sent.send(format!("{command} {id}"));
+                }
+            }
+        });
+        cx.update(|_, cx| reconnect(THIS_MACHINE, Some(connection), &serde_json::json!({}), cx));
+        assert!(within(|| {
+            cx.run_until_parked();
+            cx.update(|_, cx| get(cx).unwrap().machines()[0].sessions_known())
+        }));
+        (received, says)
+    }
+
+    /// A tab with a changed setting due, `typed` in it before the first
+    /// snapshot of its session: the restart waits, and once the agent
+    /// `answers`, which starts no turn, it follows. Once.
+    #[cfg(unix)]
+    fn restarts_once_answered(
+        name: &str,
+        typed: &[&str],
+        messages: serde_json::Value,
+        answers: serde_json::Value,
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use pi_rpc::remote::relay;
+        use std::io::Write as _;
+
+        let dir = temp_dir(name);
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("one.jsonl");
+        view.update_in(cx, |view, window, cx| {
+            view.follow_served(Some("running".into()));
+            view.backend.pending_session = Some(file.clone());
+            view.start(window, cx);
+        });
+        fails_with(&view, "down.", cx);
+        view.update_in(cx, super::SessionView::reload_models);
+        fails_with(&view, "down.", cx);
+        let (server, mut says) = serve_by_hand(&file, cx);
+        view.update_in(cx, super::SessionView::retry_start);
+        assert_eq!(first_asked(&server, cx), "attach");
+        assert!(within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.backend.is_ready())
+        }));
+        let ids: Vec<_> = typed
+            .iter()
+            .map(|text| {
+                view.update_in(cx, |view, window, cx| {
+                    view.composer
+                        .update(cx, |composer, cx| composer.set_value(*text, window, cx));
+                    view.submit(window, cx);
+                });
+                let asked = first_asked(&server, cx);
+                let (_, id) = asked.split_once(' ').expect("what was typed");
+                id.to_string()
+            })
+            .collect();
+        let state = serde_json::json!({"sessionId": "running", "sessionFile": file,
+            "isStreaming": false});
+        let snapshot = relay::snapshot("running", messages, state, Vec::new());
+        let quiet = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+            server.try_recv().ok()
+        };
+        let told = |cx: &mut gpui::VisualTestContext| {
+            within(|| {
+                cx.run_until_parked();
+                view.read_with(cx, |view, _| {
+                    view.backend.is_ready() && !view.awaiting_workspace_snapshot
+                })
+            })
+        };
+        writeln!(says, "{snapshot}").unwrap();
+        assert!(told(cx), "{typed:?} was cut");
+        for id in &ids {
+            assert_eq!(quiet(cx), None, "{typed:?} was cut");
+            let answer = relay::response("running", id, answers.clone());
+            writeln!(says, "{answer}").unwrap();
+            // The end of one brings nothing else to look at: this does.
+            let event = serde_json::json!({"type": "session_info_changed", "name": "x"});
+            writeln!(says, "{}", relay::event("running", event)).unwrap();
+        }
+        assert_eq!(first_asked(&server, cx), "restart");
+        assert_eq!(first_asked(&server, cx), "attach");
+        writeln!(says, "{snapshot}").unwrap();
+        assert!(told(cx));
+        assert_eq!(quiet(cx), None, "it started again twice");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A `!command` typed in a tab with a restart due isn't cut: the restart
+    /// follows once it ends, and once the last of several does.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_due_restart_waits_for_a_command_already_running(cx: &mut gpui::TestAppContext) {
+        restarts_once_answered(
+            "a_due_restart_waits_for_a_command_already_running",
+            &["!sleep 1", "!sleep 2"],
+            serde_json::json!([]),
+            serde_json::json!({"type": "response", "success": true,
+                "data": {"exitCode": 0, "output": ""}}),
+            cx,
+        );
+    }
+
+    /// The same when the snapshot brings a conversation, which replaces what
+    /// the tab shows, the running command with it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_due_restart_waits_for_a_command_no_longer_shown(cx: &mut gpui::TestAppContext) {
+        restarts_once_answered(
+            "a_due_restart_waits_for_a_command_no_longer_shown",
+            &["!sleep 1"],
+            serde_json::json!([{"role": "user", "content": "hello"}]),
+            serde_json::json!({"type": "response", "success": true,
+                "data": {"exitCode": 0, "output": ""}}),
+            cx,
+        );
+    }
+
+    /// A prompt the agent refuses starts no turn whose end would bring the
+    /// restart that waited for it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_due_restart_follows_a_refused_prompt(cx: &mut gpui::TestAppContext) {
+        restarts_once_answered(
+            "a_due_restart_follows_a_refused_prompt",
+            &["hello there"],
+            serde_json::json!([]),
+            serde_json::json!({"type": "response", "success": false, "error": "No API key"}),
+            cx,
+        );
+    }
+
+    /// How many agents a launcher of `dir` started.
+    #[cfg(unix)]
+    fn starts(dir: &std::path::Path) -> usize {
+        let log = log(dir);
+        log.iter().filter(|line| line.starts_with("rpc")).count()
+    }
+
+    /// Let the tab's timers and its agent run, for `time` of the clock on the
+    /// wall too, which is the one a prompt acknowledged is measured by.
+    #[cfg(unix)]
+    fn runs_for(time: std::time::Duration, cx: &mut gpui::VisualTestContext) {
+        let step = std::time::Duration::from_millis(50);
+        let until = std::time::Instant::now() + time;
+        while std::time::Instant::now() < until {
+            cx.executor().advance_clock(step);
+            cx.run_until_parked();
+            std::thread::sleep(step);
+        }
+    }
+
+    /// A command that starts no turn is acknowledged and nothing follows:
+    /// the ticker sees that it is over, and the restart due comes then, once.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_due_restart_follows_a_command_that_starts_no_turn(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        let dir = temp_dir("due-quiet");
+        let program = args_launcher(&dir);
+        // It answers prompts, and only them.
+        let answers = r#"while IFS= read -r line; do
+  case "$line" in *'"type":"prompt"'*)
+    id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+  esac
+done"#;
+        let script = std::fs::read_to_string(&program).unwrap();
+        let script = script.replace("exec cat > /dev/null", answers);
+        std::fs::write(&program, script).unwrap();
+        cx.executor().allow_parking();
+        let (shown, cx) = tab_on(&program, cx);
+        // In a tab not shown: drawing it would see that the command is over.
+        let view = cx.update(|window, cx| {
+            let runs_on = shown.read(cx).runs_on.clone();
+            cx.new(|cx| {
+                let mut view = super::SessionView::new(dir.clone(), None, window, cx, false);
+                view.runs_on = runs_on;
+                view
+            })
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.backend.pending_prompt = Some("/quiet".into());
+            view.start(window, cx);
+        });
+        assert!(within(|| {
+            cx.run_until_parked();
+            starts(&dir) == 1 && view.read_with(cx, |view, _| view.busy())
+        }));
+        view.update(cx, |view, _| view.backend.restart_pending = true);
+        runs_for(std::time::Duration::from_millis(700), cx);
+        assert_eq!(starts(&dir), 1, "the command was cut");
+        assert!(within(|| {
+            runs_for(std::time::Duration::from_millis(100), cx);
+            starts(&dir) == 2
+        }));
+        runs_for(std::time::Duration::from_secs(2), cx);
+        assert_eq!(starts(&dir), 2, "it started again twice");
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A restart due while setup installs waits for it with its agent as it
+    /// was: what that one says is applied whole, and a turn it began
+    /// meanwhile ends before the restart, which comes once.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_due_restart_waits_for_setup_with_its_agent_running(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("due-setup");
+        let program = args_launcher(&dir);
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert!(within(|| {
+            cx.run_until_parked();
+            starts(&dir) == 1 && view.read_with(cx, |view, _| view.backend.is_ready())
+        }));
+        let setup = cx.update(|_, cx| crate::features::onboarding::hold_setup(cx));
+        let named = |name: &str| {
+            let event = serde_json::json!({"type": "session_info_changed", "name": name});
+            pi_rpc::Incoming::Event(event)
+        };
+        let says = |kind: &str| pi_rpc::Incoming::Event(serde_json::json!({"type": kind}));
+        view.update_in(cx, |view, window, cx| {
+            view.backend.restart_pending = true;
+            view.handle_batch([named("a"), named("b")], window, cx);
+            assert_eq!(
+                view.named_title().as_deref(),
+                Some("b"),
+                "the rest was lost"
+            );
+            view.handle_batch([named("c"), named("d"), says("agent_start")], window, cx);
+            assert_eq!(
+                view.named_title().as_deref(),
+                Some("d"),
+                "the rest was lost"
+            );
+            assert!(view.is_running());
+        });
+        drop(setup);
+        runs_for(super::SETUP_POLL * 3, cx);
+        assert_eq!(starts(&dir), 1, "its turn was cut");
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([says("agent_settled")], window, cx)
+        });
+        assert!(within(|| {
+            cx.run_until_parked();
+            starts(&dir) == 2
+        }));
+        // With nothing under way it comes by itself once setup is done.
+        let setup = cx.update(|_, cx| crate::features::onboarding::hold_setup(cx));
+        view.update_in(cx, |view, window, cx| {
+            view.backend.restart_pending = true;
+            view.handle_batch([named("a")], window, cx);
+        });
+        cx.executor().advance_clock(super::SETUP_POLL);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.backend.restart_pending));
+        // What its agent says meanwhile doesn't begin the wait again.
+        cx.executor().advance_clock(super::SETUP_POLL * 4 / 5);
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([named("b")], window, cx)
+        });
+        drop(setup);
+        cx.executor().advance_clock(super::SETUP_POLL / 5);
+        let restarted = within(|| {
+            cx.run_until_parked();
+            starts(&dir) == 3
+        });
+        assert!(restarted, "once setup was done");
+        runs_for(super::SETUP_POLL * 3, cx);
+        assert_eq!(starts(&dir), 3, "it started again twice");
+        stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

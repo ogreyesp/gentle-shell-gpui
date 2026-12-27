@@ -326,6 +326,7 @@ impl Workspace {
             let own = pane.session_file.as_ref();
             if pane.session.is_none() && own.is_some_and(|own| same_file(own, &file)) {
                 pane.session_file = None;
+                pane.had_messages = false;
             }
         }
         let follow = self.untabbed_session(&file, cx);

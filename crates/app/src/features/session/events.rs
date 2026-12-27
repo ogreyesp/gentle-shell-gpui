@@ -80,19 +80,35 @@ impl SessionView {
         self.sync_chrome(cx);
     }
 
-    /// Restart the backend when a change waits for it and nothing is under
-    /// way: a turn, a prompt just sent or a dialog. Whether it did.
-    pub(super) fn restart_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let due = self.backend.restart_pending
+    /// Whether a change waits for the backend's restart and nothing is under
+    /// way: a turn, a prompt just sent, a `!command` (which a snapshot can
+    /// take off the conversation), a dialog, or setup, which it waits for.
+    pub(super) fn restart_due(&self) -> bool {
+        self.backend.restart_pending
+            && !self.backend.after_setup
             && !self.awaiting_workspace_snapshot
-            && !self.busy()
-            && self.extension.dialogs.is_empty();
-        if due {
-            // Should this start fail, the next one still owes it.
-            self.needs_new_agent();
-            self.restart_backend(window, cx);
+            && !self.stoppable()
+            && !self.is_running_shell()
+            && self.extension.dialogs.is_empty()
+    }
+
+    /// Restart the backend when it is due ([`Self::restart_due`]); while setup
+    /// installs, once that is done. Whether it was replaced.
+    pub(super) fn restart_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.restart_due() {
+            return false;
         }
-        due
+        if self.waits_for_setup(cx) {
+            self.once_set_up(window, cx, |this, window, cx| {
+                this.backend.after_setup = false;
+                this.restart_if_due(window, cx);
+            });
+            return false;
+        }
+        // Should this start fail, the next one still owes it.
+        self.needs_new_agent();
+        self.restart_backend(window, cx);
+        true
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
@@ -116,6 +132,7 @@ impl SessionView {
                 self.identity.backend_gone();
                 self.activity.launches.clear();
                 self.usage.compacting = false;
+                self.active_shell = None;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
                 self.extension.asked_before.clear();
@@ -321,6 +338,7 @@ impl SessionView {
             }
         }
         if effects.settled {
+            self.look_for_file(cx);
             // A read started before this turn ended may not include its last edits.
             self.refresh_git_after(Some(Instant::now()), cx);
         } else if effects.files_touched {

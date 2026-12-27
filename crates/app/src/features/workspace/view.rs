@@ -1852,6 +1852,7 @@ done
                     title: Some("kept".into()),
                     served: Some("kept".into()),
                     surface: None,
+                    had_messages: false,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2913,6 +2914,7 @@ done"#;
                         seen_run: 0,
                         todo: None,
                         _subscriptions: Vec::new(),
+                        had_messages: false,
                     },
                 );
                 ws.spaces[0].tabs.push(Tab {
@@ -3138,6 +3140,7 @@ exec /bin/cat >/dev/null
                             title: None,
                             served: None,
                             surface: None,
+                            had_messages: false,
                         }),
                         pinned: false,
                         focused: 0,
@@ -4331,6 +4334,7 @@ exec /bin/cat >/dev/null
                             seen_run: 0,
                             todo: None,
                             _subscriptions: Vec::new(),
+                            had_messages: false,
                         },
                     );
                     ws.spaces[0].tabs.push(Tab {

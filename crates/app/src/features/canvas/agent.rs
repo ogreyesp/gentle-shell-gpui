@@ -194,8 +194,10 @@ impl CanvasView {
             .map(|agent| agent.session.clone())
     }
 
-    /// The conversation to resume when the agent opens (saved with the pane).
-    pub fn resume_agent(&mut self, session: PathBuf) {
+    /// The conversation to resume when the agent opens (saved with the pane),
+    /// and whether it had messages.
+    pub fn resume_agent(&mut self, session: PathBuf, had_messages: bool) {
+        self.agent_had_messages = had_messages.then(|| session.clone());
         self.agent_resume = Some((session, None));
     }
 
@@ -233,11 +235,13 @@ impl CanvasView {
             None => {
                 let (cwd, canvas) = (self.cwd.clone(), self.path.clone());
                 let resume = self.agent_resume.take();
+                let had_messages = self.agent_had_messages.take();
                 let session = cx.new(|cx| {
                     let mut session = SessionView::new(cwd, None, window, cx, false);
                     session.set_canvas(canvas);
                     if let Some((path, served)) = resume {
                         session.follow_served(served);
+                        session.keep_had_messages(had_messages);
                         session.resume_when_ready(path, cx);
                     }
                     session.ensure_started(window, cx);

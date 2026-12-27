@@ -17,6 +17,7 @@ fn sample() -> SavedState {
         title: None,
         served: None,
         surface: None,
+        had_messages: false,
     };
     let terminal = SavedPane {
         kind: PaneKind::Terminal,
@@ -26,6 +27,7 @@ fn sample() -> SavedState {
         title: None,
         served: None,
         surface: None,
+        had_messages: false,
     };
     let file = SavedPane {
         kind: PaneKind::File,
@@ -35,6 +37,7 @@ fn sample() -> SavedState {
         title: None,
         served: None,
         surface: None,
+        had_messages: false,
     };
     SavedState {
         version: VERSION,
@@ -617,6 +620,7 @@ fn a_surface_pane_is_saved_with_its_conversation() {
         title: Some("Plan".into()),
         served: None,
         surface: Some("plan".into()),
+        had_messages: false,
     };
     let leaf = PaneTree::Leaf(surface.clone());
     assert_eq!(
@@ -632,6 +636,33 @@ fn a_surface_pane_is_saved_with_its_conversation() {
     let read: SavedState = serde_json::from_str(&damaged).unwrap();
     let leaves = read.workspaces[0].tabs[0].layout.leaves();
     assert_eq!((leaves.len(), leaves[1].surface.clone()), (2, None));
+}
+
+/// Whether an agent's conversation had messages is kept, and written only
+/// when it did: a file of an older version reads without it, and that version
+/// reads one with it, which it doesn't know.
+#[test]
+fn a_conversation_that_had_messages_is_saved_as_such() {
+    let mut state = sample();
+    let before = serde_json::to_string(&state).unwrap();
+    assert!(!before.contains("had_messages"));
+    assert_eq!(serde_json::from_str::<SavedState>(&before).unwrap(), state);
+    let agent = state.workspaces[0].tabs[0].layout.leaves()[0].clone();
+    assert!(!agent.had_messages);
+    let marked = SavedPane {
+        had_messages: true,
+        ..agent
+    };
+    state.workspaces[0].tabs[0].layout = PaneTree::Leaf(marked.clone());
+    let text = serde_json::to_string(&state).unwrap();
+    assert_eq!(serde_json::from_str::<SavedState>(&text).unwrap(), state);
+    assert_eq!(
+        serde_json::to_string(&marked).unwrap(),
+        r#"{"kind":"agent","cwd":"/tmp/project","session":"/tmp/sessions/a.jsonl","had_messages":true}"#
+    );
+    let unknown = text.replace("had_messages", "of_a_later_version");
+    let read = serde_json::from_str::<SavedState>(&unknown).unwrap();
+    assert_eq!(serde_json::to_string(&read).unwrap(), before);
 }
 
 /// What is written in the Command center round-trips. A file from before it

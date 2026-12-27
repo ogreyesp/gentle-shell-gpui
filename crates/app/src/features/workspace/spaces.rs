@@ -1086,6 +1086,7 @@ mod tests {
             title: None,
             served: None,
             surface: None,
+            had_messages: false,
         };
         let tab = |id, layout: PaneTree<SavedPane>, focused| Tab {
             id,

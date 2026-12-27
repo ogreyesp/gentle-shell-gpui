@@ -49,6 +49,11 @@ pub struct SavedPane {
         deserialize_with = "known_or_none"
     )]
     pub surface: Option<String>,
+    /// `session`'s file was seen here with messages: once it isn't there, the
+    /// conversation is lost, and not one never written. Unset in what older
+    /// versions saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_messages: bool,
 }
 
 impl SavedPane {

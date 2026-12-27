@@ -284,6 +284,7 @@ impl Workspace {
                 title: Some(view.own_title(cx)).filter(|title| !title.is_empty()),
                 served: None,
                 surface: Some(view.id().to_string()),
+                had_messages: false,
             });
         }
         // A browser stage lives only here; a relay shell is the relay's
@@ -305,14 +306,16 @@ impl Workspace {
         {
             return None;
         }
+        let agent = self.pane_agent(id, cx).map(|agent| agent.read(cx));
+        let canvas = pane.item.kind == PaneKind::Canvas;
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
             path: pane.path.clone(),
             // A canvas keeps its floating agent's conversation, open or not.
-            session: match self.pane_agent(id, cx) {
-                Some(session) => session.read(cx).conversation_here().0,
-                None if pane.item.kind == PaneKind::Canvas => pane.session_file.clone(),
+            session: match agent {
+                Some(agent) => agent.conversation_here().0,
+                None if canvas => pane.session_file.clone(),
                 None => None,
             },
             title: pane
@@ -324,6 +327,7 @@ impl Workspace {
                 .as_ref()
                 .and_then(|session| session.read(cx).served().map(str::to_string)),
             surface: None,
+            had_messages: agent.map_or(canvas && pane.had_messages, |agent| agent.had_messages()),
         })
     }
 
@@ -509,6 +513,7 @@ mod tests {
             title: None,
             served: None,
             surface: None,
+            had_messages: false,
         }
     }
 

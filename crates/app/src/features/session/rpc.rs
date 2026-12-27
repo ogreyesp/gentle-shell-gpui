@@ -1105,6 +1105,7 @@ impl SessionView {
         self.session_file = state["sessionFile"].as_str().map(PathBuf::from);
         let session = self.session_file();
         self.genui.settle_pins(session.as_deref(), cx);
+        self.look_for_file(cx);
         cx.notify();
     }
 
@@ -1284,6 +1285,15 @@ impl SessionView {
                 self.transcript.take_dirty();
                 self.transcript.touch_all();
             }
+        }
+        // A first answer still being written isn't in its file yet.
+        let answered = all.is_some_and(|all| all.iter().any(|m| m["role"] == "assistant"));
+        if (answered || omitted > 0)
+            && snapshot["state"]["isStreaming"] != true
+            && !self.is_remote()
+            && let Some(file) = snapshot["state"]["sessionFile"].as_str()
+        {
+            self.saw_messages(file.into(), cx);
         }
         let complete = all
             .filter(|_| omitted == 0 && snapshot["historyError"].is_null())

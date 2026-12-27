@@ -190,6 +190,7 @@ struct Chrome {
     /// `needs_you` unchanged.
     question: Option<String>,
     session_file: Option<PathBuf>,
+    had_messages: bool,
     conversation: u64,
     models: u64,
     skills: usize,
@@ -292,6 +293,9 @@ pub struct SessionView {
     /// listed it: shown at the next start while the agent wakes. Also that of
     /// a restored conversation without messages ([`Self::keep_unwritten`]).
     served_file: Option<PathBuf>,
+    /// The last conversation file known to have had messages
+    /// ([`Self::had_messages`]).
+    had_messages: Option<PathBuf>,
     /// "Leave running in background": closing the tab only detaches from
     /// its server's session, which then lists detached.
     keep_running: bool,
@@ -668,6 +672,7 @@ impl SessionView {
             owes_new_agent: false,
             refused_session: None,
             served_file: None,
+            had_messages: None,
             keep_running: false,
             end_remote: false,
             remote_shown: None,
@@ -900,6 +905,48 @@ impl SessionView {
     /// opens it, empty, in `file`, where it was to be written.
     pub fn keep_unwritten(&mut self, file: Option<PathBuf>) {
         self.served_file = file;
+    }
+
+    /// The restored tab's conversation `file` had messages.
+    pub fn keep_had_messages(&mut self, file: Option<PathBuf>) {
+        self.had_messages = file;
+    }
+
+    /// The conversation `file` was seen here with messages, if it is still the
+    /// tab's.
+    fn saw_messages(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        if self.conversation_file().as_ref() == Some(&file) {
+            self.had_messages = Some(file);
+            self.sync_chrome(cx);
+        }
+    }
+
+    /// Look, off the UI thread, whether the tab's conversation is written on
+    /// this computer, unless it is known to have been. Gentle Shell names its
+    /// file from the start and writes it with the first answer.
+    fn look_for_file(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.session_file.clone() else {
+            return;
+        };
+        if self.is_remote() || self.had_messages() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let looked = cx
+                .background_executor()
+                .spawn(async move { file.exists().then_some(file) });
+            if let Some(file) = looked.await {
+                let _ = this.update(cx, |this, cx| this.saw_messages(file, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Whether the tab's conversation is known to have had messages: when its
+    /// file isn't there it is lost, and never opened empty. The mark is of
+    /// that file, so another conversation doesn't have it.
+    pub fn had_messages(&self) -> bool {
+        self.had_messages.is_some() && self.had_messages == self.conversation_file()
     }
 
     /// Whether the tab follows another machine's session.
@@ -1179,6 +1226,13 @@ impl SessionView {
         self.session_file = file;
         self.sync_chrome(cx);
         self.sync_view(cx);
+    }
+
+    /// Its conversation is no longer known to have had messages.
+    #[cfg(test)]
+    pub(crate) fn unmark(&mut self, cx: &mut Context<Self>) {
+        self.had_messages = None;
+        self.sync_chrome(cx);
     }
 
     /// Load the conversation saved in `file`, as a start does before its
@@ -1506,6 +1560,7 @@ impl SessionView {
             needs_you: self.needs_you() && !self.out_of_reach(cx),
             question: self.question().map(|question| question.id),
             session_file: self.session_file(),
+            had_messages: self.had_messages(),
             conversation: self.conversation(),
             models: self.models.rev,
             skills: self.skill_dirs.len(),

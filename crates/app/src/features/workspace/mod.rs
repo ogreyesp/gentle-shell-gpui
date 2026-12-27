@@ -219,6 +219,8 @@ struct Pane {
     path: Option<PathBuf>,
     /// Last conversation file seen, to save when it changes.
     session_file: Option<PathBuf>,
+    /// Whether that one had messages (`SessionView::had_messages`).
+    had_messages: bool,
     /// Which conversation its agent shows (`SessionView::conversation`), so
     /// a notice from an earlier one doesn't open this one.
     conversation: u64,

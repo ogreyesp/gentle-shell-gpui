@@ -116,6 +116,8 @@ pub struct CanvasView {
     /// The conversation the agent had, resumed when it opens, and the session
     /// of this machine's server that may still run it.
     agent_resume: Option<(PathBuf, Option<String>)>,
+    /// The conversation it was saved with, when that one had messages.
+    agent_had_messages: Option<PathBuf>,
 }
 
 /// What the canvas tells the window.
@@ -223,6 +225,7 @@ impl CanvasView {
             cwd: dirs::home_dir().unwrap_or_default(),
             agent: None,
             agent_resume: None,
+            agent_had_messages: None,
         }
     }
 

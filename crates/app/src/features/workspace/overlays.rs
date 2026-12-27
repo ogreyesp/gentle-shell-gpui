@@ -2265,6 +2265,7 @@ mod tests {
             title: None,
             served: None,
             surface: None,
+            had_messages: false,
         };
         let space = Space::new("A".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |ws, window, cx| {
@@ -2705,6 +2706,7 @@ mod tests {
                         title: None,
                         served: None,
                         surface: None,
+                        had_messages: false,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     // Set as its start would, before showing it starts it.
@@ -2776,6 +2778,7 @@ mod tests {
                         title: None,
                         served: None,
                         surface: None,
+                        had_messages: false,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     ws.push_pane_tab(pane, window, cx);
