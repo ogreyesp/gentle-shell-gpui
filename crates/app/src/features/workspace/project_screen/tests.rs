@@ -365,3 +365,76 @@ impl Workspace {
         agents.map(|(id, _)| *id).min().unwrap()
     }
 }
+
+/// Closed while its switches are being written, the change is made all the
+/// same: nothing says it is lost, and its agents start again.
+fn closed_while_it_applies(own_window: bool, cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let folder = t.folder.0.clone();
+    t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        ws.open_agent_tab(folder, window, cx);
+    });
+    t.open();
+    let pane = t.pane().unwrap();
+    let view = t.view();
+    t.click("project-switch-docs");
+    let before = t.started();
+    let mut own = own_window.then(|| {
+        t.click("project-to-window");
+        t.own_window()
+    });
+    // Nothing runs until it settles: it is still applying when closed.
+    view.update(&mut t.cx, |view, cx| view.start_applying(cx));
+    match &mut own {
+        Some(own) => own.update(|window, cx| {
+            window.dispatch_action(Box::new(super::super::ClosePane), cx);
+        }),
+        None => {
+            t.ws.update_in(&mut t.cx, |ws, window, cx| ws.close_pane(pane, window, cx));
+        }
+    }
+    assert!(!t.cx.update(|window, cx| window.has_active_dialog(cx)));
+    drop(view);
+    assert_eq!((t.pane(), t.windows()), (None, 1));
+    assert_eq!(t.fake.applied().len(), 1);
+    assert_eq!(t.started(), before + 1);
+}
+
+#[gpui_kit::test]
+fn closing_its_pane_while_it_applies_loses_nothing(cx: &mut TestAppContext) {
+    closed_while_it_applies(false, cx);
+}
+
+#[gpui_kit::test]
+fn closing_its_window_while_it_applies_loses_nothing(cx: &mut TestAppContext) {
+    closed_while_it_applies(true, cx);
+}
+
+/// What failed with nobody looking is told in the main window.
+#[gpui_kit::test]
+fn a_failure_after_closing_it_is_told(cx: &mut TestAppContext) {
+    use gentle_core::project_inventory::reasons::Refusal;
+
+    let mut t = start(cx);
+    // What closing it says, and what is said besides when it fails.
+    let mut told = [None, Some(Refusal::Changed("settings.json".into()))].map(|fails| {
+        t.open();
+        let pane = t.pane().unwrap();
+        let view = t.view();
+        t.click("project-switch-docs");
+        *t.fake.fails.lock().unwrap() = fails;
+        t.cx.update(|window, cx| window.clear_notifications(cx));
+        t.cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        t.settle();
+        let before = t.cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(before, 0);
+        view.update(&mut t.cx, |view, cx| view.start_applying(cx));
+        t.ws.update_in(&mut t.cx, |ws, window, cx| ws.close_pane(pane, window, cx));
+        drop(view);
+        assert_eq!(t.pane(), None);
+        t.cx.update(|window, cx| window.notifications(cx).len())
+    });
+    told[0] += 1;
+    assert_eq!(told[0], told[1]);
+}

@@ -96,7 +96,7 @@ fn what_fails_is_said_and_the_changes_stay(cx: &mut TestAppContext) {
     assert!(s.shows("project-failed") && !is_on(&mut s, "project-switch-confluence"));
     assert_eq!(
         s.says("project-footer"),
-        "No se pudo escribir settings.json: falta permiso. No se aplicó nada: \
+        "No se pudo escribir settings.json: falta permiso. Tus cambios no se aplicaron: \
          revisa el archivo y vuelve a intentarlo. 1 cambio · libera 4,6 k tokens en cada conversación"
     );
     assert_eq!((s.applied_told(), s.fake.reads()), (0, 1));
@@ -115,7 +115,8 @@ fn the_switches_wait_while_it_is_applied(cx: &mut TestAppContext) {
         view.switch("confluence", false, cx);
         view.discard(cx);
         view.apply(cx);
-        assert!(view.unsaved());
+        // Closing it now would lose nothing.
+        assert!(!view.unsaved());
     });
     s.settle();
     assert_eq!(s.fake.applied(), [(vec![off("docs")], Scope::Project)]);

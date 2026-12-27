@@ -108,17 +108,24 @@ impl Doc {
         self.replace(range, &text);
     }
 
-    /// Take out what is at `path`, if anything is.
+    /// Take out what is at `path`, if anything is: a key written more than
+    /// once, whole, or the one before would count.
     pub fn remove(&mut self, path: &[Step]) {
+        let again = matches!(path.last(), Some(Step::Key(_)));
+        while self.remove_one(path) && again {}
+    }
+
+    /// Whether there was one.
+    fn remove_one(&mut self, path: &[Step]) -> bool {
         let Some((last, holder)) = path.split_last() else {
-            return;
+            return false;
         };
         let root = self.root();
         let Some(holder) = root.at(holder) else {
-            return;
+            return false;
         };
         let Some(at) = holder.position(last) else {
-            return;
+            return false;
         };
         let members = &holder.members;
         if members.len() == 1 {
@@ -133,6 +140,7 @@ impl Doc {
         } else {
             self.replace(members[at - 1].span.end..members[at].span.end, "");
         }
+        true
     }
 
     /// Make the list at `path` hold `list` (None: no list), touching only the
@@ -500,5 +508,19 @@ mod tests {
         );
         file.remove(&[Key("c"), At(2)]);
         assert_eq!(file.text(), text);
+    }
+
+    #[test]
+    fn a_key_written_twice_goes_whole() {
+        let mut file = doc(r#"{"enabled": false, "a": 1, "enabled": false}"#);
+        file.remove(&[Key("enabled")]);
+        assert_eq!(file.text(), r#"{"a": 1}"#);
+        let mut file = doc(r#"{"a": [1], "a": [2]}"#);
+        file.remove(&[Key("a")]);
+        assert_eq!(file.text(), "{}");
+        // An item of a list is one, whatever the next holds.
+        let mut file = doc(r#"{"a": [1, 1, 1]}"#);
+        file.remove(&[Key("a"), At(0)]);
+        assert_eq!(file.text(), r#"{"a": [1, 1]}"#);
     }
 }

@@ -590,6 +590,28 @@ impl SessionView {
         }
     }
 
+    /// Whether jobs, monitors or subagents of this conversation run behind
+    /// it, as its chips count them. Gentle Shell's own lists are taken at
+    /// their word; what an older one told, which may never say that it ended,
+    /// only while it was told lately, and lists still on their way a moment.
+    pub(super) fn works_behind(&self) -> bool {
+        use super::state::BackendStatus::{Exited, Failed, FolderMissing};
+        // They end with their agent.
+        if matches!(self.backend.status, Exited(_) | Failed(_) | FolderMissing) {
+            return false;
+        }
+        let silence = self.backend.work_silence;
+        let told = |listed: bool| listed || silence < super::lifecycle::UNCONFIRMED_WORK;
+        let jobs = told(self.desktop.jobs_ready()) && self.job_tally().running > 0;
+        let helpers = told(self.desktop.subagents_ready())
+            && self.helpers().iter().any(|helper| helper.is_active());
+        // An agent this tab just started has left nothing behind.
+        let had_time = self.follows_a_server() || !self.transcript.items.is_empty();
+        let unknown =
+            had_time && silence < super::lifecycle::LISTS_WAIT && self.desktop.lists_due();
+        jobs || helpers || unknown
+    }
+
     /// What job `id`'s row shows of its output.
     pub(super) fn job_tail(&self, id: &str) -> JobTail {
         let output = self.desktop.output();

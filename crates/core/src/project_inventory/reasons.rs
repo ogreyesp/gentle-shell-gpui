@@ -66,6 +66,10 @@ pub enum Refusal {
     Untrusted,
     /// A skill of Gentle Shell's.
     BuiltIn,
+    /// Something else in the settings decides on this item.
+    Overruled(String),
+    /// The folder is trusted now, and the change failed.
+    OnlyTrusted(Box<Refusal>),
     /// The file changed since it was read.
     Changed(String),
     Unwritable(String, Cause),

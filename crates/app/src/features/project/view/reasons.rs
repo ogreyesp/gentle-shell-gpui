@@ -53,6 +53,8 @@ fn refusal_key(refusal: &Refusal) -> &'static str {
         Refusal::Gone => "project.refusal.gone",
         Refusal::Untrusted => "project.refusal.untrusted",
         Refusal::BuiltIn => "project.refusal.built_in",
+        Refusal::Overruled(_) => "project.refusal.overruled",
+        Refusal::OnlyTrusted(_) => "project.refusal.only_trusted",
         Refusal::Changed(_) => "project.refusal.changed",
         Refusal::Unwritable(..) => "project.refusal.unwritable",
         Refusal::NotPutBack { .. } => "project.refusal.not_put_back",
@@ -76,11 +78,11 @@ pub(in crate::features::project) fn problem(problem: &Problem, cx: &App) -> Stri
 }
 
 /// Why nothing was applied.
-pub(in crate::features::project) fn refusal(refusal: &Refusal, cx: &App) -> String {
-    let text = language::text(cx, refusal_key(refusal));
+pub(in crate::features::project) fn refusal(why: &Refusal, cx: &App) -> String {
+    let text = language::text(cx, refusal_key(why));
     let caused =
         |text: String, cause: Cause| text.replace("{cause}", &language::text(cx, cause_key(cause)));
-    match refusal {
+    match why {
         Refusal::NotJson(file) | Refusal::Unknown(file) | Refusal::Changed(file) => {
             text.replace("{file}", file)
         }
@@ -91,6 +93,8 @@ pub(in crate::features::project) fn refusal(refusal: &Refusal, cx: &App) -> Stri
         Refusal::NotPutBack { file, cause, left } => caused(text, *cause)
             .replace("{file}", file)
             .replace("{left}", &left.join(", ")),
+        Refusal::Overruled(name) => text.replace("{name}", name),
+        Refusal::OnlyTrusted(why) => text.replace("{why}", &refusal(why, cx)),
         Refusal::Gone | Refusal::Untrusted | Refusal::BuiltIn => text,
     }
 }

@@ -136,6 +136,13 @@ pub(super) struct Backend {
     pub(super) wanted_session: Option<PathBuf>,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
+    /// That restart was asked by a change of settings, not by hand: it waits
+    /// too for the jobs and subagents left running behind the conversation.
+    pub(super) restart_spares_work: bool,
+    /// How many times the agent spoke of that work.
+    pub(super) work_told: usize,
+    /// How long the waiting restart has gone without a word of it.
+    pub(super) work_silence: Duration,
     /// How far its last start got, for the diagnostics.
     pub(super) startup: crate::features::diagnostics::StartupClock,
     /// The resumed conversation, read from its session file while the
@@ -186,6 +193,9 @@ impl Backend {
             launching_session: None,
             wanted_session: None,
             restart_pending: false,
+            restart_spares_work: false,
+            work_told: 0,
+            work_silence: Duration::ZERO,
             startup: Default::default(),
             preload: Preload::Off,
         }
@@ -1051,6 +1061,12 @@ pub(in crate::features::session) mod desktop {
         /// Whether the structured job list is the preferred source.
         pub(in crate::features::session) fn jobs_ready(&self) -> bool {
             self.supervision.jobs_ready()
+        }
+
+        /// Whether the subagents or the jobs are still to be listed: the
+        /// channel is being asked what it offers, or they were asked for.
+        pub(in crate::features::session) fn lists_due(&self) -> bool {
+            matches!(self.step, Step::Capabilities | Step::Snapshot) || self.supervision.lists_due()
         }
 
         /// Whether `cancel_subagent` is offered by the peer.
@@ -2596,6 +2612,21 @@ pub(in crate::features::session) mod desktop {
             /// Whether the structured job list is the preferred source.
             pub(in crate::features::session) fn jobs_ready(&self) -> bool {
                 self.supports(DesktopMethod::ListJobs) && self.jobs_fetched
+            }
+
+            /// Whether a list the peer offers hasn't arrived, nor failed.
+            pub(in crate::features::session) fn lists_due(&self) -> bool {
+                let due =
+                    |method, here: bool, failed: bool| self.supports(method) && !here && !failed;
+                due(
+                    DesktopMethod::ListSubagents,
+                    self.subagents_fetched,
+                    self.subagents_unavailable,
+                ) || due(
+                    DesktopMethod::ListJobs,
+                    self.jobs_fetched,
+                    self.jobs_unavailable,
+                )
             }
 
             /// Whether `cancel_subagent` is offered by the peer.

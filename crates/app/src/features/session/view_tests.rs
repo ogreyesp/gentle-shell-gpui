@@ -446,6 +446,40 @@ fn seed_jobs(
     });
 }
 
+/// What Gentle Shell lists as running holds a change of settings for as long
+/// as it says so; lists still on their way, only a moment.
+#[gpui::test]
+fn the_lists_of_background_work_are_taken_at_their_word(cx: &mut TestAppContext) {
+    use super::lifecycle::{LISTS_WAIT, UNCONFIRMED_WORK};
+
+    let (view, cx) = open(&[], cx);
+    let event = |seq: u64, name: &str, data: Value| {
+        pi_rpc::Incoming::Ui(widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": name, "data": data,
+        })))
+    };
+    let agent = |status: &str| {
+        json!({"agents": [{"id": "agent-1", "agent": "worker", "status": status,
+            "model": "m", "lastStep": "writing", "usage": {"total": 1, "cost": 0.0}}]})
+    };
+    let job = |status: &str| json!({"jobs": [{"id": "job-1", "label": "npm test", "status": status, "startedAt": 1}]});
+    view.update_in(cx, |view, window, cx| {
+        view.backend.work_silence = UNCONFIRMED_WORK * 2;
+        assert!(view.works_behind());
+        view.handle_batch([event(2, "agents_update", agent("completed"))], window, cx);
+        assert!(view.works_behind(), "its job runs");
+        view.handle_batch([event(3, "jobs_update", job("exited"))], window, cx);
+        assert!(!view.works_behind(), "all is over");
+        // Events were lost: what they said isn't known until it is listed.
+        view.backend.work_silence = Default::default();
+        view.note("said before".into(), cx);
+        view.handle_batch([event(9, "jobs_update", job("exited"))], window, cx);
+        assert!(!view.desktop.jobs_ready() && view.works_behind());
+        view.backend.work_silence = LISTS_WAIT;
+        assert!(!view.works_behind(), "never told, it isn't waited for");
+    });
+}
+
 /// A remote tab that attaches again gets a snapshot of what may be another
 /// agent (its server restarted, or the session woke up), which numbers its
 /// Desktop events from the start again: the tab asks the channel over and

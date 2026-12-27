@@ -54,6 +54,8 @@ fn refusals() -> Vec<Refusal> {
         Refusal::Gone,
         Refusal::Untrusted,
         Refusal::BuiltIn,
+        Refusal::Overruled("pdf".into()),
+        Refusal::OnlyTrusted(Box::new(Refusal::Changed(file()))),
         Refusal::Changed(file()),
         Refusal::Unwritable(file(), Cause::Full),
         Refusal::NotPutBack {
@@ -120,7 +122,7 @@ fn whatever_fails_is_said_in_the_footer_in_spanish(cx: &mut TestAppContext) {
             s.says("project-footer"),
             format!("{text} 1 cambio · libera 365 tokens en cada conversación")
         );
-        let changed = "No se aplicó nada";
+        let changed = "Tus cambios no se aplicaron";
         let put_back = matches!(why, Refusal::NotPutBack { .. });
         assert_ne!(text.contains(changed), put_back, "{text}");
     }

@@ -37,6 +37,8 @@ pub enum ProjectEvent {
     ToPane,
     /// Its switches were written: the agents they are for start again.
     Applied(Scope),
+    /// They weren't ([`ProjectView::not_applied`]).
+    NotApplied,
     /// It shows the open conversations: tell which there are now.
     Conversations,
 }
@@ -235,9 +237,18 @@ impl ProjectView {
         format!("{kind} · {}", self.name()).into()
     }
 
-    /// Whether closing it would lose switches moved and not applied.
+    /// Whether closing it would lose switches moved and not applied. Those
+    /// being written are not lost: that goes on without the screen.
     pub fn unsaved(&self) -> bool {
-        !self.changes.is_empty()
+        !self.changes.is_empty() && self.step != Step::Applying
+    }
+
+    /// Why the last Apply wrote nothing, when it did: for whoever can't see
+    /// the footer that says it.
+    pub fn not_applied(&self, cx: &App) -> Option<String> {
+        let asks = matches!(self.step, Step::Trust(_)).then_some(&Refusal::Untrusted);
+        let why = self.failed.as_ref().or(asks)?;
+        Some(reasons::refusal(why, cx))
     }
 
     pub fn place(&self) -> Place {
@@ -388,6 +399,12 @@ impl ProjectView {
         self.write(false, cx);
     }
 
+    /// [`Self::apply`], for the workspace's tests.
+    #[cfg(test)]
+    pub(crate) fn start_applying(&mut self, cx: &mut Context<Self>) {
+        self.apply(cx);
+    }
+
     /// "Trust and apply": the only place that gives trust.
     fn trust_and_apply(&mut self, cx: &mut Context<Self>) {
         if matches!(self.step, Step::Trust(_)) {
@@ -414,7 +431,12 @@ impl ProjectView {
         let work = async move {
             if give_trust {
                 (files.give_trust)(&folder)?;
-            } else if scope == Scope::Project
+                let applied = (files.apply)(&read, &changes, scope);
+                return applied
+                    .map(|()| None)
+                    .map_err(|why| Refusal::OnlyTrusted(Box::new(why)));
+            }
+            if scope == Scope::Project
                 && let Trust::Asks(there) = (files.trust)(&folder)
             {
                 return Ok(Some(there));
@@ -422,10 +444,12 @@ impl ProjectView {
             (files.apply)(&read, &changes, scope).map(|()| None)
         };
         let writing = cx.background_executor().spawn(work);
-        // Not the view's: what is half written goes on to its end.
-        cx.spawn(async move |this, cx| {
+        // What is half written goes on to its end, and the view with it, also
+        // closed meanwhile: its agents have to start again.
+        let view = cx.entity();
+        cx.spawn(async move |_, cx| {
             let done: Result<Option<Vec<String>>, Refusal> = writing.await;
-            let _ = this.update(cx, |this, cx| this.was_written(done, cx));
+            view.update(cx, |this, cx| this.was_written(done, cx));
         })
         .detach();
         cx.notify();
@@ -434,7 +458,10 @@ impl ProjectView {
     fn was_written(&mut self, done: Result<Option<Vec<String>>, Refusal>, cx: &mut Context<Self>) {
         self.step = Step::Changes;
         match done {
-            Ok(Some(there)) => self.step = Step::Trust(there),
+            Ok(Some(there)) => {
+                self.step = Step::Trust(there);
+                cx.emit(ProjectEvent::NotApplied);
+            }
             Ok(None) => {
                 self.changes.clear();
                 // The figures stay until the files are read again.
@@ -446,7 +473,10 @@ impl ProjectView {
                 cx.emit(ProjectEvent::Applied(self.scope));
                 self.refresh(cx);
             }
-            Err(why) => self.failed = Some(why),
+            Err(why) => {
+                self.failed = Some(why);
+                cx.emit(ProjectEvent::NotApplied);
+            }
         }
         cx.notify();
     }

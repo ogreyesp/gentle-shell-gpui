@@ -1,6 +1,7 @@
 //! Writing the switches: only the entry of each thing, in the file that rules
 //! it, and either every file or none.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -8,13 +9,13 @@ use std::time::Duration;
 
 use gentle_core::project_inventory::json_edit::{Doc, Step};
 use gentle_core::project_inventory::patterns::{self, Rule, Target};
-use gentle_core::project_inventory::reasons::Refusal;
+use gentle_core::project_inventory::reasons::{Cause, Refusal};
 use gentle_core::project_inventory::sources::Source;
 use gentle_core::project_inventory::{Change, Scope, mcp};
 use serde_json::{Value, json};
 
 use super::listing::{self, Owner, Skill, texts};
-use super::place::{Place, read};
+use super::place::{Place, read, real};
 use super::{Trust, trusting};
 
 /// What a file held and what it will.
@@ -73,13 +74,21 @@ impl Edited {
         }
     }
 
+    fn after(&self) -> Option<&str> {
+        (!self.doc.is_empty() || (self.before.is_some() && !self.project)).then(|| self.doc.text())
+    }
+
+    fn changed(&self) -> bool {
+        let before = self.before.as_deref();
+        self.after() != before && before != Some(self.doc.text())
+    }
+
     /// None when it stays as it was. A project's file with nothing left in it
     /// goes away: Pi would still ask for trust for an empty one.
     fn draft(self) -> Option<Draft> {
-        let after = (!self.doc.is_empty() || (self.before.is_some() && !self.project))
-            .then(|| self.doc.text().to_string());
-        let unchanged = after == self.before || self.before.as_deref() == Some(self.doc.text());
-        (!unchanged).then(|| Draft {
+        let changed = self.changed();
+        let after = self.after().map(str::to_string);
+        changed.then(|| Draft {
             path: self.path,
             name: self.name.into(),
             before: self.before,
@@ -94,6 +103,48 @@ struct Files<'a> {
 }
 
 impl Files<'_> {
+    /// Whether something would be written in the project.
+    fn changes_here(&self) -> bool {
+        let mut open = self.open.iter();
+        open.any(|file| file.project && file.changed())
+    }
+
+    /// What a file holds, with the changes made to it.
+    fn value(&self, name: &str, project: bool) -> Value {
+        let path = self.place.file(name, project);
+        match self.open.iter().find(|file| file.path == path) {
+            Some(file) => file.doc.value().clone(),
+            None => match read(&path) {
+                Ok(found) => found.map(|(_, doc)| doc.value().clone()),
+                Err(_) => None,
+            }
+            .unwrap_or_default(),
+        }
+    }
+
+    /// The folder's skills and servers as its agents would read them now.
+    fn read(&self, trusted: bool) -> (Vec<Skill>, Vec<mcp::Server>) {
+        let (user, project) = (
+            self.value("settings.json", false),
+            self.value("settings.json", true),
+        );
+        let skills = listing::all_skills(self.place, &user, trusted.then_some(&project));
+        let (user, project) = (self.value("mcp.json", false), self.value("mcp.json", true));
+        let servers = mcp::servers(Some(&user), trusted.then_some(&project));
+        (skills, servers)
+    }
+
+    /// Whether each of them is on, by its id.
+    fn states(&self, trusted: bool) -> HashMap<String, bool> {
+        let (skills, servers) = self.read(trusted);
+        let skills = skills.iter().map(|skill| (skill.id(), skill.on()));
+        let servers = servers
+            .iter()
+            .filter(|server| server.problem.is_none())
+            .map(|server| (server_id(server), server.on));
+        skills.chain(servers).collect()
+    }
+
     fn file(&mut self, name: &str, project: bool) -> Result<&mut Edited, Refusal> {
         let path = self.place.file(name, project);
         let at = match self.open.iter().position(|file| file.path == path) {
@@ -107,44 +158,124 @@ impl Files<'_> {
     }
 }
 
-pub(super) fn apply(place: &Place, changes: &[Change], scope: Scope) -> Result<(), Refusal> {
-    let trusted = trusting::trusted(place);
-    let value = |name: &str, project: bool| match read(&place.file(name, project)) {
-        Ok(found) => found
-            .map(|(_, doc)| doc.value().clone())
-            .unwrap_or_default(),
-        Err(_) => Value::Null,
-    };
-    let settings = [value("settings.json", false), value("settings.json", true)];
-    let skills = listing::all_skills(place, &settings[0], trusted.then_some(&settings[1]));
-    let user_servers = value("mcp.json", false);
-    let project_servers = value("mcp.json", true);
-    let servers = mcp::servers(Some(&user_servers), trusted.then_some(&project_servers));
+/// The id of a server's row.
+pub(super) fn server_id(server: &mcp::Server) -> String {
+    let layer = if server.project { "project" } else { "user" };
+    format!("mcp:{layer}:{}", server.name)
+}
 
+pub(super) fn apply(place: &Place, changes: &[Change], scope: Scope) -> Result<(), Refusal> {
+    tidy(place);
+    let trusted = trusting::trusted(place);
     let mut files = Files {
         place,
         open: Vec::new(),
     };
+    let (skills, servers) = files.read(trusted);
+    let mut asked = Vec::new();
     for change in changes {
-        if let Some(skill) = skills.iter().find(|skill| skill.id() == change.id) {
+        let name = if let Some(skill) = skills.iter().find(|skill| skill.id() == change.id) {
             switch_skill(&mut files, &skills, skill, change.on, scope)?;
-            continue;
-        }
-        let server = servers.iter().find(|server| {
-            let layer = if server.project { "project" } else { "user" };
-            server.problem.is_none() && change.id == format!("mcp:{layer}:{}", server.name)
+            skill.path.parent().and_then(Path::file_name)
+        } else {
+            let mut servers = servers.iter().filter(|server| server.problem.is_none());
+            let server = servers.find(|server| server_id(server) == change.id);
+            let server = server.ok_or(Refusal::Gone)?;
+            switch_server(&mut files, server, change.on, scope)?;
+            Some(server.name.as_ref())
+        };
+        asked.push(Asked {
+            id: change.id.clone(),
+            name: name.unwrap_or_default().to_string_lossy().into_owned(),
+            on: change.on,
         });
-        match server {
-            Some(server) => switch_server(&mut files, server, change.on, scope)?,
-            None => return Err(Refusal::Gone),
-        }
     }
-    let writes_here = files.open.iter().any(|file| file.project);
-    let drafts: Vec<Draft> = files.open.into_iter().filter_map(Edited::draft).collect();
-    if writes_here && !drafts.is_empty() && trusting::trust(place) != Trust::Given {
+    if files.changes_here() && trusting::trust(place) != Trust::Given {
         return Err(Refusal::Untrusted);
     }
+    // A project's file written by hand may still say otherwise, in a way that
+    // taking our entries out doesn't reach: then it says it outright.
+    let states = files.states(trusted);
+    for skill in &skills {
+        let decided_here = scope == Scope::Project || skill.here.is_some();
+        let other = asked.iter().find(|asked| {
+            asked.id == skill.id() && states.get(&asked.id).copied().unwrap_or(false) != asked.on
+        });
+        if let Some(asked) = other
+            && decided_here
+            && !skill.owner.project()
+        {
+            say_here(&mut files, skill, Some(asked.on))?;
+        }
+    }
+    settled(&asked, &files.states(trusted))?;
+    if files.changes_here() && trusting::trust(place) != Trust::Given {
+        return Err(Refusal::Untrusted);
+    }
+    let drafts: Vec<Draft> = files.open.into_iter().filter_map(Edited::draft).collect();
     commit(&drafts)
+}
+
+/// The files of ours a killed app leaves half written hold what the whole one
+/// does, keys too. One this young may be another window's, being written.
+fn tidy(place: &Place) {
+    const YOUNG: Duration = Duration::from_secs(60);
+    let mut folders = vec![place.agent.clone(), place.dot_pi()];
+    for (name, project) in [
+        ("settings.json", false),
+        ("mcp.json", false),
+        ("settings.json", true),
+        ("mcp.json", true),
+    ] {
+        // Written beside the file its link leads to.
+        let target = real(&place.file(name, project));
+        folders.extend(target.parent().map(Path::to_path_buf));
+    }
+    folders.sort();
+    folders.dedup();
+    for entry in folders
+        .iter()
+        .flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten().flatten())
+    {
+        let old = || {
+            let file = entry.metadata().ok().filter(|file| file.is_file())?;
+            file.modified().ok()?.elapsed().ok()
+        };
+        if is_ours(&entry.file_name().to_string_lossy()) && old().is_some_and(|age| age > YOUNG) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether `name` is one [`put`] gives its temporary files.
+fn is_ours(name: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
+    ["settings.json", "mcp.json", "trust.json"]
+        .iter()
+        .filter_map(|file| {
+            name.strip_prefix('.')?
+                .strip_prefix(file)?
+                .strip_prefix('.')
+        })
+        .filter_map(|rest| rest.strip_suffix(".tmp")?.split_once('-'))
+        .any(|(process, count)| digits(process) && digits(count))
+}
+
+/// What is asked of an item.
+#[derive(Clone, Debug)]
+pub(super) struct Asked {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+}
+
+/// Whether everything asked ends as asked, by how each item would be read
+/// from what is about to be written. One that isn't there any more is off.
+pub(super) fn settled(asked: &[Asked], states: &HashMap<String, bool>) -> Result<(), Refusal> {
+    let other = asked
+        .iter()
+        .find(|asked| states.get(&asked.id).copied().unwrap_or(false) != asked.on);
+    other.map_or(Ok(()), |asked| Err(Refusal::Overruled(asked.name.clone())))
 }
 
 fn switch_server(
@@ -164,8 +295,8 @@ fn switch_server(
     }
     let want = match scope {
         Scope::Project => Some((own != on).then_some(on)),
-        // What this project says of it goes when it says otherwise.
-        Scope::Everywhere => (server.on != own).then_some(None),
+        // What this project says of it goes: it would still count here.
+        Scope::Everywhere => server.here.map(|_| None),
     };
     if let Some(want) = want {
         let file = files.file("mcp.json", true)?;
@@ -375,6 +506,10 @@ fn write_all(drafts: &[Draft], made: &mut Vec<PathBuf>) -> Result<(), Refusal> {
         }
     }
     for draft in drafts {
+        // Its folder would let it be replaced: whoever closed it didn't mean it.
+        if std::fs::metadata(&draft.path).is_ok_and(|file| file.permissions().readonly()) {
+            return Err(Refusal::Unwritable(draft.name.clone(), Cause::Denied));
+        }
         if text_of(&draft.path).map_err(|error| failed(draft, &error))? != draft.before {
             return Err(Refusal::Changed(draft.name.clone()));
         }

@@ -633,7 +633,7 @@ fn server_items(place: &Place, trusted: bool, prompt: Option<&Prompt>) -> Vec<It
             // What it took the last time it was on here.
             tools = sessions::last_share(place, mine);
         }
-        let layer = if server.project { "project" } else { "user" };
+        let id = super::write::server_id(&server);
         items.push(Item {
             path: Some(place.file("mcp.json", server.project)),
             always: if on { tools.1 } else { 0 },
@@ -645,7 +645,7 @@ fn server_items(place: &Place, trusted: bool, prompt: Option<&Prompt>) -> Vec<It
             fixed: untrusted.then_some(Fixed::Untrusted),
             ..item(
                 Kind::Mcp,
-                format!("mcp:{layer}:{}", server.name),
+                id,
                 &server.name,
                 origin(server.project),
                 match server.problem {

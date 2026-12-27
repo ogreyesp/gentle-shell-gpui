@@ -18,6 +18,9 @@ pub(super) struct Projects {
     windows: Vec<InWindow>,
     /// The panes that had the keyboard, the last one first.
     used: Vec<PaneId>,
+    /// What each screen asks, heard until it is gone: one closed while it
+    /// writes its switches tells how that went after its place is.
+    heard: Vec<(WeakEntity<ProjectView>, Subscription)>,
 }
 
 struct InWindow {
@@ -26,7 +29,6 @@ struct InWindow {
     window: Option<AnyWindowHandle>,
     /// The workspace its pane was in, by its id.
     space: Option<u64>,
-    _events: Subscription,
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -115,9 +117,11 @@ impl Workspace {
         let Some(view) = view else {
             return;
         };
-        let events = cx.subscribe_in(&view, window, Self::on_project_event);
-        if let Some(pane) = self.panes.get_mut(&id) {
-            pane._subscriptions.push(events);
+        let heard = &mut self.projects.heard;
+        heard.retain(|(view, _)| view.upgrade().is_some());
+        if heard.iter().all(|(known, _)| *known != view) {
+            let events = cx.subscribe_in(&view, window, Self::on_project_event);
+            heard.push((view.downgrade(), events));
         }
     }
 
@@ -132,6 +136,15 @@ impl Workspace {
             ProjectEvent::ToWindow => self.project_to_window(view, window, cx),
             ProjectEvent::ToPane => self.project_to_pane(view, window, cx),
             ProjectEvent::Conversations => self.tell_conversations(view, cx),
+            ProjectEvent::NotApplied => {
+                // Shown, it says so itself.
+                let shown = self.project_views().any(|shown| shown == *view);
+                if let Some(why) = view.read(cx).not_applied(cx).filter(|_| !shown) {
+                    let title = view.read(cx).title(cx);
+                    let note = Notification::warning(why).title(title).autohide(false);
+                    window.push_notification(note, cx);
+                }
+            }
             ProjectEvent::Applied(scope) => {
                 let folder = view.read(cx).folder().to_path_buf();
                 let only = (*scope == Scope::Project).then_some(folder.as_path());
@@ -263,12 +276,10 @@ impl Workspace {
         let space = self
             .pane_location(id)
             .map(|(space, _)| self.spaces[space].id);
-        let events = cx.subscribe_in(view, window, Self::on_project_event);
         self.projects.windows.push(InWindow {
             view: view.clone(),
             window: None,
             space,
-            _events: events,
         });
         self.take_pane_out(id, window, cx);
         view.update(cx, |view, cx| view.set_place(Place::Window, cx));

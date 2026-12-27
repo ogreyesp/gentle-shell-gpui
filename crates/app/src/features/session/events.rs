@@ -80,16 +80,22 @@ impl SessionView {
         self.sync_chrome(cx);
     }
 
+    /// Whether something a restart would cut is under way: a turn, a prompt
+    /// just sent, a `!command` (which a snapshot can take off the
+    /// conversation) or a dialog.
+    pub(super) fn under_way(&self) -> bool {
+        self.stoppable() || self.is_running_shell() || !self.extension.dialogs.is_empty()
+    }
+
     /// Whether a change waits for the backend's restart and nothing is under
-    /// way: a turn, a prompt just sent, a `!command` (which a snapshot can
-    /// take off the conversation), a dialog, or setup, which it waits for.
+    /// way, nor setup, which it waits for; one of settings waits too for the
+    /// work left behind the conversation.
     pub(super) fn restart_due(&self) -> bool {
         self.backend.restart_pending
             && !self.backend.after_setup
             && !self.awaiting_workspace_snapshot
-            && !self.stoppable()
-            && !self.is_running_shell()
-            && self.extension.dialogs.is_empty()
+            && !self.under_way()
+            && !(self.backend.restart_spares_work && self.works_behind())
     }
 
     /// Restart the backend when it is due ([`Self::restart_due`]); while setup
@@ -300,6 +306,7 @@ impl SessionView {
                 {
                     self.apply_todo(tasks, cx);
                 }
+                self.backend.work_told += usize::from(!details["gentleJobs"].is_null());
                 self.activity.tool_ended(event);
                 if event["toolName"] == "gentle_design"
                     && let Some(canvas) =
@@ -316,6 +323,8 @@ impl SessionView {
                 }
             }
             Some("message_end") if event["message"]["role"] == "custom" => {
+                let job = &event["message"]["details"]["gentleJobs"];
+                self.backend.work_told += usize::from(!job.is_null());
                 self.activity.custom_message_ended(event);
             }
             _ => {}
@@ -498,6 +507,7 @@ impl SessionView {
                         self.toast(Notification::warning(format!("{note} {error}")), cx);
                     }
                 } else if key == "gentle-agents" {
+                    self.backend.work_told += 1;
                     let next = lines.and_then(|l| gentle_core::activity::parse(&l));
                     self.activity.agents = Some(gentle_core::activity::retain_finished(
                         self.activity.agents.take(),

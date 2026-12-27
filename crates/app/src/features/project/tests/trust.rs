@@ -62,7 +62,7 @@ fn trust_that_isnt_saved_is_said_and_applies_nothing(cx: &mut TestAppContext) {
     s.click("project-trust-give");
     assert_eq!(
         s.says("project-footer"),
-        "trust.json no es un JSON válido. No se aplicó nada: corrígelo y vuelve a intentarlo. \
+        "trust.json no es un JSON válido. Tus cambios no se aplicaron: corrígelo y vuelve a intentarlo. \
          1 cambio · libera 365 tokens en cada conversación"
     );
     assert!(untouched(&s));
@@ -80,4 +80,50 @@ fn every_project_needs_no_trust(cx: &mut TestAppContext) {
     s.click("project-apply");
     assert!(!s.shows("project-trust"));
     assert_eq!((s.fake.applied().len(), s.applied_told()), (1, 1));
+}
+
+#[gpui_kit::test]
+fn a_second_press_on_apply_gives_no_trust(cx: &mut TestAppContext) {
+    for width in [1400., 1100., 800., 480.] {
+        for place in 0..3 {
+            let fake = Fake::new();
+            *fake.trust.lock().unwrap() = Trust::Asks(Vec::new());
+            let mut s = screen_with(fake, cx);
+            s.width(width);
+            s.click("project-switch-docs");
+            s.settle();
+            let apply = s.cx.debug_bounds("project-apply").unwrap();
+            let x = match place {
+                0 => apply.left() + px(4.),
+                1 => apply.center().x,
+                _ => apply.right() - px(4.),
+            };
+            let at = gpui_kit::point(x, apply.center().y);
+            for _ in 0..2 {
+                s.cx.simulate_click(at, Modifiers::none());
+                s.settle();
+            }
+            let trusted = s.fake.trusted.load(Ordering::SeqCst);
+            assert_eq!(trusted, 0, "at {width} px, place {place}");
+            assert!(s.fake.applied().is_empty());
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_write_that_fails_once_trusted_says_the_trust_stays(cx: &mut TestAppContext) {
+    let mut s = asked(&[], cx);
+    let why = Refusal::Unwritable(".pi/settings.json".into(), Cause::Denied);
+    *s.fake.fails.lock().unwrap() = Some(why);
+    s.click("project-trust-give");
+    assert_eq!(
+        s.says("project-footer"),
+        "La carpeta ya es de confianza. No se pudo escribir .pi/settings.json: falta permiso. \
+         Tus cambios no se aplicaron: revisa el archivo y vuelve a intentarlo. \
+         1 cambio · libera 365 tokens en cada conversación"
+    );
+    // Trusted already, the next failure is only its own.
+    s.click("project-apply");
+    assert!(s.says("project-footer").starts_with("No se pudo escribir"));
+    assert_eq!(s.fake.trusted.load(Ordering::SeqCst), 1);
 }

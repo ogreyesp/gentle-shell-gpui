@@ -947,7 +947,7 @@ impl SessionView {
     /// Nothing is live any more: a restart that waited for it follows. No
     /// event may tell, as after a command that starts no turn, a prompt the
     /// agent refused or a `!command`.
-    fn restart_once_idle(&self, cx: &mut Context<Self>) {
+    pub(super) fn restart_once_idle(&self, cx: &mut Context<Self>) {
         if self.backend.is_ready() && self.restart_due() {
             self.in_window(cx, |this, window, cx| {
                 this.restart_if_due(window, cx);

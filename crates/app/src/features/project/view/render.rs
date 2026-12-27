@@ -1142,17 +1142,7 @@ impl ProjectView {
                     .flex_wrap()
                     .justify_end()
                     .gap_2()
-                    .child(ui::tab_stop(
-                        ActionButton::new("project-trust-cancel")
-                            .small()
-                            .ghost()
-                            .label(language::text(cx, "project.trust.cancel"))
-                            .debug_selector(|| "project-trust-cancel".into())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.keep_keyboard(window, cx);
-                                this.dont_trust(cx)
-                            })),
-                    ))
+                    // Last, where "Apply" was: a second press on it gives no trust.
                     .child(ui::tab_stop(
                         ActionButton::new("project-trust-give")
                             .small()
@@ -1162,6 +1152,17 @@ impl ProjectView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.keep_keyboard(window, cx);
                                 this.trust_and_apply(cx)
+                            })),
+                    ))
+                    .child(ui::tab_stop(
+                        ActionButton::new("project-trust-cancel")
+                            .small()
+                            .ghost()
+                            .label(language::text(cx, "project.trust.cancel"))
+                            .debug_selector(|| "project-trust-cancel".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.keep_keyboard(window, cx);
+                                this.dont_trust(cx)
                             })),
                     )),
             )

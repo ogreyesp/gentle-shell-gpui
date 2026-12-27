@@ -15,6 +15,8 @@ pub struct Server {
     pub on: bool,
     /// How the user's file leaves it, when that is where it is defined.
     pub everywhere: Option<bool>,
+    /// What this project says of one of the user's, also when it is the same.
+    pub here: Option<bool>,
     /// Why Pi doesn't load it.
     pub problem: Option<ServerProblem>,
 }
@@ -51,6 +53,7 @@ pub fn servers(user: Option<&Value>, project: Option<&Value>) -> Vec<Server> {
                 project,
                 on: false,
                 everywhere: None,
+                here: None,
                 problem: Some(problem),
             };
             if project && entry.is_object() && only_changes(&entry) {
@@ -65,6 +68,7 @@ pub fn servers(user: Option<&Value>, project: Option<&Value>) -> Vec<Server> {
                         });
                         if allowed && entry.get("enabled").is_some() {
                             found[at].on = on;
+                            found[at].here = Some(on);
                         }
                     }
                     None => found.push(refused(ServerProblem::OnlyChanges)),
@@ -91,6 +95,7 @@ pub fn servers(user: Option<&Value>, project: Option<&Value>) -> Vec<Server> {
                 project,
                 on,
                 everywhere: (!project).then_some(on),
+                here: None,
                 problem: None,
             };
             match known {

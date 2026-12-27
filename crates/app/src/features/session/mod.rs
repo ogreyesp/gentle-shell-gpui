@@ -426,6 +426,8 @@ pub struct SessionView {
     _provisional: Task<()>,
     /// Starts the backend once setup stops installing (`start_after_setup`).
     _after_setup: Task<()>,
+    /// Looks whether the work a restart waits for is over (`wait_for_work`).
+    _work_wait: Task<()>,
     _subscriptions: Vec<Subscription>,
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
@@ -734,6 +736,7 @@ impl SessionView {
             _preload: Task::ready(()),
             _provisional: Task::ready(()),
             _after_setup: Task::ready(()),
+            _work_wait: Task::ready(()),
             _subscriptions: subscriptions,
             live: view::Live::default(),
             model_search,

@@ -23,6 +23,17 @@ use crate::shared::language;
 use gentle_core::remote_machines::{ServerTrouble, local_agent_error};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
+/// How often a change that waits for the work left in the background looks
+/// whether it is over.
+const WORK_POLL: Duration = Duration::from_secs(1);
+
+/// How long that work holds a change with nothing more said of it, on a Shell
+/// that doesn't list it.
+pub(super) const UNCONFIRMED_WORK: Duration = Duration::from_secs(10 * 60);
+
+/// How long lists that are on their way hold it.
+pub(super) const LISTS_WAIT: Duration = Duration::from_secs(30);
+
 /// How often a tab waiting for setup looks whether it is done.
 const SETUP_POLL: Duration = Duration::from_millis(500);
 
@@ -96,14 +107,8 @@ impl SessionView {
         if !self.backend.started || self.asleep {
             return;
         }
-        if self.transcript.items.is_empty() {
-            if self.needs_new_agent() {
-                self.start_unshown(window, cx);
-            }
-        } else {
-            let waiting = language::text(cx, "session.lifecycle.reload_models");
-            self.restart_when_idle(&waiting, window, cx);
-        }
+        let waiting = language::text(cx, "session.lifecycle.reload_models");
+        self.restart_when_idle(&waiting, window, cx);
     }
 
     /// A sign-in was saved (or removed): when this tab's Gentle Shell
@@ -358,9 +363,11 @@ impl SessionView {
     }
 
     /// `/reload`: a fresh backend on the same conversation (picks up new
-    /// extensions and settings); mid-turn it waits for the turn to end.
+    /// extensions and settings); mid-turn it waits for the turn to end. Asked
+    /// by hand, it doesn't wait for the work left in the background.
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        self.backend.restart_spares_work = false;
+        if self.under_way() {
             self.backend.restart_pending = true;
             let note = language::text(cx, "session.lifecycle.reload");
             self.note(note, cx);
@@ -418,10 +425,6 @@ impl SessionView {
         }
         if !self.backend.started {
             // A tab not started yet starts in the saved mode anyway.
-        } else if self.transcript.items.is_empty() {
-            if self.needs_new_agent() {
-                self.start_unshown(window, cx);
-            }
         } else {
             let waiting = mode_switch(cx, mode);
             self.restart_when_idle(&waiting, window, cx);
@@ -455,21 +458,66 @@ impl SessionView {
             return;
         }
         self.backend.restart_pending = true;
+        self.wait_for_work(cx);
         let waiting = mode_switch(cx, mode);
         self.transcript.notice(NoticeLevel::Info, waiting);
         cx.notify();
     }
 
-    /// Restart the backend on the same conversation now, or, mid-turn or with
-    /// a dialog open, once that settles (`waiting` tells the user).
+    /// A setting changed: restart the backend on the same conversation now,
+    /// or, with something under way or work left in the background, once that
+    /// is over (`waiting` tells the user).
     fn restart_when_idle(&mut self, waiting: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        // One asked by hand doesn't start to wait for more.
+        let by_hand = self.backend.restart_pending && !self.backend.restart_spares_work;
+        self.backend.work_silence = Duration::ZERO;
+        if self.under_way() || self.works_behind() {
             self.backend.restart_pending = true;
-            self.transcript.notice(NoticeLevel::Info, waiting.into());
+            // A tab with nothing said yet keeps its welcome.
+            if self.under_way() || !self.transcript.items.is_empty() {
+                self.transcript.notice(NoticeLevel::Info, waiting.into());
+            }
             cx.notify();
         } else if self.needs_new_agent() {
-            self.restart_backend(window, cx);
+            if self.transcript.items.is_empty() {
+                self.start_unshown(window, cx);
+            } else {
+                self.restart_backend(window, cx);
+            }
         }
+        if self.backend.restart_pending && !by_hand {
+            self.wait_for_work(cx);
+        }
+    }
+
+    /// The restart due waits for the work left behind too. No event may tell
+    /// that it is over, so it is looked at every [`WORK_POLL`] meanwhile.
+    fn wait_for_work(&mut self, cx: &mut Context<Self>) {
+        self.backend.restart_spares_work = true;
+        self.backend.work_silence = Duration::ZERO;
+        let mut told = self.backend.work_told;
+        self._work_wait = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WORK_POLL).await;
+                crate::shared::diagnostics::tick();
+                let waits = this.update(cx, |this, cx| {
+                    let backend = &mut this.backend;
+                    if !backend.restart_pending || !backend.restart_spares_work {
+                        return false;
+                    }
+                    if std::mem::replace(&mut told, backend.work_told) == backend.work_told {
+                        backend.work_silence += WORK_POLL;
+                    } else {
+                        backend.work_silence = Duration::ZERO;
+                    }
+                    this.restart_once_idle(cx);
+                    true
+                });
+                if !waits.unwrap_or(false) {
+                    return;
+                }
+            }
+        });
     }
 
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -501,6 +549,7 @@ impl SessionView {
         self.waking = None;
         // Only following its session brings no new agent: one is still due.
         self.backend.restart_pending &= self.attach_served;
+        self.backend.restart_spares_work &= self.backend.restart_pending;
         self.backend.after_setup = false;
         self._after_setup = Task::ready(());
         self.shutdown_backend();
@@ -4237,6 +4286,216 @@ done"#;
         assert!(restarted, "once setup was done");
         runs_for(super::SETUP_POLL * 3, cx);
         assert_eq!(starts(&dir), 3, "it started again twice");
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A launcher whose agent takes what it is told and never answers.
+    #[cfg(unix)]
+    fn deaf_launcher(dir: &std::path::Path) -> std::path::PathBuf {
+        let program = args_launcher(dir);
+        let script = std::fs::read_to_string(&program).unwrap();
+        let reads = "while IFS= read -r line; do :; done";
+        let script = script.replace("exec cat > /dev/null", reads);
+        std::fs::write(&program, script).unwrap();
+        program
+    }
+
+    /// A prompt just sent, or a `!command`, isn't cut by a change of settings.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_change_waits_for_what_is_under_way(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        for (name, sent) in [("due-sent", "hello there"), ("due-shell", "!sleep 30")] {
+            let dir = temp_dir(name);
+            let program = deaf_launcher(&dir);
+            let (view, cx) = tab_on(&program, cx);
+            view.update_in(cx, |view, window, cx| view.start(window, cx));
+            assert!(within(|| {
+                cx.run_until_parked();
+                starts(&dir) == 1 && view.read_with(cx, |view, _| view.backend.is_ready())
+            }));
+            view.update_in(cx, |view, window, cx| {
+                view.run_text(sent.into(), cx);
+                assert!(view.stoppable(), "{sent}");
+                view.reload_models(window, cx);
+            });
+            runs_for(std::time::Duration::from_millis(300), cx);
+            view.read_with(cx, |view, _| {
+                assert!(view.stoppable(), "{sent} was cut");
+                assert!(view.backend.restart_pending, "{sent}");
+            });
+            assert_eq!(starts(&dir), 1, "{sent} was cut");
+            view.update(cx, |view, _| view.backend.restart_pending = false);
+            stop(&view, cx);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The same for `/reload`, asked by hand.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_reload_waits_for_what_is_under_way(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("reload-shell");
+        let program = deaf_launcher(&dir);
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        started_with_a_conversation(&view, &dir, cx);
+        view.update(cx, |view, cx| {
+            view.run_text("!sleep 30".into(), cx);
+            view.reload(cx);
+        });
+        runs_for(std::time::Duration::from_millis(300), cx);
+        assert_eq!(starts(&dir), 1, "the command was cut");
+        assert!(view.read_with(cx, |view, _| view.backend.restart_pending));
+        view.update(cx, |view, _| view.backend.restart_pending = false);
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn started_with_a_conversation(
+        view: &gpui_kit::Entity<super::SessionView>,
+        dir: &std::path::Path,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert!(within(|| {
+            cx.run_until_parked();
+            starts(dir) == 1 && view.read_with(cx, |view, _| view.backend.is_ready())
+        }));
+        view.update(cx, |view, cx| view.note("said before".into(), cx));
+    }
+
+    /// What the agent says of a background job, as an event.
+    fn job(status: &str) -> pi_rpc::Incoming {
+        let details = serde_json::json!({"gentleJobs": {"jobId": 7, "status": status}});
+        pi_rpc::Incoming::Event(serde_json::json!({
+            "type": "message_end", "message": {"role": "custom", "details": details},
+        }))
+    }
+
+    /// What it says of a subagent, as its widget.
+    fn subagent(status: &str) -> pi_rpc::Incoming {
+        let task =
+            serde_json::json!({"summary": {"id": "t1", "agent": "explore", "status": status}});
+        let widget = serde_json::json!({
+            "schema": "gentle-agents.activity/v1", "summary": {}, "tasks": [task],
+        });
+        pi_rpc::Incoming::Ui(pi_rpc::UiRequest {
+            id: "w".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::SetWidget {
+                key: "gentle-agents".into(),
+                lines: Some(vec![widget.to_string()]),
+                placement: None,
+            },
+        })
+    }
+
+    /// A restart ends the jobs and subagents left running behind an idle
+    /// conversation: one a change of settings asks for waits for them.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_change_waits_for_the_work_left_in_the_background(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        type Says = fn(&str) -> pi_rpc::Incoming;
+        for (name, says, over) in [
+            ("behind-job", job as Says, "exited"),
+            ("behind-agent", subagent as Says, "completed"),
+        ] {
+            let dir = temp_dir(name);
+            let program = deaf_launcher(&dir);
+            let (view, cx) = tab_on(&program, cx);
+            started_with_a_conversation(&view, &dir, cx);
+            view.update_in(cx, |view, window, cx| {
+                view.handle_batch([says("running")], window, cx);
+                assert!(!view.stoppable(), "its conversation is idle");
+                view.reload_models(window, cx);
+            });
+            runs_for(std::time::Duration::from_millis(300), cx);
+            assert_eq!(starts(&dir), 1, "{name}: it was ended");
+            assert!(view.read_with(cx, |view, _| view.backend.restart_pending));
+            view.update_in(cx, |view, window, cx| {
+                view.handle_batch([says(over)], window, cx)
+            });
+            assert!(
+                within(|| {
+                    cx.run_until_parked();
+                    starts(&dir) == 2
+                }),
+                "{name}: over, the change came"
+            );
+            stop(&view, cx);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Work over, a change is made at once; asked by hand, a restart doesn't
+    /// wait for what runs behind.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn only_a_change_waits_and_only_for_what_runs(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("behind-hand");
+        let program = deaf_launcher(&dir);
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        started_with_a_conversation(&view, &dir, cx);
+        let restarted = |count: usize, cx: &mut gpui::VisualTestContext| {
+            within(|| {
+                cx.run_until_parked();
+                starts(&dir) == count && view.read_with(cx, |view, _| view.backend.is_ready())
+            })
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([job("exited"), subagent("completed")], window, cx);
+            view.reload_models(window, cx);
+        });
+        assert!(restarted(2, cx), "nothing ran");
+        view.update_in(cx, |view, window, cx| {
+            view.note("said before".into(), cx);
+            view.handle_batch([job("running")], window, cx);
+            view.reload_models(window, cx);
+        });
+        runs_for(std::time::Duration::from_millis(200), cx);
+        assert_eq!(starts(&dir), 2, "the change waits");
+        view.update(cx, |view, cx| view.reload(cx));
+        assert!(restarted(3, cx), "asked by hand, it comes now");
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Work nobody told anything more of doesn't keep a change waiting for
+    /// ever: an older Shell may never say that it ended.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn work_nobody_speaks_of_any_more_stops_holding_a_change(cx: &mut gpui::TestAppContext) {
+        let dir = temp_dir("behind-stale");
+        let program = deaf_launcher(&dir);
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        started_with_a_conversation(&view, &dir, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([subagent("running")], window, cx);
+            view.reload_models(window, cx);
+        });
+        runs_for(std::time::Duration::from_millis(300), cx);
+        assert_eq!(starts(&dir), 1, "it was ended");
+        let half = super::UNCONFIRMED_WORK / 2 + super::WORK_POLL;
+        cx.executor().advance_clock(half);
+        cx.run_until_parked();
+        // Heard of again, its time starts over.
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([subagent("running")], window, cx)
+        });
+        cx.executor().advance_clock(half);
+        cx.run_until_parked();
+        assert_eq!(starts(&dir), 1, "it was spoken of");
+        cx.executor().advance_clock(half);
+        assert!(within(|| {
+            cx.run_until_parked();
+            starts(&dir) == 2
+        }));
         stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -1064,3 +1064,165 @@ fn the_apps_tools_are_the_ones_its_extensions_register() {
     known.sort();
     assert_eq!(known, registered);
 }
+
+#[test]
+fn a_server_changed_for_every_project_is_so_here_too() {
+    for (user, here) in [(false, false), (true, true)] {
+        let world = World::new("server-here").trusted();
+        let entry = json!({"mcpServers": {"docs": {"command": "x", "enabled": user}}});
+        world.json("agent/mcp.json", entry);
+        let entry = json!({"mcpServers": {"docs": {"enabled": here}}});
+        world.json("work/app/.pi/mcp.json", entry);
+        let docs = named(&world.inventory(), Kind::Mcp, "docs").id.clone();
+        world.apply(&[(&docs, !user)], Scope::Everywhere).unwrap();
+        let state = named(&world.inventory(), Kind::Mcp, "docs").state.clone();
+        assert_eq!(state, if user { State::Off } else { State::On });
+        assert!(!world.path("work/app/.pi").exists(), "{here}");
+    }
+}
+
+/// However a project's file was written by hand, what is asked of a skill is
+/// how it ends.
+#[test]
+fn a_skill_ends_as_asked_whatever_the_project_said_of_it() {
+    let named_whole = "HOME/.agents/skills/mine/SKILL.md";
+    let folder = "HOME/.agents/skills/mine";
+    let relative = "../../../home/.agents/skills/mine";
+    let all = "HOME/.agents/skills";
+    let off = |path: &str| format!("-{path}");
+    let hands: Vec<Vec<String>> = vec![
+        vec![folder.into(), off(folder)],
+        vec![relative.into(), off(relative)],
+        vec![named_whole.into(), off(relative)],
+        vec![all.into(), "!mine".into()],
+        vec![all.into(), "!**/mine".into(), off(named_whole)],
+        vec!["~/.agents/skills".into(), "!mine".into()],
+        vec![folder.into()],
+        vec![relative.into(), format!("+{relative}")],
+    ];
+    for list in hands {
+        for everywhere in [true, false] {
+            for scope in [Scope::Everywhere, Scope::Project] {
+                let world = switched();
+                let home = world.path("home").display().to_string();
+                let list: Vec<String> = list
+                    .iter()
+                    .map(|entry| entry.replace("HOME", &home).replace('\\', "/"))
+                    .collect();
+                if !everywhere {
+                    world.json(
+                        "agent/settings.json",
+                        json!({"skills": ["-skills/mine/SKILL.md"]}),
+                    );
+                }
+                world.json("work/app/.pi/settings.json", json!({"skills": list}));
+                let what = format!("{list:?}, everywhere {everywhere}, for {scope:?}");
+                let mine = named(&world.inventory(), Kind::Skill, "mine").clone();
+                let on = mine.state == State::Off;
+                for on in [on, !on] {
+                    world.apply(&[(&mine.id, on)], scope).expect(&what);
+                    let now = named(&world.inventory(), Kind::Skill, "mine").state.clone();
+                    assert_eq!(now, if on { State::On } else { State::Off }, "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_packages_skill_ends_as_asked_over_a_hand_written_pattern() {
+    for scope in [Scope::Everywhere, Scope::Project] {
+        let world = switched();
+        world.json(
+            "work/app/.pi/settings.json",
+            json!({"packages": [{"source": "npm:kit", "autoload": false, "skills": ["!skills/k*"]}]}),
+        );
+        let kit = named(&world.inventory(), Kind::Skill, "kit").clone();
+        assert_eq!(kit.state, State::Off);
+        world.apply(&[(&kit.id, true)], scope).unwrap();
+        assert_eq!(
+            named(&world.inventory(), Kind::Skill, "kit").state,
+            State::On
+        );
+    }
+}
+
+/// The last net: what would not end as asked is refused before writing.
+#[test]
+fn a_change_that_would_not_take_is_refused() {
+    let skill = |on| write::Asked {
+        id: "skill:/a".into(),
+        name: "a".into(),
+        on,
+    };
+    let states = |on| [("skill:/a".to_string(), on)].into_iter().collect();
+    assert_eq!(write::settled(&[skill(true)], &states(true)), Ok(()));
+    assert_eq!(
+        write::settled(&[skill(true)], &states(false)),
+        Err(Refusal::Overruled("a".into()))
+    );
+    // One no list finds any more is off.
+    let none = std::collections::HashMap::new();
+    assert_eq!(write::settled(&[skill(false)], &none), Ok(()));
+    assert!(write::settled(&[skill(true)], &none).is_err());
+}
+
+#[test]
+fn our_own_leftovers_go_and_nobody_elses() {
+    let world = switched();
+    let old = |path: &str| {
+        let path = world.write(path, "s3cret");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        path
+    };
+    let gone = [
+        old("agent/.mcp.json.4242-0.tmp"),
+        old("agent/.settings.json.7-13.tmp"),
+        old("work/app/.pi/.mcp.json.4242-1.tmp"),
+    ];
+    let stays = [
+        old("agent/.auth.json.4242-0.tmp"),
+        old("agent/.mcp.json.4242-0.tmp.bak"),
+        old("agent/.mcp.json.mine.tmp"),
+        old("agent/mcp.json.4242-0.tmp"),
+        // One being written now, by another window of the app.
+        world.write("agent/.mcp.json.4243-0.tmp", "now"),
+    ];
+    let mine = named(&world.inventory(), Kind::Skill, "mine").id.clone();
+    world.apply(&[(&mine, false)], Scope::Everywhere).unwrap();
+    for path in gone {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in stays {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
+
+#[test]
+fn a_read_only_file_is_not_replaced() {
+    let world = switched();
+    let path = world.path("agent/settings.json");
+    let locked = |on: bool| {
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    };
+    locked(true);
+    let inventory = world.inventory();
+    let mine = named(&inventory, Kind::Skill, "mine").id.clone();
+    let docs = named(&inventory, Kind::Mcp, "docs").id.clone();
+    let servers = world.text("agent/mcp.json");
+    let result = world.apply(&[(&docs, false), (&mine, false)], Scope::Everywhere);
+    locked(false);
+    assert_eq!(
+        result,
+        Err(Refusal::Unwritable("settings.json".into(), Cause::Denied))
+    );
+    assert_eq!(world.text("agent/settings.json"), USER_SETTINGS);
+    assert_eq!(world.text("agent/mcp.json"), servers);
+}
