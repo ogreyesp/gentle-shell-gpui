@@ -41,3 +41,29 @@ fn a_file_is_read_sorted_filtered_and_left_as_it_was(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Short cells make narrow columns, never so much that their type is cut.
+#[gpui::test]
+fn the_type_of_a_narrow_column_is_whole_in_one_line(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let rows = vec![
+        vec!["1".to_string(), "2".into()],
+        vec!["3".into(), "4".into()],
+    ];
+    let source = Source::Rows {
+        title: "Dos".into(),
+        columns: vec!["a".into(), "b".into()],
+        rows,
+    };
+    let mut s = opened_with(source, engine::open, Fake::new(), cx);
+    s.until("the rows are read", |s| s.first_cells() == ["1", "3"]);
+    for percent in [80, 100, 150] {
+        s.zoom(percent);
+        let (head, kind) = (s.at("table-head-0"), s.at("table-kind-0"));
+        let line = px(11. * 1.7 * percent as f32 / 100.);
+        assert!(kind.size.height <= line, "{percent}: {kind:?}");
+        assert!(kind.top() >= head.top() && kind.bottom() <= head.bottom());
+        let menu = s.at("table-menu-0");
+        assert!(kind.right() <= menu.left(), "{percent}: {kind:?} {menu:?}");
+    }
+}

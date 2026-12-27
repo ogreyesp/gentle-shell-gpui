@@ -22,7 +22,7 @@ use crate::shared::themes;
 const ROW: f32 = 32.;
 const HEAD: f32 = 44.;
 /// A column's narrowest and widest on its own, and its widest dragged.
-const NARROWEST: f32 = 72.;
+const NARROWEST: f32 = 104.;
 const WIDEST: f32 = 280.;
 const DRAGGED: f32 = 1_200.;
 /// At each side of a cell.
@@ -721,6 +721,9 @@ impl TableView {
                     )
                     .child(
                         div()
+                            .debug_selector(move || format!("table-kind-{column}"))
+                            .max_w_full()
+                            .truncate()
                             .text_size(rems(11. / 16.))
                             .text_color(ui::muted())
                             .child(kind_said(*kind, cx)),

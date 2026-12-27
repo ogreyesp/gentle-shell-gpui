@@ -344,6 +344,8 @@ fn a_table_opens_in_the_viewer_from_every_way_in(cx: &mut TestAppContext) {
 /// As the app registers it, whoever reads the rows.
 #[gpui_kit::test]
 fn the_app_has_a_viewer(cx: &mut TestAppContext) {
+    // The engine reads on a thread of its own.
+    cx.executor().allow_parking();
     let mut t = start(cx);
     t.cx.update(|_, cx| crate::app::integration::register(cx));
     let path = t.file("sales.csv");

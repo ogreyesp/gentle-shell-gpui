@@ -152,6 +152,11 @@ impl TableView {
         });
         let facts = facts.iter().map(|fact| format!(" · {fact}"));
         let facts: String = facts.collect();
+        // Its name is the title already: its folder is what is left to say.
+        let shown = match &self.path {
+            Some(path) => ui::split_path(path).0.trim_end_matches('/').to_string(),
+            None => place,
+        };
         let about = v_flex()
             .id("table-about")
             .debug_selector(|| "table-about".into())
@@ -180,7 +185,7 @@ impl TableView {
                             .when(self.path.is_some(), |d| {
                                 d.font_family(ui::mono()).text_size(ui::code_rems(12.))
                             })
-                            .child(place),
+                            .child(shown),
                     )
                     .child(div().flex_none().whitespace_nowrap().child(facts)),
             );
