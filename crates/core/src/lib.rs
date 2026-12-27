@@ -83,6 +83,7 @@ pub mod system_open;
 pub mod tab_attention;
 pub mod table_ask;
 pub mod table_query;
+pub mod tabular;
 pub mod terminal_drop;
 pub mod text;
 pub mod theme;

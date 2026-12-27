@@ -65,6 +65,7 @@ actions!(
     file_tree,
     [
         Open,
+        OpenAsText,
         OpenToSide,
         OpenInNewTab,
         OpenWithDefaultApp,
@@ -138,6 +139,8 @@ pub enum FileTreeEvent {
     OpenToSide(PathBuf),
     /// Show a file in a tab of its own.
     OpenInNewTab(PathBuf),
+    /// Show a file the viewer of tables opens as the text it is.
+    OpenAsText(PathBuf),
     /// Show a file's diff against HEAD.
     OpenDiff(PathBuf),
     /// Type this at the active agent prompt's cursor.
@@ -1270,6 +1273,15 @@ impl FileTreeView {
         }
     }
 
+    fn open_as_text(&mut self, _: &OpenAsText, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, false)) = self.target_entry() {
+            match self.there {
+                Some(_) => self.open_file(path, window, cx),
+                None => cx.emit(FileTreeEvent::OpenAsText(path)),
+            }
+        }
+    }
+
     /// Another machine's file opens once, in the preview pane: its pane is
     /// no file here to split or keep in a tab of its own.
     fn open_to_side(&mut self, _: &OpenToSide, window: &mut Window, cx: &mut Context<Self>) {
@@ -2012,6 +2024,7 @@ impl FileTreeView {
                 d.key_context(ctx)
             })
             .on_action(cx.listener(Self::open))
+            .on_action(cx.listener(Self::open_as_text))
             .on_action(cx.listener(Self::open_to_side))
             .on_action(cx.listener(Self::open_in_new_tab))
             .on_action(cx.listener(Self::open_with_default_app))
@@ -2061,7 +2074,8 @@ impl FileTreeView {
     /// paths, reveal, edit, trash. Items dispatch the tree's actions, so the
     /// shortcuts show beside them.
     fn context_menu(&self, menu: PopupMenu, cx: &App, rem_size: Pixels) -> PopupMenu {
-        let (_, is_dir) = self.target();
+        let (target, is_dir) = self.target();
+        let table = gentle_core::tabular::is_tabular(&target);
         let entry = self.target_entry().is_some();
         let item = |key: &'static str, icon: IconName, action: Box<dyn Action>| {
             PopupMenuItem::new(language::text(cx, key))
@@ -2087,6 +2101,13 @@ impl FileTreeView {
             ))
         } else {
             menu.item(item("files.tree.menu_open", IconName::File, Box::new(Open)))
+                .when(table, |menu| {
+                    menu.item(item(
+                        "files.tree.menu_open_text",
+                        IconName::FileText,
+                        Box::new(OpenAsText),
+                    ))
+                })
                 .item(item(
                     "files.tree.menu_open_side",
                     IconName::Columns2,
@@ -2999,6 +3020,75 @@ mod drag_tests {
             "a click on the row still opens the file"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext as _, Modifiers, MouseButton, TestAppContext};
+
+    use super::{FileTreeEvent, FileTreeView};
+
+    /// The second entry of the menu of a table is Open as text; any other
+    /// file's menu is as it was.
+    #[gpui::test]
+    fn a_table_can_be_opened_as_text(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        for name in ["sales.csv", "notes.txt"] {
+            std::fs::write(dir.0.join(name), "a,b\n").unwrap();
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            super::init(cx);
+        });
+        let root = dir.0.clone();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let tree = cx.new(|cx| FileTreeView::new(root, window, cx));
+            cx.subscribe(&tree, move |_, _, event: &FileTreeEvent, _| {
+                let asked = match event {
+                    FileTreeEvent::Open(path) => ("open", path),
+                    FileTreeEvent::OpenAsText(path) => ("as text", path),
+                    FileTreeEvent::OpenToSide(path) => ("to the side", path),
+                    _ => return,
+                };
+                let name = asked.1.file_name().unwrap().to_string_lossy();
+                seen.borrow_mut().push((asked.0, name.into_owned()));
+            })
+            .detach();
+            gpui_kit::base::Root::new(tree, window, cx)
+        });
+        for (row, keys) in [
+            ("file-tree-row-sales.csv", "down enter"),
+            ("file-tree-row-sales.csv", "down down enter"),
+            ("file-tree-row-sales.csv", "down down down enter"),
+            ("file-tree-row-notes.txt", "down enter"),
+            ("file-tree-row-notes.txt", "down down enter"),
+        ] {
+            cx.run_until_parked();
+            let at = cx.debug_bounds(row).expect(row).center();
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+            cx.run_until_parked();
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+        }
+        let (table, notes) = ("sales.csv".to_string(), "notes.txt".to_string());
+        assert_eq!(
+            *asked.borrow(),
+            [
+                ("open", table.clone()),
+                ("as text", table.clone()),
+                ("to the side", table),
+                ("open", notes.clone()),
+                ("to the side", notes),
+            ]
+        );
     }
 }
 

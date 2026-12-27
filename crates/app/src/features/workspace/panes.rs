@@ -377,6 +377,9 @@ impl Workspace {
             SessionEvent::ComeForward => self.uncover_pane(id, window, cx),
             SessionEvent::SurfacePane(view) => self.show_surface_pane(id, view, window, cx),
             SessionEvent::SurfacesChanged => self.fill_surface_panes(cx),
+            SessionEvent::OpenTable(table) => {
+                self.open_session_table(id, session, table, window, cx)
+            }
             SessionEvent::NewInWorkspace => {
                 let root = self
                     .spaces
@@ -449,7 +452,7 @@ impl Workspace {
         }
     }
 
-    /// A terminal or history (`target` = folder), file (`target` = file) or
+    /// A terminal or history (`target` = folder), file or table (`target` = file) or
     /// canvas (`target` = its file, or a folder for a new one) pane from the
     /// registered factory; a notice when there is none.
     pub(super) fn new_factory_pane(
@@ -479,6 +482,7 @@ impl Workspace {
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
             PaneKind::Project => factories.project,
+            PaneKind::Table => factories.table,
             PaneKind::Agent | PaneKind::Surface | PaneKind::Browser => None,
         };
         let Some(factory) = factory else {
@@ -503,7 +507,7 @@ impl Workspace {
         let item = factory(target.clone(), window, cx);
         let id = self.alloc_id();
         let (cwd, path) = match kind {
-            PaneKind::File => (
+            PaneKind::File | PaneKind::Table => (
                 target
                     .parent()
                     .map(Path::to_path_buf)
@@ -596,6 +600,7 @@ impl Workspace {
         }
         self.panes.insert(id, pane);
         self.follow_project(id, window, cx);
+        self.follow_table(id, window, cx);
         Some(id)
     }
 
@@ -902,7 +907,8 @@ impl Workspace {
             | PaneKind::History
             | PaneKind::Canvas
             | PaneKind::Tower
-            | PaneKind::Project => self.new_factory_pane(kind, target, window, cx),
+            | PaneKind::Project
+            | PaneKind::Table => self.new_factory_pane(kind, target, window, cx),
         }
     }
 
@@ -992,6 +998,13 @@ impl Workspace {
                 let path = saved.path.clone().filter(|p| p.is_file())?;
                 PaneFactories::get(cx).file.as_ref()?;
                 return self.new_factory_pane_at(PaneKind::File, path, &root, window, cx);
+            }
+            PaneKind::Table => {
+                let path = saved.path.clone().filter(|p| p.is_file())?;
+                PaneFactories::get(cx).table.as_ref()?;
+                let id = self.new_factory_pane_at(PaneKind::Table, path, &root, window, cx)?;
+                self.restore_table_origin(id, saved, cx);
+                return Some(id);
             }
             // It says itself that its folder isn't there; one for each.
             PaneKind::Project => {
@@ -1347,6 +1360,7 @@ impl Workspace {
             }
             return;
         };
+        let again = what.is_none();
         let (kind, target) = match what {
             Some(what) => what,
             None => {
@@ -1368,7 +1382,7 @@ impl Workspace {
                     kind => kind,
                 };
                 let target = match (kind, &pane.path) {
-                    (PaneKind::File, Some(path)) => path.clone(),
+                    (PaneKind::File | PaneKind::Table, Some(path)) => path.clone(),
                     _ => self.pane_cwd(pane, cx),
                 };
                 (kind, target)
@@ -1377,6 +1391,9 @@ impl Workspace {
         let Some(pane) = self.new_pane(kind, target, None, None, window, cx) else {
             return;
         };
+        if again {
+            self.copy_table_origin(focused, pane, cx);
+        }
         let room = self
             .pane_sizes(window)
             .into_iter()

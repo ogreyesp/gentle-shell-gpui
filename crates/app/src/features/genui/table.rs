@@ -10,6 +10,7 @@ use gentle_core::genui::edits::Edits;
 use gentle_core::genui::table::{
     self, Align, Change, ColumnType, Sort, Table, Tone, cell_text, link_url, status_tone,
 };
+use gentle_core::tabular::Plain;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -18,6 +19,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::diagram::DiagramEvent;
 use super::motion;
 use super::panel::{Body, CHROME, MAX_HEIGHT, PanelView};
 use crate::shared::{language, ui};
@@ -255,6 +257,16 @@ impl PanelView {
             });
         }
         cx.notify();
+    }
+
+    /// Open the rows in the viewer, as the user has them now: a cell still
+    /// being written, too.
+    pub(super) fn open_in_viewer(&mut self, cx: &mut Context<Self>) {
+        self.finish_cell_edit(true, cx);
+        if let Some(Body::Table(s)) = &self.body {
+            let rows = Plain::of_surface(s.edits.working());
+            cx.emit(DiagramEvent::Table(rows));
+        }
     }
 
     fn finish_cell_edit(&mut self, keep: bool, cx: &mut Context<Self>) {

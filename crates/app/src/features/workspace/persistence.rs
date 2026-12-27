@@ -308,6 +308,8 @@ impl Workspace {
         }
         let agent = self.pane_agent(id, cx).map(|agent| agent.read(cx));
         let canvas = pane.item.kind == PaneKind::Canvas;
+        let table = self.saved_table_origin(pane, cx);
+        let (table, table_from) = table.map_or((None, None), |(title, file)| (Some(title), file));
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
@@ -316,12 +318,13 @@ impl Workspace {
             session: match agent {
                 Some(agent) => agent.conversation_here().0,
                 None if canvas => pane.session_file.clone(),
-                None => None,
+                None => table_from,
             },
             title: pane
                 .session
                 .as_ref()
-                .and_then(|session| session.read(cx).named_title()),
+                .and_then(|session| session.read(cx).named_title())
+                .or(table),
             served: pane
                 .session
                 .as_ref()

@@ -1167,6 +1167,19 @@ impl PanelView {
                         ))
                     })
                     .children(super::share::places(&self.env, cx))
+                    .when(matches!(self.body, Some(Body::Table(_))), |d| {
+                        let tip = language::text(cx, "genui.panel.open_table");
+                        d.child(ui::tab_stop(
+                            tool("genui-table-viewer", IconName::Table, tip)
+                                .debug_selector(|| "genui-table-viewer".into())
+                                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                    // Each press makes one: a double one, no two.
+                                    if event.click_count() < 2 {
+                                        this.open_in_viewer(cx)
+                                    }
+                                })),
+                        ))
+                    })
                     .children((!self.env.apart).then(|| {
                         tool(
                             "genui-panel-expand",

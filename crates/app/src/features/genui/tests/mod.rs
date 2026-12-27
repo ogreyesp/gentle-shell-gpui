@@ -34,6 +34,7 @@ enum Seen {
     Notice(Result<String, String>),
     Edited,
     CancelSubagent(String),
+    Table(gentle_core::tabular::Plain),
 }
 
 impl From<&DiagramEvent> for Seen {
@@ -52,6 +53,7 @@ impl From<&DiagramEvent> for Seen {
             DiagramEvent::Notice(result) => Seen::Notice(result.clone()),
             DiagramEvent::Edited => Seen::Edited,
             DiagramEvent::CancelSubagent(id) => Seen::CancelSubagent(id.clone()),
+            DiagramEvent::Table(table) => Seen::Table(table.clone()),
         }
     }
 }

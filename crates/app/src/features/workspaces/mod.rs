@@ -21,17 +21,18 @@ pub use presentation::{LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, 
 mod tests;
 
 pub use gentle_core::workspaces::{TabStamps, unique_name};
-pub use store::{load, save};
+pub use store::{load, save, written};
 
 /// One pane as saved: enough to build it again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedPane {
     pub kind: PaneKind,
     pub cwd: PathBuf,
-    /// The file a file or canvas pane shows.
+    /// The file a file, canvas or table pane shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
-    /// The conversation an agent pane had, resumed when it still exists.
+    /// The conversation an agent pane had, resumed when it still exists; the
+    /// one a table is from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<PathBuf>,
     /// What the pane was called (an agent's session name or first prompt),
@@ -57,9 +58,10 @@ pub struct SavedPane {
 }
 
 impl SavedPane {
-    /// The conversation it has, which a surface's pane only points at.
+    /// The conversation it has, which the pane of a surface or of a table
+    /// only points at.
     pub fn conversation(&self) -> Option<&PathBuf> {
-        let own = self.kind != PaneKind::Surface;
+        let own = !matches!(self.kind, PaneKind::Surface | PaneKind::Table);
         self.session.as_ref().filter(|_| own)
     }
 }

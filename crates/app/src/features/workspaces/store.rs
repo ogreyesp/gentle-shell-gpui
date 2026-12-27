@@ -114,6 +114,21 @@ fn prune(node: Value) -> Option<(Value, bool)> {
     }
 }
 
+/// What is written in the app's folder `data` of the panes there are, with
+/// the list put aside when it couldn't be read: for who looks for the name of
+/// a file in it, whatever the build that wrote it and the kind of its pane.
+pub fn written(data: &Path) -> std::io::Result<String> {
+    let mut text = String::new();
+    for name in ["workspaces.json", "workspaces.json.unreadable"] {
+        match std::fs::read(data.join(name)) {
+            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(text)
+}
+
 pub fn save(state: &SavedState) -> std::io::Result<()> {
     match file_path() {
         Some(path) => save_to(&path, state),

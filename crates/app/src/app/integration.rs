@@ -12,6 +12,7 @@ use crate::features::canvas::CanvasView;
 use crate::features::files::FileView;
 use crate::features::history::HistoryView;
 use crate::features::project::{self, ProjectView};
+use crate::features::table_viewer;
 use crate::features::terminal::TerminalView;
 use crate::features::tower::TowerView;
 use crate::shared::language;
@@ -139,6 +140,10 @@ pub fn register(cx: &mut App) {
             let view = cx.new(|cx| ProjectView::new(cwd, cx));
             project::pane_item(view, cx)
         });
+    let table: crate::shared::pane::PaneFactory =
+        Rc::new(|path: PathBuf, _: &mut Window, cx: &mut App| {
+            table_viewer::open(path, table_viewer::engine::open, cx)
+        });
     cx.set_global(PaneFactories {
         terminal: Some(terminal),
         file: Some(file),
@@ -148,6 +153,7 @@ pub fn register(cx: &mut App) {
         canvas: Some(canvas),
         tower: Some(tower),
         project: Some(project),
+        table: Some(table),
     });
 }
 
@@ -185,6 +191,9 @@ pub fn attach_sidebar(
                     }
                     FileTreeEvent::OpenInNewTab(path) => {
                         workspace.open_file_in_tab(path.clone(), window, cx)
+                    }
+                    FileTreeEvent::OpenAsText(path) => {
+                        workspace.open_as_text(path.clone(), window, cx)
                     }
                     FileTreeEvent::OpenDiff(path) => workspace.open_diff(path.clone(), window, cx),
                     FileTreeEvent::OpenAgent(folder) => {

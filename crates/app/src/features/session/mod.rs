@@ -177,6 +177,8 @@ pub enum SessionEvent {
     /// A pane that waits for a surface may find it in this tab now
     /// ([`SessionView::fill_surface_pane`]).
     SurfacesChanged,
+    /// Open this table of the conversation in the viewer, beside it.
+    OpenTable(gentle_core::tabular::Plain),
 }
 
 /// What the window reads from a tab, to emit [`SessionEvent::ChromeChanged`]

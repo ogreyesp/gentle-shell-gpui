@@ -352,7 +352,7 @@ impl Workspace {
     }
 
     /// Where a pane beside `pane`, of the shown tab, leaves both their room.
-    fn room_beside(&self, pane: PaneId, window: &Window) -> Option<SplitAxis> {
+    pub(super) fn room_beside(&self, pane: PaneId, window: &Window) -> Option<SplitAxis> {
         let (w, h) = self.measured_pane(pane, window)?;
         [SplitAxis::Horizontal, SplitAxis::Vertical]
             .into_iter()
@@ -381,8 +381,8 @@ fn is_it(own: Option<&PathBuf>, runs_in: Option<&str>, file: &Path, listed: Opti
     }
 }
 
-/// Whether two paths name one conversation: its server can spell it another
-/// way than the one it was opened by.
-fn same_file(a: &Path, b: &Path) -> bool {
+/// Whether two paths name one file: a conversation's server can spell it
+/// another way than the one it was opened by.
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     a == b || workspaces::root_key(a.to_path_buf()) == workspaces::root_key(b.to_path_buf())
 }

@@ -80,6 +80,7 @@ mod stages;
 mod surface_pane;
 pub(crate) mod tab_order;
 mod tab_panel;
+mod tables;
 mod tabs;
 mod view;
 mod which_key;
@@ -98,6 +99,7 @@ use crate::features::devices::{DevicePanel, DevicePanelEvent};
 use crate::features::music::{Music, MusicChanged};
 use layout::*;
 use stages::Stage;
+use tables::Put;
 
 actions!(
     gentle,
@@ -791,6 +793,9 @@ pub struct Workspace {
     right_sidebar_focus: gpui_kit::FocusHandle,
     /// The project's screens in windows of their own ([`project_screen`]).
     projects: project_screen::Projects,
+    /// Where each viewer of a table is, and where its table is from
+    /// ([`tables`]).
+    tables: tables::Tables,
     /// Each tab's opening and activity stamps, by tab id ([`tab_order`]).
     tab_stamps: HashMap<usize, workspaces::TabStamps>,
     /// The latest stamp given, so the next is always later.
@@ -1024,6 +1029,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             shell_check: Default::default(),
             projects: Default::default(),
+            tables: Default::default(),
             right_sidebar_focus: cx.focus_handle(),
             _surge_end: None,
             _title_poll: cx.spawn(async move |this, cx| {
@@ -1397,8 +1403,16 @@ impl Workspace {
             .map_or_else(crate::cli::default_cwd, |space| space.root.clone())
     }
 
-    /// Show `path` in the tab's preview pane, or a new split beside the largest pane.
+    /// Show `path` in the tab's preview pane, or a new split beside the
+    /// largest pane; a table's file, in its viewer ([`tables`]).
     pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open_if_table(&path, Put::Preview, window, cx) {
+            self.open_as_text(path, window, cx);
+        }
+    }
+
+    /// [`Self::open_file`] whatever file it is, a table's too.
+    pub fn open_as_text(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab().is_none() {
             self.open_tab(PaneKind::File, path, None, None, window, cx);
             return;
@@ -1428,7 +1442,7 @@ impl Workspace {
         }
     }
 
-    /// [`Self::open_file`], then put its cursor at `line` (1-based).
+    /// [`Self::open_file`], or as text with its cursor at `line` (1-based).
     pub fn open_file_at(
         &mut self,
         path: PathBuf,
@@ -1436,12 +1450,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file(path.clone(), window, cx);
-        let Some(line) = line else { return };
+        let Some(line) = line else {
+            return self.open_file(path, window, cx);
+        };
+        self.open_as_text(path.clone(), window, cx);
         let view = self
             .panes
             .iter()
-            .filter(|(_, pane)| pane.path.as_ref() == Some(&path))
+            .filter(|(_, pane)| {
+                pane.item.kind == PaneKind::File && pane.path.as_ref() == Some(&path)
+            })
             .max_by_key(|(id, _)| **id)
             .and_then(|(_, pane)| {
                 pane.item
@@ -1458,7 +1476,7 @@ impl Workspace {
     /// Show `path`'s changes against HEAD, placed like [`Self::open_file`].
     pub fn open_diff(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(factory), Some(_)) = (PaneFactories::get(cx).diff, self.focused_pane()) else {
-            self.open_file(path, window, cx);
+            self.open_as_text(path, window, cx);
             return;
         };
         let item = factory(path.clone(), window, cx);
@@ -1480,6 +1498,9 @@ impl Workspace {
     /// Open `path` in a new split right of the focused pane (its own tab when
     /// there is no room), or like [`Self::open_file`] in an empty workspace.
     pub fn open_file_beside(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_if_table(&path, Put::Beside, window, cx) {
+            return;
+        }
         if self.focused_pane().is_none() {
             self.open_file(path, window, cx);
             return;
@@ -1495,7 +1516,9 @@ impl Workspace {
 
     /// Open `path` as a tab of its own.
     pub fn open_file_in_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_tab(PaneKind::File, path, None, None, window, cx);
+        if !self.open_if_table(&path, Put::Tab, window, cx) {
+            self.open_tab(PaneKind::File, path, None, None, window, cx);
+        }
     }
 
     /// Open an agent tab working in `folder` (a worktree from the sidebar).
@@ -1529,6 +1552,19 @@ impl Workspace {
         if let Some(pane) = pane {
             self.reveal_pane(pane, window, cx);
         }
+        self.leave_in_composer(&session, text, window, cx);
+        true
+    }
+
+    /// Type `text` at the cursor of `session`'s prompt, spaced from what is
+    /// around it, and focus the prompt.
+    fn leave_in_composer(
+        &self,
+        session: &Entity<SessionView>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let composer = session.read(cx).composer();
         composer.update(cx, |state, cx| {
             let value = state.value();
@@ -1540,9 +1576,13 @@ impl Workspace {
             } else {
                 ""
             };
-            state.insert(format!("{lead}{text} "), window, cx);
+            let tail = if text.ends_with(char::is_whitespace) {
+                ""
+            } else {
+                " "
+            };
+            state.insert(format!("{lead}{text}{tail}"), window, cx);
             state.focus(window, cx);
         });
-        true
     }
 }
