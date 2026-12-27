@@ -600,17 +600,6 @@ fn skill_items(found: &[Skill], trusted: bool) -> (Vec<Item>, Vec<String>) {
         items.push(item);
     }
     changes::resolve(&mut items);
-    let names: Vec<(&str, bool)> = items
-        .iter()
-        .map(|item| (item.name.as_str(), item.state == State::On))
-        .collect();
-    let twins: Vec<Option<String>> = skills::twins(&names)
-        .into_iter()
-        .map(|twin| twin.map(|at| items[at].id.clone()))
-        .collect();
-    for (item, twin) in items.iter_mut().zip(twins) {
-        item.twin = twin;
-    }
     let loaded = items
         .iter()
         .filter(|item| item.state == State::On)

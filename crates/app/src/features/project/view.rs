@@ -25,6 +25,8 @@ pub(super) use list::Filter;
 pub(super) use list::{adjusted, is_known, rows, tokens};
 #[cfg(test)]
 pub(super) use reasons::{problem, refusal};
+#[cfg(test)]
+pub(super) use render::brief;
 
 /// Shown again this long after it was read, it reads again.
 pub(super) const STALE: Duration = Duration::from_secs(5 * 60);

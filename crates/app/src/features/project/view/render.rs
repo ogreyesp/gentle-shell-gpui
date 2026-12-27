@@ -173,6 +173,18 @@ pub(super) fn short(path: &Path) -> String {
     format!("{folder}{name}")
 }
 
+/// [`short`], and a long one with only its two ends.
+pub fn brief(path: &Path) -> String {
+    const LONG: usize = 60;
+    let whole = short(path);
+    let steps: Vec<&str> = whole.split('/').collect();
+    if whole.chars().count() <= LONG || steps.len() < 6 {
+        return whole;
+    }
+    let ends = [&steps[..3], &["\u{2026}"], &steps[steps.len() - 2..]];
+    ends.concat().join("/")
+}
+
 /// `text` with `{tokens}` in the code font, as the pieces of a row that wraps.
 fn figure(text: &str, value: String, color: Hsla) -> Vec<AnyElement> {
     let (before, after) = text.split_once("{tokens}").unwrap_or((text, ""));
@@ -557,7 +569,13 @@ impl ProjectView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(sum),
                     )
-                    .child(div().text_size(rems(13. / 16.)).child(sentence))
+                    .child(
+                        div()
+                            .debug_selector(|| "project-context-said".into())
+                            .min_w_0()
+                            .text_size(rems(13. / 16.))
+                            .child(sentence),
+                    )
                     .when(moved != 0, |d| {
                         let sign = if moved < 0 { "\u{2212}" } else { "+" };
                         let by = self.tokens(moved.unsigned_abs() as usize, cx);

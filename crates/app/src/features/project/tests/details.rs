@@ -567,3 +567,30 @@ fn the_panel_follows_what_is_read_again(cx: &mut TestAppContext) {
     s.click("project-refresh");
     assert!(!s.shows("project-details") && s.shows("project-list"));
 }
+
+#[gpui_kit::test]
+fn what_the_context_says_stays_in_its_card(cx: &mut TestAppContext) {
+    let mut s = screen_with(Fake::new(), cx);
+    for width in [1400., 1027., 880., 480.] {
+        s.width(width);
+        s.click("project-name-docs");
+        let card = s.cx.debug_bounds("project-context");
+        let said = s.cx.debug_bounds("project-context-said");
+        // Over the list the panel leaves nothing of it.
+        if let (Some(card), Some(said)) = (card, said) {
+            assert!(said.right() <= card.right(), "{width}: {said:?} {card:?}");
+        }
+        press(&mut s, "escape");
+        let card = s.cx.debug_bounds("project-context").unwrap();
+        let said = s.cx.debug_bounds("project-context-said").expect("said");
+        assert!(said.right() <= card.right(), "{width}: {said:?} {card:?}");
+    }
+}
+
+#[test]
+fn a_long_path_is_cut_in_the_middle() {
+    let brief = |path: &str| crate::features::project::view::brief(std::path::Path::new(path));
+    assert_eq!(brief("/v/gentle-pi/assets"), "/v/gentle-pi/assets");
+    let long = format!("/v/one/{}/gentle-pi/assets", "x".repeat(80));
+    assert_eq!(brief(&long), "/v/one/\u{2026}/gentle-pi/assets");
+}

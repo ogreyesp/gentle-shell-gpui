@@ -65,8 +65,9 @@ struct Fact {
 /// How Gentle Shell's instructions are made, and from where.
 pub(super) fn made(item: &Item, cx: &App) -> String {
     match &item.path {
-        Some(path) => language::text(cx, "project.details.made")
-            .replace("{path}", &path.display().to_string()),
+        Some(path) => {
+            language::text(cx, "project.details.made").replace("{path}", &render::brief(path))
+        }
         None => language::text(cx, "project.details.made.somewhere"),
     }
 }

@@ -286,18 +286,16 @@ pub fn list(entries: &[String]) -> String {
     )
 }
 
-/// For each name, another that looks like the same skill: equal once a
-/// `gentle-ai-` in front is left out. One that is `loaded` is preferred.
+/// For each skill that is `loaded`, another that is and looks like the same
+/// one: equal once a `gentle-ai-` in front of its name is left out.
 pub fn twins(skills: &[(&str, bool)]) -> Vec<Option<usize>> {
     let bare = |name: &str| name.strip_prefix("gentle-ai-").unwrap_or(name).to_string();
     let names: Vec<String> = skills.iter().map(|(name, _)| bare(name)).collect();
     (0..skills.len())
         .map(|at| {
-            let same =
-                || (0..skills.len()).filter(|other| *other != at && names[*other] == names[at]);
-            same()
-                .find(|other| skills[*other].1)
-                .or_else(|| same().next())
+            let same = |other: &usize| *other != at && names[*other] == names[at];
+            let mut loaded = (0..skills.len()).filter(|other| skills[*other].1);
+            skills[at].1.then(|| loaded.find(same)).flatten()
         })
         .collect()
 }
@@ -403,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn skills_with_the_same_name_but_for_the_prefix_are_twins() {
+    fn skills_loaded_twice_but_for_the_prefix_are_twins() {
         assert_eq!(
             twins(&[
                 ("gentle-ai-pr", true),
@@ -414,7 +412,7 @@ mod tests {
                 ("gentle-ai-creator", false),
                 ("gentle-ai", true),
             ]),
-            [Some(1), Some(0), None, Some(4), Some(3), Some(4), None]
+            [Some(1), Some(0), None, None, None, None, None]
         );
     }
 }

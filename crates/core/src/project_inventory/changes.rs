@@ -58,8 +58,8 @@ pub fn with_changes(inventory: &Inventory, changes: &[Change]) -> Inventory {
     after
 }
 
-/// Say which skill of each name is the one loaded, the first that is on, and
-/// what everything that has a switch takes now.
+/// Say which skill of each name is the one loaded, the first that is on, which
+/// ones are loaded twice, and what everything that has a switch takes now.
 pub fn resolve(items: &mut [Item]) {
     let mut loaded: HashMap<String, PathBuf> = HashMap::new();
     for item in items
@@ -80,6 +80,20 @@ pub fn resolve(items: &mut [Item]) {
             State::On | State::Connected => item.would_take,
             _ => 0,
         };
+    }
+    let names: Vec<(&str, bool)> = items
+        .iter()
+        .map(|item| {
+            let loaded = item.kind == Kind::Skill && item.state == State::On;
+            (item.name.as_str(), loaded)
+        })
+        .collect();
+    let twins: Vec<Option<String>> = super::skills::twins(&names)
+        .into_iter()
+        .map(|twin| twin.map(|at| items[at].id.clone()))
+        .collect();
+    for (item, twin) in items.iter_mut().zip(twins) {
+        item.twin = twin;
     }
 }
 
@@ -161,6 +175,26 @@ mod tests {
             .iter()
             .find(|part| part.kind == kind)
             .map_or(0, |part| part.tokens)
+    }
+
+    #[test]
+    fn a_copy_turned_off_isnt_repeated_any_more() {
+        let own = item(Kind::Skill, "own", "pr", 10, State::On);
+        let shells = item(Kind::Skill, "shells", "gentle-ai-pr", 10, State::On);
+        let mut read = Inventory {
+            items: vec![own, shells],
+            ..Default::default()
+        };
+        resolve(&mut read.items);
+        let twins = |inventory: &Inventory| -> Vec<Option<String>> {
+            let items = inventory.items.iter();
+            items.map(|item| item.twin.clone()).collect()
+        };
+        let both = [Some("shells".to_string()), Some("own".to_string())];
+        assert_eq!(twins(&read), both);
+        let off = with_changes(&read, &[change("own", false)]);
+        assert_eq!(twins(&off), [None, None]);
+        assert_eq!(twins(&with_changes(&off, &[change("own", true)])), both);
     }
 
     #[test]
