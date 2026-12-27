@@ -21,7 +21,7 @@ mod render;
 
 pub(super) use list::Filter;
 #[cfg(test)]
-pub(super) use list::{adjusted, rows, tokens};
+pub(super) use list::{adjusted, is_known, rows, tokens};
 #[cfg(test)]
 pub(super) use reasons::{problem, refusal};
 

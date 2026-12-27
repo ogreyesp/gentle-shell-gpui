@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use gentle_core::project_inventory::{Context, Inventory, Item, Kind, Part, State};
+use gentle_core::project_inventory::{Context, Inventory, Item, Kind, Origin, Part, State};
 
 /// What the list is narrowed to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +61,16 @@ pub fn rows<'a>(
     let weight = |item: &Item| always.get(item.id.as_str()).copied().unwrap_or_default();
     rows.sort_by_cached_key(|item| (std::cmp::Reverse(weight(item)), item.name.to_lowercase()));
     rows
+}
+
+/// Whether what it takes was measured or read, and isn't just missing.
+pub fn is_known(item: &Item, measured: bool) -> bool {
+    let from_a_conversation = match item.kind {
+        Kind::Mcp | Kind::Package => true,
+        Kind::Instructions => item.origin == Origin::GentleShell,
+        Kind::Skill => false,
+    };
+    measured || !from_a_conversation || item.always.max(item.would_take) > 0
 }
 
 pub fn total(parts: &[Part]) -> usize {

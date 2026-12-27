@@ -1,7 +1,7 @@
 //! What is listed, in what order and how it is written; what a narrow pane
 //! keeps; reading and reading again.
 
-use super::super::view::{Filter, STALE, rows, tokens};
+use super::super::view::{Filter, STALE, is_known, rows, tokens};
 use super::*;
 
 #[test]
@@ -23,6 +23,31 @@ fn figures_are_short_and_in_the_languages_way() {
         assert_eq!(tokens(n, ",").replace('\u{a0}', " "), expected);
     }
     assert_eq!(tokens(49_600, ".").replace('\u{a0}', " "), "49.6 k");
+}
+
+/// The tools of a server or a package, and Gentle Shell's instructions, are
+/// only known from a conversation: before one, "0" would be a lie.
+#[test]
+fn what_nobody_measured_is_not_said_to_take_nothing() {
+    let shell = Item {
+        origin: Origin::GentleShell,
+        ..item("shell", Kind::Instructions, 0)
+    };
+    for unknown in [
+        &item("wiki", Kind::Mcp, 0),
+        &item("engram", Kind::Package, 0),
+        &shell,
+    ] {
+        assert!(!is_known(unknown, false), "{}", unknown.id);
+        assert!(is_known(unknown, true), "{}", unknown.id);
+    }
+    for known in [
+        item("wiki", Kind::Mcp, 40),
+        item("empty", Kind::Skill, 0),
+        item("AGENTS.md", Kind::Instructions, 0),
+    ] {
+        assert!(is_known(&known, false), "{}", known.id);
+    }
 }
 
 #[test]

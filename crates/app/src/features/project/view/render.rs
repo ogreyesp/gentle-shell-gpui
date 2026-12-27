@@ -797,8 +797,12 @@ impl ProjectView {
         let on = self.switch_on(&item.id);
         let taken = matches!(item.state, State::Off | State::Shadowed(_));
         // What it would take, struck through, while it takes nothing.
-        let always = self.tokens(if taken { item.would_take } else { item.always }, cx);
         let dash = || "\u{2013}".to_string();
+        let measured = self.read.as_ref().is_some_and(|read| read.measured);
+        let always = match list::is_known(item, measured) {
+            true => self.tokens(if taken { item.would_take } else { item.always }, cx),
+            false => dash(),
+        };
         let on_use = item
             .on_use
             .map_or_else(dash, |n| format!("+{}", self.tokens(n, cx)));
