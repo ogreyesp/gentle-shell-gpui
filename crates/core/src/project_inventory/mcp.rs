@@ -1,0 +1,350 @@
+//! The MCP servers of the user's `mcp.json` and the project's
+//! `.pi/mcp.json`, read as Pi does (`extensions/mcp/config.js`), and turning
+//! one on or off: only its `enabled` is ever written.
+
+use serde_json::{Value, json};
+
+use super::json_edit::{Doc, Step};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Server {
+    pub name: String,
+    /// The project's file defines it, not only changes it.
+    pub project: bool,
+    pub on: bool,
+    /// How the user's file leaves it, when that is where it is defined.
+    pub everywhere: Option<bool>,
+    /// Why Pi doesn't load it.
+    pub problem: Option<String>,
+}
+
+/// What the tools of `server` start with.
+pub fn tool_prefix(server: &str) -> String {
+    format!("mcp__{}__", server.replace('-', "_"))
+}
+
+/// An entry with none of these only changes a server defined elsewhere.
+fn only_changes(entry: &Value) -> bool {
+    ["command", "url", "type"]
+        .iter()
+        .all(|key| entry.get(key).is_none())
+}
+
+/// The servers Pi would load, in its order. A project's entry with no
+/// `command`, `url` or `type` only changes the user's server of that name; any
+/// other takes its place.
+pub fn servers(user: Option<&Value>, project: Option<&Value>) -> Vec<Server> {
+    let mut found: Vec<Server> = Vec::new();
+    let entries = |file: Option<&Value>| {
+        file.and_then(|file| file["mcpServers"].as_object().cloned())
+            .unwrap_or_default()
+    };
+    for (project, file) in [(false, user), (true, project)] {
+        for (name, entry) in entries(file) {
+            let on = entry["enabled"] != Value::Bool(false);
+            let known = found
+                .iter()
+                .position(|server| server.name == name && server.problem.is_none());
+            let refused = |problem: String| Server {
+                name: name.clone(),
+                project,
+                on: false,
+                everywhere: None,
+                problem: Some(problem),
+            };
+            if project && entry.is_object() && only_changes(&entry) {
+                match known {
+                    Some(at) => {
+                        let allowed = entry.as_object().is_some_and(|entry| {
+                            entry.iter().all(|(key, value)| match key.as_str() {
+                                "enabled" => value.is_boolean(),
+                                "exposure" | "toolExposure" => true,
+                                _ => false,
+                            })
+                        });
+                        if allowed && entry.get("enabled").is_some() {
+                            found[at].on = on;
+                        }
+                    }
+                    None => found.push(refused(
+                        "This project only turns it on or off, and it isn't among your servers."
+                            .into(),
+                    )),
+                }
+                continue;
+            }
+            let clash = found.iter().find(|other| {
+                other.problem.is_none()
+                    && other.name != name
+                    && tool_prefix(&other.name) == tool_prefix(&name)
+            });
+            let problem = problem(&name, &entry)
+                .or_else(|| clash.map(|other| format!("Its name is taken by \"{}\".", other.name)))
+                .or_else(|| {
+                    (project && entry.get("url").is_some() && entry.get("auth").is_some()).then(
+                        || "A project's server can't use your sign-ins (\"auth\").".to_string(),
+                    )
+                });
+            if let Some(problem) = problem {
+                found.push(refused(problem));
+                continue;
+            }
+            let server = Server {
+                name: name.clone(),
+                project,
+                on,
+                everywhere: (!project).then_some(on),
+                problem: None,
+            };
+            match known {
+                Some(at) => found[at] = server,
+                None => found.push(server),
+            }
+        }
+    }
+    found
+}
+
+/// Why Pi refuses `entry`, naming its fields and never what they hold.
+fn problem(name: &str, entry: &Value) -> Option<String> {
+    let said = |text: &str| Some(text.to_string());
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return said("Its name may only have letters, digits, \"_\" and \"-\".");
+    }
+    let Some(fields) = entry.as_object() else {
+        return said("Its entry isn't an object.");
+    };
+    let texts = |value: &Value| {
+        value
+            .as_object()
+            .is_some_and(|value| value.values().all(Value::is_string))
+    };
+    let wrong = |key: &str, right: &dyn Fn(&Value) -> bool| {
+        fields.get(key).is_some_and(|value| !right(value))
+    };
+    if wrong("enabled", &Value::is_boolean) {
+        return said("Its \"enabled\" isn't true or false.");
+    }
+    if wrong("description", &Value::is_string) {
+        return said("Its \"description\" isn't text.");
+    }
+    if wrong("timeout", &|value| {
+        value.as_f64().is_some_and(|seconds| seconds > 0.0)
+    }) {
+        return said("Its \"timeout\" isn't a number of seconds.");
+    }
+    let kind = fields.get("type").map(|kind| kind.as_str().unwrap_or(""));
+    if kind == Some("sse") {
+        return said("It uses SSE, which isn't supported: it needs its HTTP address.");
+    }
+    if let Some(url) = fields.get("url").and_then(Value::as_str)
+        && matches!(kind, None | Some("http" | "streamable-http"))
+    {
+        if !url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+            return said("Its \"url\" isn't an http or https address.");
+        }
+        if wrong("headers", &texts) {
+            return said("Its \"headers\" aren't all text.");
+        }
+        return None;
+    }
+    if fields.get("command").is_some_and(Value::is_string) && matches!(kind, None | Some("stdio")) {
+        if wrong("args", &|value| {
+            value
+                .as_array()
+                .is_some_and(|args| args.iter().all(Value::is_string))
+        }) {
+            return said("Its \"args\" aren't a list of texts.");
+        }
+        if wrong("env", &texts) {
+            return said("Its \"env\" isn't all text.");
+        }
+        if wrong("cwd", &Value::is_string) {
+            return said("Its \"cwd\" isn't text.");
+        }
+        return None;
+    }
+    said("It has neither a \"command\" nor a \"url\" to connect to.")
+}
+
+const SERVERS: Step = Step::Key("mcpServers");
+const ENABLED: Step = Step::Key("enabled");
+
+/// Turn `name` on or off in the file that defines it.
+pub fn switch(file: &mut Doc, name: &str, on: bool) {
+    let path = [SERVERS, Step::Key(name), ENABLED];
+    if on {
+        file.remove(&path);
+    } else {
+        file.set(&path, &json!(false));
+    }
+}
+
+/// What a project's file says of a server of the user's: `want`, or nothing
+/// (as every other project has it), with no empty entry left behind.
+pub fn switch_here(file: &mut Doc, name: &str, want: Option<bool>) {
+    let entry = [SERVERS, Step::Key(name)];
+    let empty = |file: &Doc, path: &[&str]| {
+        path.iter()
+            .try_fold(file.value(), |value, key| value.get(key))
+            .and_then(Value::as_object)
+            .is_some_and(|object| object.is_empty())
+    };
+    if let Some(on) = want {
+        if file.value().get("mcpServers").is_none() {
+            file.set(&[SERVERS], &json!({}));
+        }
+        if file.value()["mcpServers"].get(name).is_none() {
+            file.set(&entry, &json!({}));
+        }
+        file.set(&[SERVERS, Step::Key(name), ENABLED], &json!(on));
+        return;
+    }
+    file.remove(&[SERVERS, Step::Key(name), ENABLED]);
+    if empty(file, &["mcpServers", name]) {
+        file.remove(&entry);
+        if empty(file, &["mcpServers"]) {
+            file.remove(&[SERVERS]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(user: Value, project: Option<Value>) -> Vec<(String, bool, bool, Option<bool>)> {
+        servers(Some(&user), project.as_ref())
+            .into_iter()
+            .filter(|server| server.problem.is_none())
+            .map(|server| (server.name, server.project, server.on, server.everywhere))
+            .collect()
+    }
+
+    #[test]
+    fn the_project_changes_or_replaces_the_users_servers() {
+        let user = json!({"mcpServers": {
+            "docs": {"command": "x"},
+            "wiki": {"url": "https://example.com/mcp", "enabled": false},
+            "db": {"command": "y"},
+        }});
+        assert_eq!(
+            found(user.clone(), None),
+            [
+                ("docs".into(), false, true, Some(true)),
+                ("wiki".into(), false, false, Some(false)),
+                ("db".into(), false, true, Some(true)),
+            ]
+        );
+        let project = json!({"mcpServers": {
+            "docs": {"enabled": false},
+            "db": {"command": "mine", "enabled": true},
+            "own": {"type": "http", "url": "http://localhost:1"},
+        }});
+        assert_eq!(
+            found(user, Some(project)),
+            [
+                ("docs".into(), false, false, Some(true)),
+                ("wiki".into(), false, false, Some(false)),
+                ("db".into(), true, true, None),
+                ("own".into(), true, true, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_entry_pi_refuses_says_why_and_never_what_it_holds() {
+        let user = json!({"mcpServers": {
+            "a b": {"command": "s3cret"},
+            "list": ["s3cret"],
+            "none": {"env": {"K": "s3cret"}},
+            "sse": {"type": "sse", "url": "https://s3cret"},
+            "bad-url": {"url": "ftp://s3cret"},
+            "args": {"command": "s3cret", "args": "s3cret"},
+            "env": {"command": "s3cret", "env": {"K": 1}},
+            "on": {"command": "s3cret", "enabled": "s3cret"},
+            "same-name": {"command": "s3cret"},
+            "same_name": {"command": "s3cret"},
+        }});
+        let project = json!({"mcpServers": {
+            "ghost": {"enabled": false},
+            "auth": {"url": "https://s3cret", "auth": {"provider": "s3cret"}},
+            "same-name": {"enabled": false, "env": {}},
+        }});
+        let all = servers(Some(&user), Some(&project));
+        let refused: Vec<&str> = all
+            .iter()
+            .filter(|server| server.problem.is_some())
+            .map(|server| server.name.as_str())
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                "a b",
+                "list",
+                "none",
+                "sse",
+                "bad-url",
+                "args",
+                "env",
+                "on",
+                "same_name",
+                "ghost",
+                "auth"
+            ]
+        );
+        for server in &all {
+            let problem = server.problem.clone().unwrap_or_default();
+            assert!(!problem.contains("s3cret"), "{problem}");
+        }
+        // An override with more than Pi lets it change is left out: the
+        // user's server stays as it was.
+        let same = all
+            .iter()
+            .find(|server| server.name == "same-name")
+            .unwrap();
+        assert!(same.on);
+    }
+
+    #[test]
+    fn a_servers_tools_carry_its_name() {
+        assert_eq!(tool_prefix("my-docs"), "mcp__my_docs__");
+    }
+
+    #[test]
+    fn a_server_is_turned_off_and_on_in_its_own_file() {
+        let text = "{\n  \"mcpServers\": {\n    \"docs\": {\n      \"command\": \"x\",\n      \"env\": { \"K\": \"v\" }\n    }\n  }\n}\n";
+        let mut file = Doc::parse(text).unwrap();
+        switch(&mut file, "docs", false);
+        assert_eq!(file.value()["mcpServers"]["docs"]["enabled"], json!(false));
+        assert_eq!(
+            file.text(),
+            text.replace("\"v\" }\n", "\"v\" },\n      \"enabled\": false\n")
+        );
+        switch(&mut file, "docs", true);
+        assert_eq!(file.text(), text);
+    }
+
+    #[test]
+    fn a_project_keeps_only_whether_the_users_server_is_on() {
+        let mut file = Doc::new();
+        switch_here(&mut file, "docs", Some(false));
+        assert_eq!(
+            file.value(),
+            &json!({"mcpServers": {"docs": {"enabled": false}}})
+        );
+        switch_here(&mut file, "docs", None);
+        assert!(file.is_empty(), "{}", file.text());
+
+        // What else the project changes of it, and its other servers, stay.
+        let text = r#"{"mcpServers": {"docs": {"exposure": "direct"}, "own": {"command": "x"}}}"#;
+        let mut file = Doc::parse(text).unwrap();
+        switch_here(&mut file, "docs", Some(false));
+        switch_here(&mut file, "docs", None);
+        assert_eq!(file.text(), text);
+    }
+}

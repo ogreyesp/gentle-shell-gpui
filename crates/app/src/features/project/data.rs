@@ -2,40 +2,57 @@
 //! writes the changes of its switches. Everything here blocks: call it off the
 //! UI thread.
 
+// The screen that calls it is being built apart.
+#![allow(dead_code)]
+
+mod folders;
+mod listing;
+mod place;
+mod sessions;
+#[cfg(test)]
+mod tests;
+mod trusting;
+mod write;
+
 use std::collections::HashMap;
 use std::path::Path;
 
-use gentle_core::project_inventory::{Change, Context, Inventory, Scope, Uses};
+use gentle_core::project_inventory::{Change, Context, Inventory, Scope, Uses, changes};
 use pi_rpc::Homes;
 
+use place::Place;
+
+/// Whether what is written in a folder will be read by its agents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trust {
+    Given,
+    /// Someone has to say so first. What the folder already keeps that Pi
+    /// would then load: by its path in the folder, or whole when it is above.
+    Asks(Vec<String>),
+}
+
 /// What `folder` gives its agents. What can't be read says so in its item.
+/// The skills come in Pi's order, which [`with_changes`] counts on.
 pub fn inventory(folder: &Path, homes: &Homes) -> Inventory {
-    let _ = homes;
-    Inventory {
-        folder: folder.to_path_buf(),
-        ..Inventory::default()
-    }
+    listing::inventory(&Place::here(folder, homes), folder)
 }
 
 /// What the conversations saved for `folder` show of the inventory's items, by
 /// their ids; one that isn't there was not seen.
 pub fn uses(inventory: &Inventory, homes: &Homes) -> HashMap<String, Uses> {
-    let _ = (inventory, homes);
-    HashMap::new()
+    sessions::uses(&Place::here(&inventory.folder, homes), inventory)
 }
 
 /// The context of the conversation saved at `session`: `used` and `window` as
 /// its agent told them last. None when its file says nothing.
 pub fn context(session: &Path, used: usize, window: usize) -> Option<Context> {
-    let _ = (session, used, window);
-    None
+    sessions::context(session, used, window)
 }
 
 /// The inventory with `changes` made, as the list shows it before they are
 /// applied.
 pub fn with_changes(inventory: &Inventory, changes: &[Change]) -> Inventory {
-    let _ = changes;
-    inventory.clone()
+    changes::with_changes(inventory, changes)
 }
 
 /// Write `changes` for this folder or for every project: only what changed, in
@@ -46,6 +63,18 @@ pub fn apply(
     scope: Scope,
     homes: &Homes,
 ) -> Result<(), String> {
-    let _ = (inventory, changes, scope, homes);
-    Ok(())
+    write::apply(&Place::here(&inventory.folder, homes), changes, scope)
+}
+
+/// What Pi will decide for `folder` once a change is written there. An agent
+/// of this app can't be asked: without a saved yes, nor `always` in the user's
+/// settings, Pi leaves out what the folder keeps.
+pub fn trust(folder: &Path, homes: &Homes) -> Trust {
+    trusting::trust(&Place::here(folder, homes))
+}
+
+/// Save that `folder` is trusted, as Pi's `/trust` does. Only on the user's
+/// word.
+pub fn give_trust(folder: &Path, homes: &Homes) -> Result<(), String> {
+    trusting::give(&Place::here(folder, homes))
 }

@@ -7,6 +7,20 @@
 
 use std::path::PathBuf;
 
+pub mod changes;
+pub mod conversation;
+pub mod json_edit;
+pub mod mcp;
+pub mod patterns;
+pub mod skills;
+pub mod sources;
+pub mod trust;
+
+/// The tokens `chars` characters are taken for.
+pub fn tokens(chars: usize) -> usize {
+    (chars + 2) / 4
+}
+
 /// The kinds of the list, in the order of its filters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {

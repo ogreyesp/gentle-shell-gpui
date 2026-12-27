@@ -743,8 +743,11 @@ App paths: `dirs::data_dir()/gentle-shell-gpui/` (on macOS, `~/Library/Applicati
 | `~/.gentle-ai/shell-installs.json` (`gentle-ai.shell-installs/v1`, Unix registry of managed Gentle Shell targets; capped at 1 MiB) | gentle-ai | R | `pi-rpc/launch.rs` (`unix_registered_managed_targets`) |
 | `<root>/installation.json` (`gentle-shell-user-install/v1`, Unix managed install manifest: `Schema`, `Destination`, `Mode`, `Prefix`, `Agent`; capped at 4096 B) | gentle-ai | R | `pi-rpc/launch.rs` (`parse_unix_manifest`) |
 | `<agent>/auth.json` | Pi | R (Pi writes it via `login-helper.mjs`; Configuration's Sign-ins and provider check use `get_auth_status` when the active tab's Shell advertises it) | `usage/credentials.rs`, `settings/snapshot.rs`, `setup/extras.rs` |
-| `<agent>/settings.json` | Pi | R/W | `themes.rs` (`theme`), `sessions/discovery.rs` (`sessionDir`), `profiles/files.rs` (orchestrator), `setup/gentle.rs` (`packages`) |
-| `<agent>/models.json`, `<agent>/mcp.json` | Pi | R (`mcp.json` changes only through `gentle-shell mcp add`, so Pi writes it) | `settings/snapshot.rs`, `setup/extras.rs`, `setup/maestro.rs` |
+| `<agent>/settings.json` | Pi | R/W | `themes.rs` (`theme`), `sessions/discovery.rs` (`sessionDir`), `profiles/files.rs` (orchestrator), `setup/gentle.rs` (`packages`), `project/data/` (only the entries of the skill that is switched, see [The project's inventory](#the-projects-inventory-featuresprojectdatars)) |
+| `<agent>/models.json` | Pi | R | `settings/snapshot.rs`, `setup/extras.rs`, `setup/maestro.rs` |
+| `<agent>/mcp.json` | Pi | R/W (a server is added or removed only through `gentle-shell mcp add` and `mcp remove`, so Pi writes it; the app itself changes only `enabled` of a server that is there) | `settings/snapshot.rs`, `setup/extras.rs`, `setup/maestro.rs`, `project/data/` |
+| `<folder>/.pi/settings.json`, `<folder>/.pi/mcp.json` | Pi, shared with the project's git | R/W (only what a project says of a skill or a server: its entries in `skills` or in a package's `skills`, and `enabled`; nothing else of a server is ever copied there) | `project/data/` |
+| `<agent>/trust.json` | Pi | R/W (only `true` for the open folder, and only when the user says on the project's screen that it is trusted) | `project/data/trusting.rs` |
 | `<agent>/subagents.json`, `<cwd>/.pi/subagents.json` | Gentle AI | R/W (over RPC, read as the `subagents` store; written only by Make default) | `profiles/env.rs`, `profiles/apply.rs` |
 | `<agent>/gentle-ai/managed-assets.json` | Gentle AI installer | R/W (over RPC, read as the `managed_assets` store; written only by Make default) | `profiles/apply.rs` |
 | `<agent>/claude-bridge.json` | Claude bridge | R/W | `settings/claude.rs` |
@@ -759,10 +762,20 @@ App paths: `dirs::data_dir()/gentle-shell-gpui/` (on macOS, `~/Library/Applicati
 | `<config>/persona.json`, `<cwd>/.pi/gentle-ai/persona.json` | Gentle AI | R (Configuration reads the `persona` store when the active tab's Shell serves it; the files are the fallback) | `settings/snapshot.rs` |
 | `<cwd>/.pi/gentle-ai/profile.json`, `<git common>/gentle-ai/profile-pin.json` | Gentle AI | R/W (over RPC: the `pins` store, clone layer written by name; Make default's repo-scoped pin still writes the file) | `profiles/pins.rs` |
 | `<git common>/gentle-ai/candidate-views/<id>` (worktrees Gentle Shell's review makes read-only and removes itself) | Gentle Shell | Neither: Branches leaves them out of Worktrees, so nothing opens or removes one | `gentle_core::git::refs::other_worktrees` |
-| `*.jsonl` sessions | Pi | R | `sessions/`, `usage/stats.rs` |
+| `*.jsonl` sessions | Pi | R | `sessions/`, `usage/stats.rs`, `project/data/sessions.rs` |
 | `~/.cache/gentle-stream/FluidR3_GM.sf2` | gentle-stream (`setup-samples`) | R (exists?) | `setup/music.rs` |
 
 `<agent>` and `<config>` are `pi_rpc::resolve_homes()`. When writing a Gentle Shell file, its exact schema is respected (e.g. `permission-mode.json` rejects extra keys) and it is written atomically (temp file + `rename`), as `shared/gentle_state.rs` and `profiles/files.rs` do.
+
+## The project's inventory (`features/project/data.rs`)
+
+What a folder gives its agents, read as Pi reads it (its `package-manager.js`, `resource-loader.js`, `skills.js`, `extensions/mcp/config.js` and `trust-manager.js`); the rules are `gentle_core::project_inventory`.
+
+- **Skills, in Pi's order** (the first of a name is loaded): Gentle Shell's own, which its launcher gives with `-e <gentle-pi>` and no setting reaches, so they have no switch; the project's (`skills` of `.pi/settings.json`, `.pi/skills`, `.agents/skills` up to the repository); the user's (`skills` of `settings.json`, `<agent>/skills`, `~/.agents/skills`); the packages'.
+- **What the app writes, and nothing else.** A skill, for every project: a `-path` or `+path` in `skills` of the user's `settings.json`, or in `skills` of its package's entry. Only here: the skill's path and its `-path` (Pi doesn't apply a `-` alone to a file of the user's) in `.pi/settings.json`, or its package with `autoload: false`. A server: `enabled` in the user's `mcp.json`, or `{"enabled": false}` for it in `.pi/mcp.json`, never its command, arguments or environment. Turning it on again takes the entry out, with no empty key, entry or project file left.
+- **How.** Only those bytes change (`json_edit`). A file is read again right before writing and refused when it changed or isn't JSON; it goes through a temporary file beside it and a rename, with its permissions and its link; `settings.json` and `trust.json` under Pi's own lock (`<file>.lock`). When a later file can't be written the earlier ones go back. No message carries a value of these files.
+- **Trust.** Agents of the app run without a terminal, where Pi can't ask: a folder with no saved decision is trusted only while it keeps nothing Pi protects, so the first change written there would turn that off. Nothing is written in a folder until `trust` is `Given`. `give_trust` saves it as Pi's `/trust` does, for that folder only and only on the user's word.
+- **Figures.** Four characters are a token. Tools and Gentle Shell's instructions are measured in the system messages of the folder's newest conversation (another folder's, said as an estimate, while there is none); skills and instruction files are the text Pi would write now.
 
 ## Other integrations
 
