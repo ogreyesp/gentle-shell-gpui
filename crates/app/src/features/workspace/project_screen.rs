@@ -95,6 +95,34 @@ impl Workspace {
         }
     }
 
+    /// The screen of the workspace at `index`. One already open shows where it
+    /// is; a new one opens in that workspace.
+    pub(super) fn open_space_project(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.spaces.get(index).map(|space| space.root.clone()) else {
+            return;
+        };
+        if !self.has_project(&root, cx) {
+            self.switch_workspace(index, window, cx);
+        }
+        self.open_project(root, window, cx);
+    }
+
+    /// Whether a project's screen is in the tab on screen.
+    pub(super) fn shows_project(&self) -> bool {
+        let tab = self.tab().filter(|_| self.home.is_none());
+        tab.is_some_and(|tab| {
+            tab.leaves().into_iter().any(|id| {
+                let pane = self.panes.get(&id);
+                pane.is_some_and(|pane| pane.item.kind == PaneKind::Project)
+            })
+        })
+    }
+
     /// The pane that has the screen of `folder`.
     fn project_pane(&self, folder: &Path, cx: &App) -> Option<PaneId> {
         let mut panes = self.panes.iter();
@@ -135,6 +163,13 @@ impl Workspace {
         match event {
             ProjectEvent::ToWindow => self.project_to_window(view, window, cx),
             ProjectEvent::ToPane => self.project_to_pane(view, window, cx),
+            ProjectEvent::Open(path) => {
+                // From a window of its own, the file shows in this one.
+                if view.read(cx).place() == Place::Window {
+                    window.activate_window();
+                }
+                self.open_file(path.clone(), window, cx);
+            }
             ProjectEvent::Conversations => self.tell_conversations(view, cx),
             ProjectEvent::NotApplied => {
                 // Shown, it says so itself.

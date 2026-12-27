@@ -12,9 +12,10 @@ use gentle_core::project_inventory::{Change, Context as Usage, Inventory, Scope,
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
-use super::data::{self, Trust};
+use super::data::{self, Details, Trust};
 use crate::shared::{language, ui};
 
+mod details;
 mod list;
 mod reasons;
 mod render;
@@ -29,7 +30,7 @@ pub(super) use reasons::{problem, refusal};
 pub(super) const STALE: Duration = Duration::from_secs(5 * 60);
 
 /// What the screen asks of the workspace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectEvent {
     /// Move it to a window of its own.
     ToWindow,
@@ -41,6 +42,8 @@ pub enum ProjectEvent {
     NotApplied,
     /// It shows the open conversations: tell which there are now.
     Conversations,
+    /// Show this file as the app shows any other.
+    Open(PathBuf),
 }
 
 /// Where it is drawn: one place at a time.
@@ -70,6 +73,7 @@ enum Subject {
 type Asked<R> = Arc<dyn Fn(&Path) -> R + Send + Sync>;
 type Count = dyn Fn(&Inventory) -> HashMap<String, Uses> + Send + Sync;
 type Measure = dyn Fn(&Path, usize, usize) -> Option<Usage> + Send + Sync;
+type Look = dyn Fn(&Inventory, &str) -> Details + Send + Sync;
 type Preview = dyn Fn(&Inventory, &[Change]) -> Inventory + Send + Sync;
 type Write = dyn Fn(&Inventory, &[Change], Scope) -> Result<(), Refusal> + Send + Sync;
 
@@ -81,6 +85,7 @@ pub(crate) struct Files {
     pub inventory: Asked<Option<Inventory>>,
     pub uses: Arc<Count>,
     pub context: Arc<Measure>,
+    pub details: Arc<Look>,
     pub with_changes: Arc<Preview>,
     pub apply: Arc<Write>,
     pub trust: Asked<Trust>,
@@ -101,6 +106,7 @@ impl Default for Files {
             }),
             uses: Arc::new(|inventory| data::uses(inventory, &homes())),
             context: Arc::new(data::context),
+            details: Arc::new(|inventory, id| data::details(inventory, id, &homes())),
             with_changes: Arc::new(data::with_changes),
             apply: Arc::new(|inventory, changes, scope| {
                 data::apply(inventory, changes, scope, &homes())
@@ -129,6 +135,14 @@ struct Read {
     context: Option<Usage>,
 }
 
+/// A search field, made in the window it is drawn in: it hears the keyboard
+/// only there.
+struct Field {
+    window: WindowId,
+    input: Entity<InputState>,
+    _typed: Subscription,
+}
+
 pub struct ProjectView {
     folder: PathBuf,
     files: Files,
@@ -155,9 +169,7 @@ pub struct ProjectView {
     failed: Option<Refusal>,
     filter: Filter,
     query: String,
-    /// The search field, made in the window it is drawn in: it hears the
-    /// keyboard only there.
-    search: Option<(WindowId, Entity<InputState>, Subscription)>,
+    search: Option<Field>,
     subject: Subject,
     /// Last used first.
     conversations: Vec<Conversation>,
@@ -167,6 +179,11 @@ pub struct ProjectView {
     scroll: ScrollHandle,
     /// Each row's, to know which has the keyboard.
     rows: HashMap<String, FocusHandle>,
+    /// Each name's, where the keyboard goes back from the panel.
+    names: HashMap<String, FocusHandle>,
+    /// The item whose panel is open.
+    details: Option<details::Open>,
+    details_focus: FocusHandle,
     /// The row last scrolled to for the keyboard.
     followed: Option<String>,
     /// The row to scroll to once it is laid out.
@@ -210,6 +227,9 @@ impl ProjectView {
             context: None,
             scroll: ScrollHandle::new(),
             rows: HashMap::new(),
+            names: HashMap::new(),
+            details: None,
+            details_focus: cx.focus_handle(),
             followed: None,
             bring: None,
             _read: Task::ready(()),
@@ -322,6 +342,7 @@ impl ProjectView {
             self.shown = Some(inventory.clone());
             self.read = Some(inventory);
             self.count(cx);
+            self.read_details(cx);
         }
         cx.notify();
     }
@@ -550,28 +571,42 @@ impl ProjectView {
         });
     }
 
-    /// The search field of this window, with what was typed in the last one.
-    fn search_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
-        let here = window.window_handle().window_id();
-        if let Some((window, field, _)) = &self.search
-            && *window == here
-        {
-            return field.clone();
-        }
-        let (hint, query) = (language::text(cx, "project.search"), self.query.clone());
-        let field = cx.new(|cx| {
+    /// A search field for this window, with what was typed in the last one.
+    fn new_field(
+        hint: &'static str,
+        query: &str,
+        typed: impl Fn(&mut Self, String) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Field {
+        let (hint, query) = (language::text(cx, hint), query.to_string());
+        let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(hint)
                 .default_value(query)
         });
-        let typed = cx.subscribe(&field, |this, field, event: &InputEvent, cx| {
+        let heard = cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.query = field.read(cx).value().to_string();
+                typed(this, input.read(cx).value().to_string());
                 cx.notify();
             }
         });
-        self.search = Some((here, field.clone(), typed));
-        field
+        Field {
+            window: window.window_handle().window_id(),
+            input,
+            _typed: heard,
+        }
+    }
+
+    /// The list's search field.
+    fn search_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let here = window.window_handle().window_id();
+        let known = self.search.take().filter(|field| field.window == here);
+        let field = known.unwrap_or_else(|| {
+            let typed = |this: &mut Self, query| this.query = query;
+            Self::new_field("project.search", &self.query, typed, window, cx)
+        });
+        self.search.insert(field).input.clone()
     }
 }
 
@@ -591,5 +626,15 @@ impl ProjectView {
     /// The panes of the conversations it knows, in their order.
     pub(crate) fn open_conversations(&self) -> Vec<usize> {
         self.conversations.iter().map(|open| open.id).collect()
+    }
+
+    /// The list's.
+    pub(super) fn list_scroll(&self) -> ScrollHandle {
+        self.scroll.clone()
+    }
+
+    /// The Markdown in the panel.
+    pub(super) fn details_text(&self) -> Option<String> {
+        self.details.as_ref()?.markdown().map(str::to_string)
     }
 }

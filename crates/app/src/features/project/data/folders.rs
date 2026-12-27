@@ -271,6 +271,18 @@ pub(super) fn extensions(folder: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The name a person knows an extension by: its file's, or its folder's.
+pub(super) fn extension_name(path: &Path) -> String {
+    let stem = |path: &Path| {
+        let stem = path.file_stem().unwrap_or_default();
+        stem.to_string_lossy().into_owned()
+    };
+    match stem(path) {
+        name if name == "index" => path.parent().map(stem).unwrap_or(name),
+        name => name,
+    }
+}
+
 fn extension_entries(folder: &Path) -> Option<Vec<PathBuf>> {
     let declared: Vec<PathBuf> = texts(&manifest(folder)["pi"]["extensions"])
         .unwrap_or_default()

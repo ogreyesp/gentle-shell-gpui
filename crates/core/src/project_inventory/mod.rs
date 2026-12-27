@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 pub mod changes;
+pub mod config;
 pub mod conversation;
 pub mod json_edit;
 pub mod mcp;
@@ -40,8 +41,10 @@ pub enum Origin {
     Project,
     /// A package of the user's or the project's, by its name.
     Package(String),
-    /// Gentle Shell's own, or this app's.
+    /// Gentle Shell's own.
     GentleShell,
+    /// This app's.
+    App,
 }
 
 /// Whether it is loaded now.
@@ -78,6 +81,8 @@ pub struct Item {
     pub origin: Origin,
     /// Its file or folder, when it has one.
     pub path: Option<PathBuf>,
+    /// The settings file that names it, for a package or an extension.
+    pub settings: Option<PathBuf>,
     /// Tokens it takes in every conversation; none while it is off or
     /// shadowed (`would_take` says what it would).
     pub always: usize,

@@ -67,6 +67,17 @@ static STARTED: LazyLock<regex::Regex> = LazyLock::new(|| {
         .expect("a valid expression")
 });
 
+/// The system message of an entry, and whether the prompt starts again with it
+/// (a compaction) instead of changing the one there was.
+fn system(entry: &Value) -> Option<(bool, &Value)> {
+    let (again, message) = match entry["type"].as_str()? {
+        "compaction" => (true, &entry["systemMessage"]),
+        "message" if entry["message"]["role"] == "system" => (false, &entry["message"]),
+        _ => return None,
+    };
+    message.is_object().then_some((again, message))
+}
+
 impl Scan {
     /// Take the next line of the file. One with nothing to say isn't parsed.
     pub fn line(&mut self, line: &[u8]) {
@@ -76,17 +87,16 @@ impl Scan {
         let Ok(entry) = serde_json::from_slice::<Value>(line) else {
             return;
         };
+        if let Some((again, message)) = system(&entry) {
+            if again {
+                self.prompt = None;
+            }
+            self.prompt.get_or_insert_default().take(message);
+            return;
+        }
         match entry["type"].as_str() {
             Some("session") if self.cwd.is_empty() => {
                 self.cwd = entry["cwd"].as_str().unwrap_or_default().to_string();
-            }
-            Some("compaction") if entry["systemMessage"].is_object() => {
-                let mut prompt = Prompt::default();
-                prompt.take(&entry["systemMessage"]);
-                self.prompt = Some(prompt);
-            }
-            Some("message") if entry["message"]["role"] == "system" => {
-                self.prompt.get_or_insert_default().take(&entry["message"])
             }
             Some("message") => self.uses(&entry),
             _ => {}
@@ -235,6 +245,122 @@ pub fn parts_of(prompt: &Prompt, used: usize) -> Vec<Part> {
     parts
 }
 
+/// The text of the prompt an agent was given: what its session file keeps,
+/// without its tools, its list of skills and its instruction files, which the
+/// screen shows on their own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Told {
+    loose: Vec<String>,
+    sections: Vec<(String, String)>,
+    /// Its tools, with what each says it does.
+    pub tools: Vec<Tool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+}
+
+impl Told {
+    /// Take the next line of the file.
+    pub fn line(&mut self, line: &[u8]) {
+        if !TELLS.is_match(line) {
+            return;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        let Some((again, message)) = system(&entry) else {
+            return;
+        };
+        if again {
+            *self = Self::default();
+        }
+        texts(&message["content"], &mut self.loose);
+        for gone in message["toolsRemoved"].as_array().into_iter().flatten() {
+            let name = gone["name"].as_str().or(gone.as_str());
+            self.tools.retain(|tool| Some(tool.name.as_str()) != name);
+        }
+        for added in message["toolsAdded"].as_array().into_iter().flatten() {
+            let text = |key: &str| added[key].as_str().unwrap_or_default().to_string();
+            let tool = Tool {
+                name: text("name"),
+                description: text("description"),
+            };
+            match self.tools.iter_mut().find(|known| known.name == tool.name) {
+                Some(known) => *known = tool,
+                None => self.tools.push(tool),
+            }
+        }
+        for (name, text) in message["sections"].as_object().into_iter().flatten() {
+            let known = self.sections.iter().position(|(known, _)| known == name);
+            match (text.as_str(), known) {
+                (Some(text), Some(at)) => self.sections[at].1 = text.into(),
+                (Some(text), None) => self.sections.push((name.clone(), text.into())),
+                (None, Some(at)) => {
+                    self.sections.remove(at);
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    /// It as Markdown that shows every character it had. None when the file
+    /// had no prompt.
+    pub fn markdown(&self) -> Option<String> {
+        let shown = |name: &str| !matches!(name, "skills" | "project_context");
+        let sections = self.sections.iter().filter(|(name, _)| shown(name));
+        let texts: Vec<String> = self
+            .loose
+            .iter()
+            .chain(sections.map(|(_, text)| text))
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+            .map(with_tags)
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+}
+
+/// The texts of a message's content, those with something.
+fn texts(content: &Value, found: &mut Vec<String>) {
+    match content {
+        Value::String(text) if !text.is_empty() => found.push(text.clone()),
+        Value::Array(blocks) => blocks.iter().for_each(|block| texts(&block["text"], found)),
+        _ => {}
+    }
+}
+
+/// Markdown whose tags are read as text, not taken for HTML and left out:
+/// those out of code get a `\`.
+fn with_tags(text: &str) -> String {
+    let mut fence: Option<&str> = None;
+    let lines = text.split('\n').map(|line| {
+        let start = line.trim_start();
+        let mark = ["```", "~~~"]
+            .into_iter()
+            .find(|mark| start.starts_with(mark));
+        if fence.is_some() || mark.is_some() {
+            fence = match (fence, mark) {
+                (None, mark) => mark,
+                (open, mark) if open == mark => None,
+                (open, _) => open,
+            };
+            return line.to_string();
+        }
+        let pieces = line.split('`').enumerate().map(|(at, piece)| {
+            if at % 2 == 0 {
+                piece.replace('<', "\\<")
+            } else {
+                piece.to_string()
+            }
+        });
+        pieces.collect::<Vec<_>>().join("`")
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +428,59 @@ mod tests {
             parts_of(&prompt, 10).last(),
             Some(&part(PartKind::Conversation, 0))
         );
+    }
+
+    #[test]
+    fn what_an_agent_was_told_is_its_last_prompt() {
+        let told = |lines: &[Value]| {
+            let mut told = Told::default();
+            for line in lines {
+                told.line(line.to_string().as_bytes());
+            }
+            told.markdown()
+        };
+        assert_eq!(told(&[json!({"type": "session", "cwd": "/w"})]), None);
+        let first = system(json!({"content": "Loose.", "sections": {
+            "preamble": "You are Pi.", "rules": "<rules>\n- Be kind to `<b>` & <i>\n</rules>",
+            "skills": "<skills>no</skills>", "project_context": "not this", "cwd": "old",
+        }, "toolsAdded": [tool("secret_tool", 100)]}));
+        let second = system(json!({"content": "", "sections": {"cwd": "/w", "preamble": null}}));
+        assert_eq!(
+            told(&[first.clone(), second]).unwrap(),
+            "Loose.\n\n\\<rules>\n- Be kind to `<b>` & \\<i>\n\\</rules>\n\n/w"
+        );
+        // What is in a fence is code already.
+        let fenced = "```html\n<p>a</p>\n```\n<p>";
+        assert_eq!(
+            told(&[
+                first,
+                json!({"type": "compaction", "systemMessage": {
+                    "role": "system", "content": "", "sections": {"docs": fenced}}}),
+            ])
+            .unwrap(),
+            "```html\n<p>a</p>\n```\n\\<p>"
+        );
+    }
+
+    #[test]
+    fn the_tools_an_agent_was_told_of_say_what_they_do() {
+        let tool = |name: &str, does: &str| json!({"name": name, "description": does});
+        let mut told = Told::default();
+        for line in [
+            system(json!({"content": "", "toolsAdded": [
+                tool("read", "Reads"), tool("old", "Old"), json!({"name": "bare"})]})),
+            system(
+                json!({"content": "", "toolsAdded": [tool("read", "Reads well")],
+                "toolsRemoved": [{"name": "old"}]}),
+            ),
+        ] {
+            told.line(line.to_string().as_bytes());
+        }
+        let tools = told.tools.iter();
+        let tools: Vec<_> = tools
+            .map(|tool| (tool.name.as_str(), tool.description.as_str()))
+            .collect();
+        assert_eq!(tools, [("read", "Reads well"), ("bare", "")]);
     }
 
     #[test]

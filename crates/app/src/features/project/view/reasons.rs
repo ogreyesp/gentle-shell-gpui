@@ -6,7 +6,7 @@ use gpui_kit::App;
 
 use crate::shared::language;
 
-fn cause_key(cause: Cause) -> &'static str {
+pub(super) fn cause_key(cause: Cause) -> &'static str {
     match cause {
         Cause::Denied => "project.cause.denied",
         Cause::Full => "project.cause.full",

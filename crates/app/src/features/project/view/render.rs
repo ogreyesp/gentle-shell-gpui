@@ -25,9 +25,12 @@ const NO_ORIGIN: f32 = 800.;
 /// Under this one a choice of two is a menu.
 const TINY: f32 = 300.;
 
+/// The hover group of a row.
+const ROW: &str = "project-row";
+
 /// The columns' widths, px at 100 %; the name has the rest.
 const KIND: f32 = 92.;
-const ORIGIN: f32 = 130.;
+const ORIGIN: f32 = 148.;
 const ALWAYS: f32 = 76.;
 const ALWAYS_NARROW: f32 = 64.;
 const ON_USE: f32 = 84.;
@@ -44,6 +47,15 @@ struct Fit {
 }
 
 impl Fit {
+    /// For `width`, px at 100 %.
+    fn of(width: f32) -> Self {
+        Self {
+            tiny: width < TINY,
+            narrow: width < NARROW,
+            origin: width >= NO_ORIGIN,
+        }
+    }
+
     /// The width of "Always".
     fn always(self) -> f32 {
         if self.narrow { ALWAYS_NARROW } else { ALWAYS }
@@ -51,7 +63,7 @@ impl Fit {
 }
 
 /// The key of a kind, in the list and its accessible names.
-fn kind_key(kind: Kind) -> &'static str {
+pub(super) fn kind_key(kind: Kind) -> &'static str {
     match kind {
         Kind::Skill => "project.kind.skill",
         Kind::Mcp => "project.kind.mcp",
@@ -73,7 +85,7 @@ fn filter_key(filter: Filter) -> &'static str {
 
 /// What its row says: Gentle Shell brings instructions and a package, both by
 /// that name.
-fn named(item: &Item, cx: &App) -> String {
+pub(super) fn named(item: &Item, cx: &App) -> String {
     match (item.kind, &item.origin) {
         (Kind::Instructions, Origin::GentleShell) => {
             language::text(cx, "project.part.gentle_shell")
@@ -102,11 +114,11 @@ const PARTS: [PartKind; 5] = [
     PartKind::Instructions,
 ];
 
-fn origin(item: &Item, cx: &App) -> String {
+pub(super) fn origin(item: &Item, cx: &App) -> String {
     let key = match (&item.origin, item.kind) {
         (Origin::Package(name), _) => return name.clone(),
         (Origin::Project, _) => "project.origin.project",
-        (Origin::GentleShell, Kind::Package) => "project.origin.built_in",
+        (Origin::App, _) => "project.origin.app",
         (Origin::GentleShell, _) => "project.origin.gentle_shell",
         (Origin::User, Kind::Package) => "project.origin.user.package",
         (Origin::User, _) => "project.origin.user",
@@ -114,30 +126,38 @@ fn origin(item: &Item, cx: &App) -> String {
     language::text(cx, key)
 }
 
-/// The states of a row, each as a word.
-fn states(item: &Item, cx: &App) -> Vec<(String, Hsla)> {
-    let state = match (&item.state, item.kind) {
-        (State::Off, Kind::Skill) => Some(("project.state.off.skill", ui::muted())),
-        (State::Off, _) => Some(("project.state.off", ui::muted())),
-        (State::Connected, _) => Some(("project.state.connected", ui::success())),
-        (State::Shadowed(_), _) => Some(("project.state.shadowed", ui::warning())),
-        (State::Failed(_), _) => Some(("project.state.failed", ui::danger())),
-        (State::On, Kind::Mcp) => Some(("project.state.on", ui::muted())),
-        (State::On, _) => None,
+/// The state of a row, as a word; none for one that is just on.
+pub(super) fn state(item: &Item, cx: &App) -> Option<(String, Hsla)> {
+    let (key, color) = match (&item.state, item.kind) {
+        (State::Off, Kind::Skill) => ("project.state.off.skill", ui::muted()),
+        (State::Off, _) => ("project.state.off", ui::muted()),
+        (State::Connected, _) => ("project.state.connected", ui::success()),
+        (State::Shadowed(_), _) => ("project.state.shadowed", ui::warning()),
+        (State::Failed(_), _) => ("project.state.failed", ui::danger()),
+        (State::On, Kind::Mcp) => ("project.state.on", ui::muted()),
+        (State::On, _) => return None,
     };
-    let twin = item
-        .twin
-        .is_some()
-        .then_some(("project.state.repeated", ui::warning()));
-    [twin, state]
-        .into_iter()
-        .flatten()
-        .map(|(key, color)| (language::text(cx, key), color))
-        .collect()
+    Some((language::text(cx, key), color))
+}
+
+/// The chips of a row: a word each.
+fn states(item: &Item, cx: &App) -> Vec<(String, Hsla)> {
+    let twin = || (language::text(cx, "project.state.repeated"), ui::warning());
+    let twin = item.twin.is_some().then(twin);
+    twin.into_iter().chain(state(item, cx)).collect()
+}
+
+/// Why a row has no switch.
+pub(super) fn fixed_key(fixed: Fixed) -> &'static str {
+    match fixed {
+        Fixed::BuiltIn => "project.fixed.built_in",
+        Fixed::Kind => "project.fixed.kind",
+        Fixed::Untrusted => "project.fixed.untrusted",
+    }
 }
 
 /// Why a row isn't doing what its switch says.
-fn why(item: &Item, cx: &App) -> Option<String> {
+pub(super) fn why(item: &Item, cx: &App) -> Option<String> {
     match &item.state {
         State::Failed(why) => Some(reasons::problem(why, cx)),
         State::Shadowed(by) => {
@@ -148,7 +168,7 @@ fn why(item: &Item, cx: &App) -> Option<String> {
 }
 
 /// A path as it is shown, from `~`.
-fn short(path: &Path) -> String {
+pub(super) fn short(path: &Path) -> String {
     let (folder, name) = ui::split_path(path);
     format!("{folder}{name}")
 }
@@ -187,7 +207,7 @@ fn number(width: f32) -> Div {
 }
 
 impl ProjectView {
-    fn tokens(&self, n: usize, cx: &App) -> String {
+    pub(super) fn tokens(&self, n: usize, cx: &App) -> String {
         tokens(n, &language::text(cx, "project.decimal"))
     }
 
@@ -198,11 +218,9 @@ impl ProjectView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let width = f32::from(width) / f32::from(window.rem_size()) * 16.;
-        let fit = Fit {
-            tiny: width < TINY,
-            narrow: width < NARROW,
-            origin: width >= NO_ORIGIN,
-        };
+        let fit = Fit::of(width);
+        let beside = details::beside(width).filter(|_| self.details.is_some());
+        let over = self.details.is_some() && beside.is_none();
         let body = if self.gone {
             self.render_gone(cx).into_any_element()
         } else if self.read.is_none() {
@@ -217,7 +235,19 @@ impl ProjectView {
                 .child(language::text(cx, "project.loading"))
                 .into_any_element()
         } else {
-            self.render_body(fit, window, cx).into_any_element()
+            // Over the list, the list isn't drawn: it keeps what it had.
+            let list = (!over).then(|| {
+                let fit = Fit::of(width - beside.unwrap_or(0.));
+                self.render_body(fit, window, cx)
+            });
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .children(list)
+                .children(self.render_details(beside, window, cx))
+                .into_any_element()
         };
         v_flex()
             .size_full()
@@ -309,7 +339,7 @@ impl ProjectView {
                     .icon(Icon::new(icon))
                     .label(language::text(cx, label))
                     .debug_selector(move || go.into())
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(event))),
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
             ))
     }
 
@@ -365,6 +395,8 @@ impl ProjectView {
         div()
             .relative()
             .flex_1()
+            .min_w_0()
+            .h_full()
             .min_h_0()
             .child(
                 v_flex()
@@ -658,19 +690,21 @@ impl ProjectView {
             )
     }
 
+    /// The rows the filter and the search leave.
+    pub(super) fn rows_shown(&self) -> Vec<&Item> {
+        let (Some(read), Some(shown)) = (&self.read, &self.shown) else {
+            return Vec::new();
+        };
+        list::rows(read, shown, self.filter, &self.query)
+    }
+
     fn render_list(
         &mut self,
         fit: Fit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (Some(read), Some(shown)) = (&self.read, &self.shown) else {
-            return div().into_any_element();
-        };
-        let rows: Vec<Item> = list::rows(read, shown, self.filter, &self.query)
-            .into_iter()
-            .cloned()
-            .collect();
+        let rows: Vec<Item> = self.rows_shown().into_iter().cloned().collect();
         if rows.is_empty() {
             let query = self.query.trim();
             let (icon, text) = if query.is_empty() {
@@ -693,6 +727,8 @@ impl ProjectView {
         for row in &rows {
             if !self.rows.contains_key(&row.id) {
                 self.rows.insert(row.id.clone(), cx.focus_handle());
+                self.names
+                    .insert(row.id.clone(), cx.focus_handle().tab_stop(true));
             }
         }
         self.follow_keyboard(&rows, window, cx);
@@ -830,7 +866,11 @@ impl ProjectView {
                 .when(!taken, |d| d.text_color(ui::muted()))
         };
         let row = SharedString::from(format!("project-row-{}", item.id));
-        let tip = item.path.as_deref().map(short);
+        let tip = if details::is_made(item) {
+            Some(details::made(item, cx))
+        } else {
+            item.path.as_deref().map(short)
+        };
         let bring = self.bring.take_if(|id| *id == item.id).is_some();
         let (scroll, view) = (self.scroll.clone(), cx.entity_id());
         h_flex()
@@ -839,6 +879,8 @@ impl ProjectView {
             .role(Role::ListItem)
             .aria_label(said.join(", "))
             .when_some(self.rows.get(&item.id), |d, focus| d.track_focus(focus))
+            .group(ROW)
+            .when(self.shows_details(&item.id), |d| d.bg(ui::raised()))
             .relative()
             .map(|d| if fit.narrow { d.gap_2() } else { d.gap_3() })
             .min_h(rems(38. / 16.))
@@ -876,14 +918,12 @@ impl ProjectView {
                             .min_w_0()
                             .gap_1p5()
                             .child(
-                                div()
+                                h_flex()
                                     .min_w_0()
                                     .max_w_full()
-                                    .truncate()
-                                    .text_size(rems(13. / 16.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .when(taken, |d| d.text_color(ui::faint()).line_through())
-                                    .child(named(item, cx)),
+                                    .gap_0p5()
+                                    .child(self.render_name(item, taken, cx))
+                                    .children(self.render_copy(item, cx)),
                             )
                             .when(fit.narrow, |d| d.flex_wrap().gap_y_1())
                             .children(
@@ -906,9 +946,15 @@ impl ProjectView {
             .when(fit.origin, |d| {
                 d.child(
                     cell(ORIGIN)
+                        .id(SharedString::from(format!("project-origin-{}", item.id)))
                         .text_xs()
                         .text_color(ui::muted())
                         .truncate()
+                        .when_some(details::listed(item, cx), |d, listed| {
+                            d.tooltip(move |window, cx| {
+                                ui::tooltip(listed.clone()).build(window, cx)
+                            })
+                        })
                         .child(origin(item, cx)),
                 )
             })
@@ -922,31 +968,94 @@ impl ProjectView {
                     .w(rems(SWITCH / 16.))
                     .flex_none()
                     .justify_end()
-                    .child(self.render_switch(item, on, cx)),
+                    .child(self.render_switch(
+                        item,
+                        on,
+                        format!("project-switch-{}", item.id).into(),
+                        format!("project-fixed-{}", item.id).into(),
+                        cx,
+                    )),
             )
             .test_support()
             .into_any_element()
     }
 
-    fn render_switch(&self, item: &Item, on: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The name, which opens the item's panel.
+    fn render_name(&self, item: &Item, taken: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = SharedString::from(format!("project-name-{}", item.id));
+        let (selector, of) = (id.clone(), item.id.clone());
+        let name = named(item, cx);
+        ui::tab_stop(
+            div()
+                .id(id)
+                .debug_selector(move || selector.to_string())
+                .role(Role::Button)
+                .aria_label(name.clone())
+                .aria_expanded(self.shows_details(&item.id))
+                .when_some(self.names.get(&item.id), |d, focus| d.track_focus(focus))
+                .min_w_0()
+                .truncate()
+                .rounded_md()
+                .border_1()
+                .border_color(transparent_black())
+                .cursor_pointer()
+                .text_size(rems(13. / 16.))
+                .font_weight(FontWeight::MEDIUM)
+                .when(taken, |d| d.text_color(ui::faint()).line_through())
+                .hover(|d| d.text_color(ui::accent())),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| this.open_details(&of, window, cx)))
+        .child(name)
+        .test_support()
+    }
+
+    /// Copies the path of a row that has one, while it is pointed at or has
+    /// the keyboard. It keeps its room, so nothing moves.
+    fn render_copy(&self, item: &Item, cx: &App) -> Option<impl IntoElement + use<>> {
+        let path = item.path.clone()?;
+        let id = SharedString::from(format!("project-copy-{}", item.id));
+        let selector = id.clone();
+        let label = language::text(cx, "project.copy_path.named");
+        let shown = self.followed.as_ref() == Some(&item.id);
+        Some(
+            div()
+                .flex_none()
+                .when(!shown, |d| {
+                    d.opacity(0.).group_hover(ROW, |d| d.opacity(1.))
+                })
+                .child(ui::tab_stop(
+                    ActionButton::new(id)
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Copy))
+                        .tooltip(label.replace("{name}", &named(item, cx)))
+                        .debug_selector(move || selector.to_string())
+                        .on_click(move |_, window, cx| Self::copy_path(&path, window, cx)),
+                )),
+        )
+    }
+
+    /// Its switch, called `id`, or `fixed` where it has none, with why.
+    pub(super) fn render_switch(
+        &self,
+        item: &Item,
+        on: bool,
+        id: SharedString,
+        fixed_id: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if let Some(fixed) = item.fixed {
-            let why = language::text(
-                cx,
-                match fixed {
-                    Fixed::BuiltIn => "project.fixed.built_in",
-                    Fixed::Kind => "project.fixed.kind",
-                    Fixed::Untrusted => "project.fixed.untrusted",
-                },
-            );
+            let why = language::text(cx, fixed_key(fixed));
+            let selector = fixed_id.clone();
             return div()
-                .id(SharedString::from(format!("project-fixed-{}", item.id)))
+                .id(fixed_id)
+                .debug_selector(move || selector.to_string())
                 .text_xs()
                 .text_color(ui::faint())
                 .tooltip(move |window, cx| ui::tooltip(why.clone()).build(window, cx))
                 .child(language::text(cx, "project.fixed"))
                 .into_any_element();
         }
-        let id = SharedString::from(format!("project-switch-{}", item.id));
         let (selector, item_id) = (id.clone(), item.id.clone());
         div()
             .debug_selector(move || selector.to_string())
@@ -1233,6 +1342,13 @@ impl Render for ProjectView {
             .debug_selector(|| "project".into())
             .key_context("Project")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "escape" && !key.modifiers.modified() && this.details.is_some() {
+                    this.close_details(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .child(container_query(move |size, window, cx| {
                 view.update(cx, |this, cx| {

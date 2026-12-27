@@ -749,6 +749,9 @@ impl Workspace {
         };
         h_flex()
             .id(("layout-shortcut", tool as usize))
+            .when(tool == LayoutTool::Usage, |d| {
+                d.debug_selector(|| "rail-usage".into())
+            })
             .role(Role::Button)
             .aria_label(language::text(cx, tool.label_key()))
             .aria_toggled(selected.into())
@@ -786,6 +789,40 @@ impl Workspace {
                 this.move_shortcut(drag.0, placement, Some(tool), cx);
             }))
             .child(Icon::new(tool.icon()))
+            .test_support()
+            .into_any_element()
+    }
+
+    /// The project's screen in the right rail, beside Usage: always there, as
+    /// the title bar's + isn't with vertical tabs.
+    fn project_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.shows_project();
+        let label = language::text(cx, "workspace.menu.project");
+        h_flex()
+            .id("rail-project")
+            .debug_selector(|| "rail-project".into())
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_toggled(selected.into())
+            .size(rems(34. / 16.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(ui::raised()).text_color(ui::fg()))
+            .when(!selected, |d| {
+                d.text_color(ui::muted())
+                    .hover(|d| d.bg(ui::surface_hover()))
+            })
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(session) = this.agents_overlay_session(cx) {
+                    session.update(cx, |session, cx| session.close_agents_panel(cx));
+                }
+                this.toggle_rail_command(PaletteAction::Project, false, window, cx);
+            }))
+            .child(Icon::new(PaneKind::Project.icon()))
             .test_support()
             .into_any_element()
     }
@@ -891,6 +928,16 @@ impl Workspace {
             .rail_tools(placement, true)
             .map(|tool| self.shortcut_button(tool, placement, cx))
             .collect::<Vec<_>>();
+        let mut tools = Vec::new();
+        let mut project = (placement == ToolPlacement::Right).then(|| self.project_button(cx));
+        for tool in profile.rail_tools(placement, false) {
+            tools.push(self.shortcut_button(tool, placement, cx));
+            if tool == LayoutTool::Usage {
+                tools.extend(project.take());
+            }
+        }
+        // With Usage somewhere else, after the rest.
+        tools.extend(project);
         rail.child(
             // No scrollbar: the kit's thumb (6–8 px plus its inset) is wider
             // than the 4 px beside the 34 px buttons and would cover them.
@@ -902,11 +949,7 @@ impl Workspace {
                 .items_center()
                 .gap_1()
                 .overflow_y_scroll()
-                .children(
-                    profile
-                        .rail_tools(placement, false)
-                        .map(|tool| self.shortcut_button(tool, placement, cx)),
-                ),
+                .children(tools),
         )
         .when(!footer.is_empty(), |rail| {
             rail.child(

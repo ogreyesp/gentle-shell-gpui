@@ -437,10 +437,17 @@ pub(super) fn inventory(place: &Place, folder: &Path) -> Inventory {
         measured_prompt.map_or((0, 0), |prompt| prompt.share(|name| mine(name)))
     };
     let app = |name: &str| APP_TOOLS.contains(&name);
-    items.push(built_in("Gentle Shell GPUI", None, share(&app), 0));
+    items.push(built_in(
+        "Gentle Shell GPUI",
+        Origin::App,
+        None,
+        share(&app),
+        0,
+    ));
     let rest = |name: &str| !app(name) && !name.starts_with("mcp__") && !taken.contains(name);
     items.push(built_in(
         "Gentle Shell",
+        Origin::GentleShell,
         place.shell.clone(),
         share(&rest),
         shell_skills,
@@ -467,6 +474,7 @@ fn item(kind: Kind, id: String, name: &str, origin: Origin, state: State) -> Ite
         name: name.to_string(),
         origin,
         path: None,
+        settings: None,
         always: 0,
         would_take: 0,
         on_use: None,
@@ -497,7 +505,13 @@ fn unread(kind: Kind, name: &str, why: Problem) -> Item {
 }
 
 /// Gentle Shell or this app, with its tools (how many and what they take).
-fn built_in(name: &str, path: Option<PathBuf>, tools: (usize, usize), skills: usize) -> Item {
+fn built_in(
+    name: &str,
+    origin: Origin,
+    path: Option<PathBuf>,
+    tools: (usize, usize),
+    skills: usize,
+) -> Item {
     Item {
         path,
         always: tools.1,
@@ -511,7 +525,7 @@ fn built_in(name: &str, path: Option<PathBuf>, tools: (usize, usize), skills: us
             Kind::Package,
             format!("builtin:{name}"),
             name,
-            Origin::GentleShell,
+            origin,
             State::On,
         )
     }
@@ -702,8 +716,15 @@ fn package_items(
             prompt.share(|name| mine.iter().any(|mine| mine == name))
         });
         taken.extend(mine);
+        // Kept inside Gentle Shell's own package, it came with it. Of the rest
+        // only the file that names them is known, not who wrote it there.
+        let shells = place
+            .shell
+            .as_ref()
+            .is_some_and(|shell| real(&package.root).starts_with(shell));
         items.push(Item {
             path: Some(package.root.clone()),
+            settings: Some(place.file("settings.json", package.project)),
             always: tools.1,
             would_take: tools.1,
             fixed: Some(Fixed::Kind),
@@ -720,7 +741,11 @@ fn package_items(
                         .identity(&place.base(package.project), &place.home)
                 ),
                 &name,
-                origin(package.project),
+                if shells {
+                    Origin::GentleShell
+                } else {
+                    origin(package.project)
+                },
                 state,
             )
         });
@@ -749,21 +774,13 @@ fn extension_items(place: &Place, user: &Value, project: &Value, trusted: bool) 
             if items.iter().any(|item| item.id == id) {
                 continue;
             }
-            let stem = |path: &Path| {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let name = match stem(&path) {
-                name if name == "index" => path.parent().map(stem).unwrap_or(name),
-                name => name,
-            };
+            let name = folders::extension_name(&path);
             let untrusted = is_project && !trusted;
             let target = Target::new(&path, &base);
             let on = !untrusted && patterns::state(rule, &target, Some(&list), &home) == Some(true);
             items.push(Item {
                 path: Some(path),
+                settings: (rule == Rule::Listed).then(|| place.file("settings.json", is_project)),
                 fixed: Some(if untrusted {
                     Fixed::Untrusted
                 } else {
@@ -828,7 +845,9 @@ fn instruction_items(place: &Place, parts: &[Part]) -> (Vec<Item>, usize) {
         .iter()
         .find(|part| part.kind == PartKind::GentleShell)
         .map_or(0, |part| part.tokens);
+    let assets = place.shell.as_ref().map(|shell| shell.join("assets"));
     items.push(Item {
+        path: assets.filter(|assets| assets.is_dir()),
         always: takes,
         would_take: takes,
         fixed: Some(Fixed::BuiltIn),

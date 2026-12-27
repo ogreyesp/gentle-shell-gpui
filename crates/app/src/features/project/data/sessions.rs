@@ -7,7 +7,7 @@ use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gentle_core::project_inventory::conversation::{Prompt, Scan, Used, parts_of};
+use gentle_core::project_inventory::conversation::{Prompt, Scan, Told, Tool, Used, parts_of};
 use gentle_core::project_inventory::{Context, Inventory, Kind, Origin, Uses, mcp, sources};
 use pi_rpc::file_cache::{FileCache, Stamp};
 
@@ -112,6 +112,42 @@ pub(super) fn prompt(place: &Place) -> (Option<Prompt>, bool) {
     );
     let elsewhere = newest_first(all).into_iter().take(ELSEWHERE).find_map(of);
     (elsewhere, false)
+}
+
+/// What the newest conversation of the folder whose prompt `has` it told its
+/// agent.
+fn told(place: &Place, has: impl Fn(&Prompt) -> bool) -> Option<Told> {
+    let path = files(place).into_iter().find(|path| {
+        let scan = scan(path);
+        scan.is_some_and(|scan| scan.prompt.as_ref().is_some_and(&has))
+    })?;
+    let mut told = Told::default();
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path).ok()?);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).ok()? > 0 {
+        told.line(&line);
+        line.clear();
+    }
+    Some(told)
+}
+
+/// The text Gentle Shell gave the agent of the folder's newest conversation
+/// that has it, as Markdown.
+pub(super) fn instructions(place: &Place) -> Option<String> {
+    told(place, |_| true)?.markdown()
+}
+
+/// The tools whose name starts with `prefix`, named without it, as the last
+/// conversation of the folder that had any was told of them.
+pub(super) fn tools(place: &Place, prefix: &str) -> Option<Vec<Tool>> {
+    let has = |prompt: &Prompt| prompt.share(|name| name.starts_with(prefix)).0 > 0;
+    let tools = told(place, has)?.tools.into_iter().filter_map(|tool| {
+        Some(Tool {
+            name: tool.name.strip_prefix(prefix)?.to_string(),
+            description: tool.description,
+        })
+    });
+    Some(tools.collect())
 }
 
 /// The tools `mine` picks in the last conversation of the folder that had any:
