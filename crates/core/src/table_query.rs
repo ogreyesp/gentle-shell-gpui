@@ -43,6 +43,19 @@ pub struct Row {
     pub cells: Vec<Cell>,
 }
 
+impl Filter {
+    /// The column it is about.
+    pub fn column(&self) -> usize {
+        match self {
+            Self::Contains { column, .. }
+            | Self::Numbers { column, .. }
+            | Self::Dates { column, .. }
+            | Self::OneOf { column, .. }
+            | Self::Empty { column } => *column,
+        }
+    }
+}
+
 /// One condition on a column, by its place among [`Meta::columns`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Filter {
@@ -87,6 +100,31 @@ pub struct Query {
     pub sort: Option<Sort>,
 }
 
+impl Query {
+    /// The filter on `column`, when it has one.
+    pub fn filter_of(&self, column: usize) -> Option<&Filter> {
+        let mut filters = self.filters.iter();
+        filters.find(|filter| filter.column() == column)
+    }
+
+    /// Put `filter` in the place of the one its column had, or take it away.
+    pub fn set_filter(&mut self, column: usize, filter: Option<Filter>) {
+        let mut filters = self.filters.iter();
+        let at = filters.position(|filter| filter.column() == column);
+        match (at, filter) {
+            (Some(at), Some(filter)) => self.filters[at] = filter,
+            (Some(at), None) => drop(self.filters.remove(at)),
+            (None, Some(filter)) => self.filters.push(filter),
+            (None, None) => {}
+        }
+    }
+
+    /// Whether it leaves some rows out.
+    pub fn narrows(&self) -> bool {
+        !self.search.is_empty() || !self.filters.is_empty()
+    }
+}
+
 /// What is known of the table once it is read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
@@ -116,6 +154,39 @@ pub enum Why {
     Cells(usize),
     /// This column's value isn't of its kind.
     Kind(String),
+    Other(String),
+}
+
+/// How the reading of a table goes, as the engine tells it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Progress {
+    /// At once, before it is read whole.
+    First {
+        columns: Vec<Column>,
+        rows: Vec<Row>,
+    },
+    /// The per cent, when it is known.
+    Reading(Option<u8>),
+    Ready(Meta),
+    /// Cancelled: what was read stays.
+    Stopped(Meta),
+    Failed(Problem),
+}
+
+/// Why something asked of a table gave nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// The file isn't there.
+    Missing,
+    Unreadable(String),
+    NotUtf8,
+    /// In bytes of disk.
+    NoRoom {
+        needs: u64,
+        free: u64,
+    },
+    /// A newer question of its kind stopped it.
+    Superseded,
     Other(String),
 }
 
@@ -160,4 +231,30 @@ pub enum Measure {
 pub struct Groups {
     pub rows: Vec<(Cell, f64)>,
     pub total: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_column_has_one_filter_which_keeps_its_place_when_it_changes() {
+        let empty = |column| Filter::Empty { column };
+        let mut query = Query::default();
+        assert!(!query.narrows());
+        query.set_filter(3, Some(empty(3)));
+        query.set_filter(1, Some(empty(1)));
+        let text = Filter::Contains {
+            column: 3,
+            text: "a".into(),
+        };
+        query.set_filter(3, Some(text.clone()));
+        assert_eq!(query.filters, [text.clone(), empty(1)]);
+        assert_eq!(query.filter_of(3), Some(&text));
+        assert!(query.narrows());
+        query.set_filter(3, None);
+        query.set_filter(7, None);
+        assert_eq!(query.filters, [empty(1)]);
+        assert_eq!(query.filter_of(3), None);
+    }
 }

@@ -33,6 +33,9 @@ pub mod session;
 pub mod sessions;
 pub mod settings;
 pub mod setup;
+// Until the workspace opens it, nothing outside its tests uses it.
+#[allow(dead_code, unused_imports)]
+pub mod table_viewer;
 pub mod terminal;
 pub mod tower;
 pub mod updates;

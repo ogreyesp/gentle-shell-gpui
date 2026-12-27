@@ -81,6 +81,7 @@ pub mod setup;
 pub mod skill_source;
 pub mod system_open;
 pub mod tab_attention;
+pub mod table_ask;
 pub mod table_query;
 pub mod terminal_drop;
 pub mod text;
