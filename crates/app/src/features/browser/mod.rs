@@ -269,6 +269,26 @@ pub fn reclaim_keyboard(window: &Window) {
     native::reclaim_keyboard(window);
 }
 
+/// After a shortcut that moved the app's focus (⌘T, ⌘1, a pane's), call
+/// `reclaim`: a page that was clicked still has the keyboard, and what now
+/// looks focused would lose the keys the page keeps, Space among them. Typing,
+/// and focus that moves by itself, leave the keyboard with the page.
+fn keyboard_follows_shortcuts(reclaim: impl Fn(&Window) + 'static, cx: &mut App) {
+    let before = Rc::new(std::cell::RefCell::new(None));
+    let focused = before.clone();
+    cx.intercept_keystrokes(move |_, window, cx| {
+        *focused.borrow_mut() = window.focused(cx).map(|focus| focus.downgrade());
+    })
+    .detach();
+    cx.observe_keystrokes(move |event, window, cx| {
+        let now = window.focused(cx).map(|focus| focus.downgrade());
+        if event.action.is_some() && *before.borrow() != now {
+            reclaim(window);
+        }
+    })
+    .detach();
+}
+
 /// The window's own popovers and menus that are open (the bell, the music
 /// player, the instance tray, title-bar menus), by id. Native web views draw
 /// above everything GPUI draws, so they step aside while any is open.
@@ -554,6 +574,7 @@ impl Global for NamedProfiles {}
 /// the app open.
 pub fn init(cx: &mut App) {
     external::init(cx);
+    keyboard_follows_shortcuts(reclaim_keyboard, cx);
     let layout = crate::shared::themes::store_path()
         .and_then(|path| crate::shared::themes::read_key(&path, LAYOUT_KEY))
         .map(|value| CardLayout::from_json(&value))
@@ -1953,6 +1974,55 @@ mod tests {
         BrowserPanel, CONTEXT, CanvasNotice, PUMP_EVERY, PUMP_IDLE, RestoreCard, canvas_notice,
         design_slug, host_label, pump_interval,
     };
+
+    /// A page that was clicked has the keyboard while the app's focus stays
+    /// where it was: only a shortcut that moves that focus takes it back, or
+    /// the composer it lands on loses its spaces. Letters the page passes on,
+    /// a shortcut that moves nothing and a focus that moves by itself don't.
+    #[gpui::test]
+    fn the_keyboard_follows_a_shortcut_that_moves_the_focus(cx: &mut TestAppContext) {
+        use gpui_kit::{
+            Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+            Window, div,
+        };
+        gpui_kit::actions!(keyboard_test, [Move, Stay]);
+        struct Two(FocusHandle, FocusHandle);
+        impl Render for Two {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let to = self.1.clone();
+                div()
+                    .on_action(move |_: &Move, window, cx| to.focus(window, cx))
+                    .on_action(|_: &Stay, _, _| {})
+                    .child(div().track_focus(&self.0))
+                    .child(div().track_focus(&self.1))
+            }
+        }
+        let reclaimed = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("cmd-t", Move, None),
+                KeyBinding::new("cmd-c", Stay, None),
+            ]);
+            let reclaimed = reclaimed.clone();
+            super::keyboard_follows_shortcuts(move |_| reclaimed.set(reclaimed.get() + 1), cx);
+        });
+        let (two, cx) = cx.add_window_view(|_, cx| Two(cx.focus_handle(), cx.focus_handle()));
+        two.update_in(cx, |two, window, cx| two.0.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a space cmd-c");
+        assert_eq!(
+            reclaimed.get(),
+            0,
+            "typing, or a shortcut that moves nothing"
+        );
+        two.update_in(cx, |two, window, cx| two.1.focus(window, cx));
+        two.update_in(cx, |two, window, cx| two.0.focus(window, cx));
+        cx.simulate_keystrokes("b");
+        assert_eq!(reclaimed.get(), 0, "a focus that moved by itself");
+        cx.simulate_keystrokes("cmd-t");
+        assert_eq!(reclaimed.get(), 1, "a shortcut moved it");
+    }
 
     /// A page holding the keyboard keeps the pump at a display frame even
     /// though GPUI reports no active window; only an app in the background

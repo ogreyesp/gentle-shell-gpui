@@ -310,6 +310,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A page that was clicked has the keyboard, though the composer kept
+        // the app's focus.
+        crate::features::browser::reclaim_keyboard(window);
         if self.home.is_some()
             && self.selected_machine.is_none()
             && let Some((view, _)) = &self.command_center
