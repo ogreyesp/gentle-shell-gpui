@@ -86,6 +86,10 @@ impl NativeView {
         .build_as_child(&host)
         .map_err(|error| format!("The browser could not start: {error}"))?;
         round_corners(&webview);
+        {
+            use wry::WebViewExtMacOS as _;
+            wait_for_click(&*webview.webview());
+        }
         Ok(Self {
             _leader: None,
             webview: std::rc::Rc::new(webview),
@@ -490,6 +494,30 @@ pub(super) fn reclaim_keyboard(window: &Window) {
     }
 }
 
+/// A page may not take the keyboard by itself; a click in it still gives it.
+///
+/// Whenever a script focuses an element (an agent's click or typing, a page's
+/// `autofocus`), WebKit makes the page the window's first responder, even
+/// hidden. GPUI doesn't hear of it and the composer still looks focused: the
+/// letters the page has no use for come back up to GPUI's view and are
+/// written, but WebKit keeps Space, to scroll the page or press what has its
+/// focus. GPUI refuses this for the views it hosts itself; wry's isn't one.
+fn wait_for_click<T: objc2::Message>(page: &T) {
+    use objc2::{msg_send, sel};
+    // SAFETY: `page` is a live WKWebView, asked on the main thread. The switch
+    // is private to WebKit, so it is only used where it exists. It leaves out
+    // clicks and VoiceOver, which AppKit and WebKit give the keyboard for.
+    unsafe {
+        let known: bool = msg_send![
+            page,
+            respondsToSelector: sel!(_setShouldSuppressFirstResponderChanges:)
+        ];
+        if known {
+            let _: () = msg_send![page, _setShouldSuppressFirstResponderChanges: true];
+        }
+    }
+}
+
 /// Round the native view's own layer: GPUI's rounding doesn't clip a native
 /// view, which would otherwise show square corners inside the card.
 fn round_corners(webview: &wry::WebView) {
@@ -509,11 +537,11 @@ mod tests {
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject};
-    use objc2::{AllocAnyThread as _, DefinedClass as _, class, define_class, msg_send};
+    use objc2::{AllocAnyThread as _, DefinedClass as _, class, define_class, msg_send, sel};
 
     use gpui_kit::{Bounds, Pixels, point, px, size};
 
-    use super::{after_full_screen, show_after_full_screen};
+    use super::{after_full_screen, show_after_full_screen, wait_for_click};
 
     define_class!(
         /// Stands for a web view: answers `fullscreenState` with what the
@@ -529,6 +557,44 @@ mod tests {
             }
         }
     );
+
+    define_class!(
+        /// Stands for a web view: remembers whether it was told not to take
+        /// the keyboard by itself.
+        #[unsafe(super(NSObject))]
+        #[ivars = Cell<bool>]
+        struct Grabber;
+
+        impl Grabber {
+            #[unsafe(method(_setShouldSuppressFirstResponderChanges:))]
+            fn suppress(&self, suppress: bool) {
+                self.ivars().set(suppress);
+            }
+        }
+    );
+
+    /// The composer lost only its spaces while an agent drove a page: a
+    /// script that focuses an element made the page, even hidden, the
+    /// window's first responder, and WebKit keeps Space for itself.
+    #[test]
+    fn a_page_does_not_take_the_keyboard_by_itself() {
+        let page = Grabber::alloc().set_ivars(Cell::new(false));
+        // SAFETY: NSObject's plain initializer.
+        let page: Retained<Grabber> = unsafe { msg_send![super(page), init] };
+        wait_for_click(&*page);
+        assert!(page.ivars().get(), "the page may still take the keyboard");
+
+        // The switch is WebKit's own and private: a macOS without it would
+        // bring the fault back without a word.
+        // SAFETY: a plain question to the class.
+        let known: bool = unsafe {
+            msg_send![
+                class!(WKWebView),
+                instancesRespondToSelector: sel!(_setShouldSuppressFirstResponderChanges:)
+            ]
+        };
+        assert!(known, "this macOS's WebKit has no such switch");
+    }
 
     /// Let this thread's run loop (and the timers on it) run for a while.
     fn run_for(seconds: f64) {
