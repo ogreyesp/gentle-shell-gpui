@@ -26,6 +26,7 @@ pub mod profiles;
 pub mod project;
 pub mod providers;
 pub mod remote;
+pub mod resource_meter;
 pub mod review;
 pub mod screen;
 pub mod session;

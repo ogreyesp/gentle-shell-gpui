@@ -3,6 +3,7 @@
 #[cfg(unix)]
 use std::os::fd::RawFd;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// The folder process `pid` works in now (a shell's, after its `cd`), as
 /// the system tells it: Linux's `/proc/<pid>/cwd`, macOS's `proc_pidinfo`.
@@ -86,6 +87,61 @@ fn cwd(_: u32) -> Option<PathBuf> {
     None
 }
 
+/// What a process uses, as the system counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessUse {
+    /// The memory Activity Monitor shows for it: its physical footprint, what
+    /// it holds in RAM or compressed, without what it shares with others.
+    pub memory: u64,
+    /// All the CPU time it has used since it started, on every core.
+    pub cpu: Duration,
+}
+
+/// What process `pid` uses, on macOS (`proc_pid_rusage`). `None` when it
+/// can't be read (it is gone or another user's) and on every other system.
+pub fn process_use(pid: u32) -> Option<ProcessUse> {
+    #[cfg(target_os = "macos")]
+    {
+        // <mach/mach_time.h>: how many nanoseconds a tick of the machine's
+        // clock is, which the CPU times below count in.
+        #[repr(C)]
+        struct Timebase {
+            numer: u32,
+            denom: u32,
+        }
+        unsafe extern "C" {
+            fn mach_timebase_info(info: *mut Timebase) -> std::ffi::c_int;
+        }
+        static TICK: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        let (numer, denom) = *TICK.get_or_init(|| {
+            let mut tick = Timebase { numer: 1, denom: 1 };
+            // SAFETY: it only fills in `tick`.
+            unsafe { mach_timebase_info(&mut tick) };
+            (tick.numer, tick.denom.max(1))
+        });
+        let pid = std::ffi::c_int::try_from(pid).ok()?;
+        let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+        // SAFETY: that flavor writes one `rusage_info_v2`, which `info` is.
+        let info = unsafe {
+            if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast()) != 0 {
+                return None;
+            }
+            info.assume_init()
+        };
+        let ticks = u128::from(info.ri_user_time) + u128::from(info.ri_system_time);
+        let nanos = ticks * u128::from(numer) / u128::from(denom);
+        Some(ProcessUse {
+            memory: info.ri_phys_footprint,
+            cpu: Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Whether Windows' RedirectionGuard is on for this process
 /// (`ProcessRedirectionTrustPolicy`, `EnforceRedirectionTrust`). It is
 /// inherited: Inno Setup 6.7 turns it on for Setup unless the script says
@@ -158,6 +214,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, Some(expected));
         assert_eq!(gone, None);
+    }
+
+    /// This process' own memory, and its CPU time in real nanoseconds
+    /// whatever the clock of the machine ticks in; none for one that is gone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_says_the_memory_and_cpu_it_uses() {
+        use std::time::{Duration, Instant};
+
+        let own = std::process::id();
+        let before = super::process_use(own).expect("this process");
+        let held = std::hint::black_box(vec![1u8; 64 << 20]);
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            std::hint::black_box(
+                held.iter()
+                    .step_by(4096)
+                    .map(|n| u64::from(*n))
+                    .sum::<u64>(),
+            );
+        }
+        let after = super::process_use(own).expect("this process");
+        assert!(
+            after.memory >= before.memory + (60 << 20),
+            "{before:?} {after:?}"
+        );
+        // At least some of those 200 ms on a busy machine; other tests of
+        // this process may run on every other core.
+        let used = after.cpu - before.cpu;
+        let cores = std::thread::available_parallelism().unwrap().get() as u32;
+        assert!(used > Duration::from_millis(20), "{used:?}");
+        assert!(used < Duration::from_secs(2) * cores, "{used:?}");
+
+        let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        assert_eq!(super::process_use(pid), None);
     }
 
     /// A terminal whose foreground process group can't be read (a master

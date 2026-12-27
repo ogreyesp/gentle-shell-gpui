@@ -39,7 +39,7 @@ pub use launch::{
 };
 #[cfg(unix)]
 pub use process::foreground_cwd;
-pub use process::{process_cwd, redirection_guard};
+pub use process::{ProcessUse, process_cwd, process_use, redirection_guard};
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
 pub use stderr_tail::StderrTail;
 

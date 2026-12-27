@@ -1448,6 +1448,10 @@ impl State {
                 session_file: s.session_file.clone(),
                 // Its extras say it.
                 question: None,
+                // One that stopped was reaped: its pid is free again.
+                pid: (s.process.as_ref())
+                    .filter(|_| s.ended.is_none())
+                    .map(|process| process.pid()),
             })
             .collect();
         let mut message = wire::sessions(&list);
@@ -6245,6 +6249,41 @@ mod tests {
         assert_eq!(session.activity, Activity::Error);
         assert!(session.work.pending.is_empty());
         assert!(session.work.records.is_none());
+    }
+
+    /// The list says which process each agent is, for the app on this
+    /// computer to measure it by; one asleep or stopped has none.
+    #[cfg(unix)]
+    #[test]
+    fn the_list_says_each_awake_agents_process() {
+        let server = test_server("agent-pids", None);
+        work_fixture(&server);
+        let (process, _incoming) = PiProcess::spawn(&LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec cat".into()],
+            cwd: "/".into(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        })
+        .unwrap();
+        let listed = |change: &dyn Fn(&mut Session)| {
+            let mut state = server.state.lock().unwrap();
+            change(state.session("work").unwrap());
+            state.sessions()["sessions"][0].get("pid").cloned()
+        };
+        assert_eq!(listed(&|session| session.process = None), None, "asleep");
+        assert_eq!(
+            listed(&|session| session.process = Some(process.clone())),
+            Some(json!(process.pid()))
+        );
+        assert_eq!(
+            listed(&|session| session.ended = Some("it crashed".into())),
+            None,
+            "its pid may be another program's by now"
+        );
+        process.shutdown(Duration::ZERO);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
     }
 
     #[cfg(unix)]
