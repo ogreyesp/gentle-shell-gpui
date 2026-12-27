@@ -2,9 +2,6 @@
 //! writes the changes of its switches. Everything here blocks: call it off the
 //! UI thread.
 
-// The screen that calls it is being built apart.
-#![allow(dead_code)]
-
 mod folders;
 mod listing;
 mod place;

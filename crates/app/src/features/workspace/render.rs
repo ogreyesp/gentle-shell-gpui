@@ -286,6 +286,7 @@ impl Render for Workspace {
         {
             tab.state.set_focused(inside);
         }
+        self.note_used_pane();
         self.sync_sidebar_cwd(cx);
         self.sync_docked(window, cx);
         let has_files_sidebar = self.sidebar.is_some();

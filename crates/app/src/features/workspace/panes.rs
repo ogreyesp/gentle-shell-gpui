@@ -478,6 +478,7 @@ impl Workspace {
             PaneKind::History => factories.history,
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
+            PaneKind::Project => factories.project,
             PaneKind::Agent | PaneKind::Surface | PaneKind::Browser => None,
         };
         let Some(factory) = factory else {
@@ -594,6 +595,7 @@ impl Workspace {
             ));
         }
         self.panes.insert(id, pane);
+        self.follow_project(id, window, cx);
         Some(id)
     }
 
@@ -899,7 +901,8 @@ impl Workspace {
             | PaneKind::File
             | PaneKind::History
             | PaneKind::Canvas
-            | PaneKind::Tower => self.new_factory_pane(kind, target, window, cx),
+            | PaneKind::Tower
+            | PaneKind::Project => self.new_factory_pane(kind, target, window, cx),
         }
     }
 
@@ -989,6 +992,15 @@ impl Workspace {
                 let path = saved.path.clone().filter(|p| p.is_file())?;
                 PaneFactories::get(cx).file.as_ref()?;
                 return self.new_factory_pane_at(PaneKind::File, path, &root, window, cx);
+            }
+            // It says itself that its folder isn't there; one for each.
+            PaneKind::Project => {
+                PaneFactories::get(cx).project.as_ref()?;
+                if self.has_project(&saved.cwd, cx) {
+                    return None;
+                }
+                let cwd = saved.cwd.clone();
+                return self.new_factory_pane_at(PaneKind::Project, cwd, &root, window, cx);
             }
             PaneKind::Tower => {
                 PaneFactories::get(cx).tower.as_ref()?;
@@ -1272,7 +1284,12 @@ impl Workspace {
     /// about unsaved edits; a busy screen stays, and one with something half
     /// written ([`Self::half_written`]). What stays keeps the keyboard, as
     /// does a question in a dialog.
-    fn uncover_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn uncover_pane(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let asking = window
             .has_active_dialog(cx)
             .then(|| window.focused(cx))
@@ -1344,9 +1361,10 @@ impl Workspace {
                     return;
                 }
                 // Neither a browser page nor a surface is created by
-                // duplicating an existing one.
+                // duplicating an existing one, and a folder has one project
+                // screen.
                 let kind = match pane.item.kind {
-                    PaneKind::Browser | PaneKind::Surface => PaneKind::Agent,
+                    PaneKind::Browser | PaneKind::Surface | PaneKind::Project => PaneKind::Agent,
                     kind => kind,
                 };
                 let target = match (kind, &pane.path) {
@@ -1899,14 +1917,24 @@ impl Workspace {
         // The alert's build closure is `Fn`: the title and buttons are cloned.
         let mut lines = Vec::new();
         if !unsaved.is_empty() {
-            lines.push(format!(
-                "{} {} {} {} {}",
+            let mut line = format!(
+                "{} {} {}",
                 language::text(cx, "workspace.close.unsaved.prefix"),
                 names(&unsaved),
                 language::text(cx, "workspace.close.unsaved.lost"),
-                ui::shortcut("S"),
-                language::text(cx, "workspace.close.unsaved.saves")
-            ));
+            );
+            // The project's switches are applied, not saved with a key.
+            let saves = |pane: &Pane| {
+                pane.item.kind != PaneKind::Project && unsaved.contains(&(pane.item.title)(cx))
+            };
+            if self.panes.values().any(saves) {
+                line.push_str(&format!(
+                    " {} {}",
+                    ui::shortcut("S"),
+                    language::text(cx, "workspace.close.unsaved.saves")
+                ));
+            }
+            lines.push(line);
         }
         if !busy.is_empty() {
             lines.push(format!(

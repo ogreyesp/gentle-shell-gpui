@@ -1277,7 +1277,7 @@ pub(super) fn title_button(id: &'static str, icon: IconName) -> ActionButton {
     ActionButton::new(id).ghost().xsmall().icon(Icon::new(icon))
 }
 
-/// The new-tab menu (Agent, Terminal, Canvas, Tower), shared by the title
+/// The new-tab menu (Agent, Terminal, Canvas, Project, Tower), shared by the title
 /// bar's + and the vertical navigator's.
 pub(super) fn new_tab_menu(
     menu: PopupMenu,
@@ -1290,7 +1290,8 @@ pub(super) fn new_tab_menu(
             menu_row(icon, label.clone(), detail.clone(), keys.clone())
         })
     };
-    let (agent, terminal, canvas, tower) = (weak.clone(), weak.clone(), weak.clone(), weak);
+    let (agent, terminal, canvas) = (weak.clone(), weak.clone(), weak.clone());
+    let (project, tower) = (weak.clone(), weak);
     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
@@ -1327,6 +1328,17 @@ pub(super) fn new_tab_menu(
                 let _ = canvas.update(cx, |this, cx| {
                     this.on_new_canvas_tab(&NewCanvasTab, window, cx)
                 });
+            }),
+        )
+        .item(
+            item(
+                PaneKind::Project.icon(),
+                language::text(cx, "workspace.new_tab.project"),
+                language::text(cx, "workspace.new_tab.project_why"),
+                None,
+            )
+            .on_click(move |_, window, cx| {
+                let _ = project.update(cx, |this, cx| this.open_shown_project(window, cx));
             }),
         )
         .item(
@@ -1494,6 +1506,7 @@ pub(super) mod tests {
                     _title_poll: gpui_kit::Task::ready(()),
                     _lifecycle: Vec::new(),
                     shell_check: Default::default(),
+                    projects: Default::default(),
                     notices: cx.new(|_| Notices::default()),
                     renaming: None,
                     surge: None,
@@ -4296,6 +4309,7 @@ exec /bin/cat >/dev/null
                         focus: cx.focus_handle(),
                         right_sidebar_focus: cx.focus_handle(),
                         shell_check: Default::default(),
+                        projects: Default::default(),
                         pane_mode: false,
                         pane_mode_focus: cx.focus_handle(),
                         leader: None,

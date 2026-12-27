@@ -67,6 +67,9 @@ pub enum PaneKind {
     Canvas,
     /// Gentle Tower ([`crate::features::tower::TowerView`]).
     Tower,
+    /// What a folder gives its agents
+    /// ([`crate::features::project::ProjectView`]).
+    Project,
     /// A conversation's generative UI surface, away from it
     /// ([`crate::features::genui::SurfacePane`]).
     Surface,
@@ -84,6 +87,7 @@ impl PaneKind {
             PaneKind::History => IconName::GitGraph,
             PaneKind::Canvas => IconName::PenTool,
             PaneKind::Tower => IconName::Building2,
+            PaneKind::Project => IconName::Boxes,
             PaneKind::Surface => IconName::Shapes,
             PaneKind::Browser => IconName::Globe,
         }
@@ -127,6 +131,8 @@ pub struct PaneFactories {
     pub canvas: Option<PaneFactory>,
     /// Gentle Tower for a folder.
     pub tower: Option<PaneFactory>,
+    /// The project's screen of a folder.
+    pub project: Option<PaneFactory>,
 }
 
 impl Global for PaneFactories {}

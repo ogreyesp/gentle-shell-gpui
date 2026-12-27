@@ -19,7 +19,10 @@ impl Global for Asking {}
 impl Workspace {
     /// What quitting now would interrupt or lose, in every workspace.
     fn running_work(&self, cx: &App) -> Running {
-        let mut running = Running::default();
+        let mut running = Running {
+            unsaved: self.unsaved_project_windows(cx),
+            ..Running::default()
+        };
         if self
             .floating_terminal
             .as_ref()
