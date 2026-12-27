@@ -19,6 +19,7 @@ fn every_action_is_there_at_every_width_and_size(cx: &mut TestAppContext) {
             for control in [
                 "table-search",
                 "table-export",
+                "table-as-text",
                 "table-to-window",
                 "table-columns",
                 "table-panel-toggle",
@@ -76,6 +77,10 @@ fn the_secondary_actions_give_way_first(cx: &mut TestAppContext) {
     let mut s = screen(cx);
     s.width(1400.);
     let wide = s.at("table-to-window").size.width;
+    let text = s.at("table-as-text").size.width;
+    s.width(1000.);
+    assert_eq!(s.at("table-to-window").size.width, wide);
+    assert!(s.at("table-as-text").size.width < text / 2., "the first");
     s.width(800.);
     assert!(s.at("table-to-window").size.width < wide / 2., "its icon");
     assert_eq!(s.says("table-to-window"), "Abrir en una ventana");
@@ -113,12 +118,14 @@ fn its_icons_are_in_the_app() {
         IconName::Download,
         IconName::Eye,
         IconName::EyeOff,
+        IconName::FileText,
         IconName::Funnel,
         IconName::MessageSquare,
         IconName::PictureInPicture2,
         IconName::Pin,
         IconName::PinOff,
         IconName::Search,
+        IconName::Table,
         IconName::X,
     ] {
         let path = icon.path();
@@ -132,6 +139,7 @@ fn its_icons_are_in_the_app() {
 #[test]
 fn every_text_it_asks_for_is_written_and_every_one_written_is_asked_for() {
     let sources = [
+        include_str!("../snapshots.rs"),
         include_str!("../view.rs"),
         include_str!("../view/ask.rs"),
         include_str!("../view/grid.rs"),

@@ -49,6 +49,7 @@ mod rail;
 mod review;
 mod session_details;
 mod slash_menu;
+mod tables;
 mod todo_board;
 mod todo_island;
 pub(super) mod todo_styles;
@@ -564,6 +565,7 @@ impl SessionView {
                 view: cx.entity().downgrade(),
             })
         };
+        let tables = self.has_table_buttons(segment_key);
         let mut column = v_flex().gap_2();
         match plan {
             gentle_core::markdown::MarkdownPlan::Segmented(segments)
@@ -612,7 +614,11 @@ impl SessionView {
                     .image_source(move |uri| {
                         diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                     })
-                    .when(!self.is_remote(), local_paths);
+                    .when(!self.is_remote(), local_paths)
+                    .when(tables && !code, |view| {
+                        let session = cx.entity().downgrade();
+                        tables::table_buttons(view, session, segment_key, segment.range.start)
+                    });
                     column = if code {
                         if let Some(block) = block {
                             column.child(
@@ -770,7 +776,11 @@ impl SessionView {
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
-                        .when(!self.is_remote(), local_paths),
+                        .when(!self.is_remote(), local_paths)
+                        .when(tables, |view| {
+                            let session = cx.entity().downgrade();
+                            tables::table_buttons(view, session, segment_key, 0)
+                        }),
                 );
             }
         }

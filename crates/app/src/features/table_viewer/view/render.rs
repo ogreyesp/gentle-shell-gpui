@@ -15,6 +15,8 @@ use crate::shared::ui::ScrollArea as _;
 
 /// Under this width (px at 100 %) the header's buttons are their icons.
 const LABELED: f32 = 900.;
+/// Under this one the least used of them is already.
+const ROOMY: f32 = 1060.;
 /// Under this one the search has a line of its own, and the panel goes over
 /// the grid.
 const NARROW: f32 = 680.;
@@ -218,12 +220,19 @@ impl TableView {
                 TableEvent::ToPane,
             ),
         };
+        let as_text = self.path.is_some().then(|| {
+            let label = language::text(cx, "tables.as_text");
+            let labeled = fit.width >= ROOMY;
+            action("table-as-text", IconName::FileText, label, labeled)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TableEvent::AsText)))
+        });
         ui::screen_header()
             .flex_none()
             .when(fit.narrow, |d| d.px_3().flex_wrap().gap_2())
             .child(about)
             .child(search)
             .child(export)
+            .children(as_text)
             .child(
                 action(go, icon, label, fit.labeled)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),

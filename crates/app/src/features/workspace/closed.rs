@@ -589,6 +589,7 @@ mod tests {
                     _lifecycle: Vec::new(),
                     shell_check: Default::default(),
                     projects: Default::default(),
+                    tables: Default::default(),
                     notices: cx.new(|_| Notices::default()),
                     renaming: None,
                     surge: None,

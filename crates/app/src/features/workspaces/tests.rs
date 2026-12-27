@@ -469,6 +469,33 @@ fn unknown_pane_kinds_drop_only_those_panes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A table's pane comes back with its file, and one of a conversation with
+/// the conversation it only points at. To a build that doesn't know the kind
+/// it is any other unknown one: only that pane goes.
+#[test]
+fn a_table_pane_keeps_its_file() {
+    let dir = crate::TestDir::new();
+    let path = dir.0.join("workspaces.json");
+    let mut state = sample();
+    let mut table = SavedPane {
+        kind: PaneKind::Table,
+        path: Some("/tmp/sales.csv".into()),
+        ..state.workspaces[0].tabs[0].layout.leaf(0).unwrap().clone()
+    };
+    table.title = Some("Sales".into());
+    assert_eq!(table.conversation(), None);
+    state.workspaces[0].tabs[0].layout = PaneTree::Leaf(table);
+    save_to(&path, &state).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(load_from(&path), Some(state));
+    assert!(text.contains(r#""kind": "table""#), "{text}");
+    let unknown = text.replace(r#""kind": "table""#, r#""kind": "tables_of_tomorrow""#);
+    std::fs::write(&path, unknown).unwrap();
+    let state = load_from(&path).unwrap();
+    assert_eq!(state.workspaces[0].tabs, []);
+    assert_eq!(state.workspaces[1], sample().workspaces[1]);
+}
+
 /// A session written in a surface's pane isn't its own: the pane is read
 /// without it, and an agent's keeps its own.
 #[test]

@@ -264,6 +264,37 @@ fn table_sort_select_edit_and_send(cx: &mut TestAppContext) {
     assert_eq!(event["version"], 1);
 }
 
+/// The viewer's tool is a table's alone, and gives every row as it is now,
+/// whatever the panel's own order and filter; what a sent version changes
+/// isn't asked for.
+#[gpui::test]
+fn a_table_goes_to_the_viewer_with_its_edits(cx: &mut TestAppContext) {
+    let spec = json!({"columns": ["name", {"key": "n", "type": "number"}], "editable": true,
+        "rows": [{"id": "a", "name": "Ada", "n": 2}, {"id": "b", "name": "Bo", "n": 1}]});
+    let (host, cx) = open(cx, "table", spec);
+    click(cx, "genui-th-n");
+    double_click(cx, "genui-cell-b-name");
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("Bea");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    click(cx, "genui-table-viewer");
+    let texts = |cells: [&str; 2]| cells.map(String::from).to_vec();
+    let rows = vec![texts(["Ada", "2"]), texts(["Bea", "1"])];
+    let table = gentle_core::tabular::Plain::new(texts(["name", "n"]), rows);
+    host.read_with(cx, |host, _| {
+        assert_eq!(host.seen.last(), Some(&Seen::Table(table)))
+    });
+    assert_eq!(pending(&host, cx), 1, "nothing is sent by it");
+    let (_, cx) = open(
+        cx,
+        "kanban",
+        json!({"columns": ["Todo"], "cards": [{"id": "one", "title": "One", "column": "todo"}]}),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("genui-table-viewer").is_none());
+}
+
 /// A table as long as the parser allows, with every aligned column type.
 fn long_table() -> Value {
     let rows: Vec<Value> = (0..500)

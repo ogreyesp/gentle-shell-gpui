@@ -1379,6 +1379,10 @@ impl SessionView {
             }
             // A kanban card's Stop: the same `cancel_subagent` as the agents panel.
             DiagramEvent::CancelSubagent(id) => self.stop_agent(id, cx),
+            DiagramEvent::Table(table) => {
+                self.come_forward_for(surface, window, cx);
+                cx.emit(SessionEvent::OpenTable(table.clone()));
+            }
         }
     }
 

@@ -73,6 +73,9 @@ pub enum PaneKind {
     /// A conversation's generative UI surface, away from it
     /// ([`crate::features::genui::SurfacePane`]).
     Surface,
+    /// A table ([`crate::features::table_viewer::TableView`]); the pane's path
+    /// is its file, or the app's copy of a table of a conversation.
+    Table,
     /// A live browser stage; never part of a saved workspace.
     #[serde(skip)]
     Browser,
@@ -89,6 +92,7 @@ impl PaneKind {
             PaneKind::Tower => IconName::Building2,
             PaneKind::Project => IconName::Boxes,
             PaneKind::Surface => IconName::Shapes,
+            PaneKind::Table => IconName::Table,
             PaneKind::Browser => IconName::Globe,
         }
     }
@@ -109,7 +113,8 @@ pub struct PaneItem {
 /// Reads a pane's "has unsaved edits" state.
 pub type UnsavedProbe = Rc<dyn Fn(&App) -> bool>;
 
-/// Builds a pane for a folder (terminal, Git) or a file (file viewer, canvas).
+/// Builds a pane for a folder (terminal, Git) or a file (file viewer, canvas,
+/// table).
 pub type PaneFactory = Rc<dyn Fn(PathBuf, &mut Window, &mut App) -> PaneItem>;
 
 /// Builds the pane showing one file's changes in one commit.
@@ -133,6 +138,8 @@ pub struct PaneFactories {
     pub tower: Option<PaneFactory>,
     /// The project's screen of a folder.
     pub project: Option<PaneFactory>,
+    /// The viewer of a table in a file.
+    pub table: Option<PaneFactory>,
 }
 
 impl Global for PaneFactories {}

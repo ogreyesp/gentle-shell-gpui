@@ -904,6 +904,54 @@ fn a_helpers_diagram_stays_in_its_thread(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "answer-diagram-0"));
 }
 
+/// An extension's card shows a table without the button of an answer's.
+#[gpui::test]
+fn a_cards_table_has_no_button(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let text = "| a |\n| - |\n| 1 |\n";
+    view.update(cx, |view, cx| {
+        view.transcript.items = vec![gentle_core::transcript::Item::Custom {
+            kind: "btw-note".into(),
+            text: text.into(),
+            details: Value::Null,
+        }];
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        // Unfolded, whole.
+        view.expanded = (0..64).collect();
+        cx.notify();
+    });
+    assert!(drawn(cx, "answer-0-0"), "the card is drawn");
+    assert!(!drawn(cx, "answer-table-0-0-0"));
+}
+
+/// Its tables stay in it too, without the button of an answer's.
+#[gpui::test]
+fn a_helpers_table_stays_in_its_thread(cx: &mut TestAppContext) {
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    let text = "| a |\n| - |\n| 1 |\n";
+    view.update(cx, |view, cx| {
+        view.answer(text, cx);
+        view.open_agents_panel(AgentsTab::Activity, cx)
+    });
+    assert!(drawn(cx, "answer-table-0-0-0"), "the answer's has it");
+    view.update(cx, |view, cx| view.load_answer("Done.", cx));
+    view.update(cx, |view, _| view.desktop.output_mut().refresh_thread());
+    answer(
+        &view,
+        cx,
+        json!({
+            "id": "agent-1", "version": 3, "dropped": 0, "truncated": false,
+            "items": [{"kind": "text", "text": text}],
+        }),
+    );
+    cx.update(|window, _| window.refresh());
+    assert!(drawn(cx, "agent-thread"));
+    let its = format!("answer-table-0-{}-0", super::agents::THREAD_BLOCK);
+    assert!(!drawn(cx, "answer-table-0-0-0"));
+    assert!(!drawn(cx, Box::leak(its.into_boxed_str())));
+}
+
 /// The state an answer's Markdown lives in (its selection, its layout)
 /// stays while the polled thread updates, and goes when the tab closes.
 #[gpui::test]

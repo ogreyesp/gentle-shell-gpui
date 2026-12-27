@@ -47,6 +47,8 @@ pub enum TableEvent {
     ToWindow,
     /// Bring it back to a pane.
     ToPane,
+    /// Show the file as text.
+    AsText,
     /// The user opened or closed the summary: how to show the next one.
     Panel(bool),
     /// Leave this text in a composer for the user to finish. Never send it.
@@ -263,6 +265,17 @@ impl TableView {
         self.title.clone()
     }
 
+    /// The file, of a table that isn't a conversation's.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// What a table of a conversation is called: a file has its own name.
+    pub fn name(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        self.title = title;
+        cx.notify();
+    }
+
     pub fn place(&self) -> Place {
         self.place
     }
@@ -343,7 +356,9 @@ impl TableView {
     fn was_read(&mut self, meta: Meta, stage: Stage, cx: &mut Context<Self>) {
         self.set_columns(meta.columns.clone(), cx);
         self.stage = stage;
-        self.title = meta.title.clone().into();
+        if self.path.is_some() {
+            self.title = meta.title.clone().into();
+        }
         // What shows stays until its page comes.
         let first = std::mem::take(&mut self.first);
         self.former_total = first.len() as u64;

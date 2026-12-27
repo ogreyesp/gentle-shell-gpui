@@ -52,6 +52,8 @@ pub(crate) struct Fake {
     pub fails: Mutex<Option<Problem>>,
     pub changed: Mutex<bool>,
     pub read: Mutex<Meta>,
+    /// What it was opened with, each time.
+    pub sources: Mutex<Vec<Source>>,
 }
 
 fn column(name: &str, kind: Kind) -> Column {
@@ -128,7 +130,24 @@ impl Fake {
             asked: Mutex::default(),
             fails: Mutex::default(),
             changed: Mutex::default(),
+            sources: Mutex::default(),
         })
+    }
+
+    /// What opens it in the place of the engine.
+    pub fn door(self: &Arc<Self>) -> impl Fn(Source, Told) -> Arc<dyn TableData> + use<> {
+        let fake = self.clone();
+        move |source, told| {
+            fake.sources.lock().unwrap().push(source);
+            *fake.told.lock().unwrap() = Some(told);
+            fake.clone()
+        }
+    }
+
+    /// The last one opened is read whole.
+    pub fn read(&self) {
+        self.tell(self.first());
+        self.tell(Progress::Ready(self.meta()));
     }
 
     /// A million rows.
@@ -376,8 +395,7 @@ fn screen(cx: &mut TestAppContext) -> Screen {
 
 fn read(fake: Arc<Fake>, cx: &mut TestAppContext) -> Screen {
     let mut s = opened(fake, cx);
-    s.fake.tell(s.fake.first());
-    s.fake.tell(Progress::Ready(s.fake.meta()));
+    s.fake.read();
     s.settle();
     s
 }
@@ -388,12 +406,8 @@ fn opened(fake: Arc<Fake>, cx: &mut TestAppContext) -> Screen {
 }
 
 fn opened_from(source: Source, fake: Arc<Fake>, cx: &mut TestAppContext) -> Screen {
-    let data = fake.clone();
-    let open = move |_, told| {
-        *data.told.lock().unwrap() = Some(told);
-        data as Arc<dyn TableData>
-    };
-    opened_with(source, open, fake, cx)
+    let door = fake.door();
+    opened_with(source, door, fake, cx)
 }
 
 /// Its rows given by what `open` returns.

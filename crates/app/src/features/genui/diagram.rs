@@ -58,6 +58,8 @@ pub enum DiagramEvent {
     Edited,
     /// Stop this subagent (`cancel_subagent`): a kanban card's Stop.
     CancelSubagent(String),
+    /// Open these rows, a table's as the user has them, in the viewer.
+    Table(gentle_core::tabular::Plain),
 }
 
 #[derive(Clone, Debug, PartialEq)]
