@@ -770,22 +770,25 @@ impl TableView {
             false => ("tables.menu", IconName::ChevronDown),
         };
         let name = said(cx, key, &[("column", &self.columns[column].name)]);
+        let pop = Pop::Column {
+            column,
+            chip: false,
+        };
+        // Open, its own title says it: the tooltip would go over it.
+        let open = self.open.as_ref() == Some(&pop);
         let id = SharedString::from(format!("table-menu-{column}"));
         let selector = id.clone();
         let button = ActionButton::new(id.clone())
             .ghost()
             .xsmall()
             .icon(Icon::new(icon))
-            .tooltip(name)
+            .aria_label(name.clone())
+            .when(!open, |button| button.tooltip(name))
             .disabled(self.waits())
             .debug_selector(move || selector.to_string());
         if self.waits() {
             return button.into_any_element();
         }
-        let pop = Pop::Column {
-            column,
-            chip: false,
-        };
         div()
             .flex_none()
             // A press on it doesn't sort.
