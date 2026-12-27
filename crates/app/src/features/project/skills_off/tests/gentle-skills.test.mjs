@@ -55,8 +55,8 @@ function agent(off, { trusted = true, loaded = ['/on/stays/SKILL.md'] } = {}) {
   return {
     told,
     /** A turn's appended prompt, with gentle-pi's `table` written before or after ours runs. */
-    async turn(table, { first = false } = {}) {
-      const options = { appendSystemPrompt: 'Mine', skills: loaded.map((filePath) => ({ filePath })) };
+    async turn(table, { first = false, mine = 'Mine' } = {}) {
+      const options = { appendSystemPrompt: mine, skills: loaded.map((filePath) => ({ filePath })) };
       if (first) append(options, table);
       await on.before_agent_start({ systemPromptOptions: options }, ctx);
       if (!first) append(options, table);
@@ -73,6 +73,17 @@ test('its row goes whichever runs first, and every turn is the same', async () =
   const want = `Mine\n\n${block(row('loose'))}\n\nLast`;
   for (const first of [false, true, false]) assert.equal(await pi.turn(block(row('gone'), row('loose')), { first }), want);
   assert.deepEqual(pi.told, []);
+});
+
+test('its row goes too when nothing was appended before', async () => {
+  for (const mine of [null, '']) {
+    const pi = agent(OFF);
+    const turn = () => pi.turn(block(row('gone'), row('loose')), { mine });
+    for (let again = 0; again < 2; again++) assert.equal(await turn(), `${block(row('loose'))}\n\nLast`);
+    assert.deepEqual(pi.told, []);
+    const saved = [{ role: 'system', content: '', sections: { addendum: block(row('gone'), row('loose')) } }];
+    assert.equal(pi.request(saved)[0].sections.addendum, block(row('loose')));
+  }
 });
 
 test('with no row left there is no table', async () => {

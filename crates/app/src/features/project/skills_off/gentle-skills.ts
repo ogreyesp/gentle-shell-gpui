@@ -129,13 +129,15 @@ export default function gentleSkills(pi: ExtensionAPI) {
 			const rule: Goes = (name, path) => !loaded.has(key(path)) && (off.names.has(name) || off.paths.has(key(path)));
 			// gentle-pi adds its table to these same options, before or after
 			// this: whatever is written there is read back without the rows.
-			let text = withoutRows(options.appendSystemPrompt, rule);
+			// Nothing may have been appended yet: then there is no text.
+			const clean = (text: unknown) => (typeof text === "string" ? withoutRows(text, rule) : text) as string;
+			let text = clean(options.appendSystemPrompt);
 			Object.defineProperty(options, "appendSystemPrompt", {
 				configurable: true,
 				enumerable: true,
 				get: () => text,
 				set: (next) => {
-					text = typeof next === "string" ? withoutRows(next, rule) : next;
+					text = clean(next);
 				},
 			});
 			goes = rule;
