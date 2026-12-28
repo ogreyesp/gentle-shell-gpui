@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
-use super::super::view::tests::agent_window;
+use super::super::view::tests::{agent_window, assert_seated, seat_at_left};
 use super::super::{PaneId, SavedState, Tab, TabState, Workspace};
 use crate::features::database::tests::{Fake, saved, with_connection};
 use crate::features::database::{self, DatabaseEvent, DatabaseView};
@@ -268,6 +268,23 @@ fn it_goes_to_a_window_and_back_connected(cx: &mut TestAppContext) {
     assert!(t.drawn("database-row-0"));
     assert_eq!(t.fake.connects.lock().unwrap().len(), 1);
     assert_eq!(t.fake.is_open(), 1);
+}
+
+#[gpui_kit::test]
+fn beside_a_pane_it_comes_back_there_and_closes(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.act(PaletteAction::Database);
+    assert!(!t.drawn("pane-close"), "alone in its tab");
+    let pane = t.pane().unwrap();
+    seat_at_left(&t.ws, &mut t.cx, t.agent, pane);
+    t.click("database-to-window");
+    let mut own = t.own_window();
+    assert!(own.debug_bounds("pane-close").is_none());
+    click(&mut own, "database-to-pane");
+    let pane = t.pane().unwrap();
+    assert_seated(&t.ws, &mut t.cx, t.agent, pane);
+    t.click("pane-close");
+    assert_eq!((t.pane(), t.focused()), (None, Some(t.agent)));
 }
 
 #[gpui_kit::test]

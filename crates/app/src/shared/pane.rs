@@ -1,12 +1,17 @@
 //! Panes: what a tiling leaf shows, the factories that build the non-agent
 //! kinds, and the split tree each tab lays its panes out with.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
+
+use super::button::ActionButton;
+use super::{language, ui};
 
 /// A file pane asks to show another file in its place: a link to a local
 /// Markdown file clicked in its preview. `pane` is the pane item's view.
@@ -17,8 +22,8 @@ pub struct ShowInPane {
     pub path: PathBuf,
 }
 
-/// A file view asks to be closed from its header's ✕. `pane` is the pane
-/// item's view; the workspace closes the pane showing it.
+/// A view asks to be closed from its header's ✕. `pane` is the pane item's
+/// view; the workspace closes the pane showing it.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = gentle, no_json)]
 pub struct CloseViewer {
@@ -163,6 +168,61 @@ impl PaneFactories {
 }
 
 pub type PaneId = usize;
+
+/// The views in panes that share their tab, by the workspace that has them.
+/// One alone is closed with its tab.
+#[derive(Default)]
+struct Sharing(HashMap<EntityId, HashSet<EntityId>>);
+
+impl Global for Sharing {}
+
+/// `now` are the views of `workspace` in panes that share their tab: those
+/// that change draw their header again.
+pub fn set_sharing(workspace: EntityId, now: HashSet<EntityId>, cx: &mut App) {
+    let known = cx.try_global::<Sharing>();
+    let known = known.and_then(|all| all.0.get(&workspace));
+    let changed: Vec<_> = match known {
+        Some(known) => known.symmetric_difference(&now).copied().collect(),
+        None => now.iter().copied().collect(),
+    };
+    if changed.is_empty() {
+        return;
+    }
+    cx.default_global::<Sharing>().0.insert(workspace, now);
+    for view in changed {
+        cx.notify(view);
+    }
+}
+
+/// The ✕ that ends the header of the pane that shows `view`, while it shares
+/// its tab.
+pub fn close_button(view: EntityId, cx: &App) -> Option<ActionButton> {
+    let sharing = cx.try_global::<Sharing>()?;
+    let shares = sharing.0.values().any(|views| views.contains(&view));
+    shares.then(|| {
+        ui::tab_stop(
+            ActionButton::new("pane-close")
+                .debug_selector(|| "pane-close".into())
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::X))
+                .tooltip(language::text(cx, "workspace.panes.close"))
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(Box::new(CloseViewer { pane: view }), cx)
+                }),
+        )
+    })
+}
+
+/// Where a pane was, for what it showed to come back there.
+#[derive(Clone, Debug, Default)]
+pub struct Seat {
+    /// Its workspace, by its id.
+    pub space: Option<u64>,
+    /// Its tab, by its id, that tab's layout, and which pane of it was its;
+    /// `None` for what never was in one.
+    pub tab: Option<(usize, PaneTree<PaneId>, PaneId)>,
+}
 
 /// How a split arranges its two children.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +415,68 @@ impl<L: Clone + PartialEq> PaneTree<L> {
             rest
         } else {
             self
+        }
+    }
+
+    /// Put `new` where `was` was in `before`, this tree some time ago: beside
+    /// what it had beside it, at its side and with its share. What is gone
+    /// since doesn't count; with nothing of it left, beside all there is.
+    pub fn put_back(&mut self, before: &Self, was: &L, new: L) {
+        let left = before.filter_map(&mut |l| (l == was || self.contains(l)).then(|| l.clone()));
+        let beside = left.and_then(|left| left.beside(was));
+        let place = beside.or_else(|| {
+            let (axis, ratio, first, _) = before.beside(was)?;
+            Some((axis, ratio, first, Vec::new()))
+        });
+        let (axis, ratio, first, beside) =
+            place.unwrap_or((SplitAxis::Horizontal, 0.5, false, Vec::new()));
+        self.change_smallest_with(&beside, |part| {
+            let (new, rest) = (PaneTree::Leaf(new), part.clone());
+            let (one, other) = if first { (new, rest) } else { (rest, new) };
+            *part = PaneTree::Split {
+                axis,
+                ratio,
+                first: Box::new(one),
+                second: Box::new(other),
+            };
+        });
+    }
+
+    /// Change the smallest part of the tree that has all of `leaves`: all of
+    /// it when there are none.
+    fn change_smallest_with(&mut self, leaves: &[L], change: impl FnOnce(&mut Self)) {
+        let has = |part: &Self| !leaves.is_empty() && leaves.iter().all(|l| part.contains(l));
+        let mut node = self;
+        loop {
+            let into = match &*node {
+                PaneTree::Split { first, .. } if has(first) => false,
+                PaneTree::Split { second, .. } if has(second) => true,
+                _ => return change(node),
+            };
+            let PaneTree::Split { first, second, .. } = node else {
+                return;
+            };
+            node = if into { second } else { first };
+        }
+    }
+
+    /// The split `target` is a child of: its axis and ratio, whether
+    /// `target` is the first one, and the leaves of the other.
+    fn beside(&self, target: &L) -> Option<(SplitAxis, f32, bool, Vec<L>)> {
+        let PaneTree::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return None;
+        };
+        let is_it = |part: &Self| matches!(part, PaneTree::Leaf(l) if l == target);
+        match (is_it(first), is_it(second)) {
+            (true, _) => Some((*axis, *ratio, true, second.leaves())),
+            (_, true) => Some((*axis, *ratio, false, first.leaves())),
+            _ => first.beside(target).or_else(|| second.beside(target)),
         }
     }
 
@@ -690,6 +812,66 @@ mod tests {
         assert!(tree.insert(&1, 3, SplitAxis::Vertical, false));
         assert_eq!(tree.leaves(), vec![2, 1, 3]);
         assert!(!tree.insert(&9, 4, SplitAxis::Vertical, true));
+    }
+
+    /// `one` and `two` side by side, `one` with `ratio` of the room.
+    fn split(axis: SplitAxis, ratio: f32, one: Tree, two: Tree) -> Tree {
+        PaneTree::Split {
+            axis,
+            ratio,
+            first: Box::new(one),
+            second: Box::new(two),
+        }
+    }
+
+    type Tree = PaneTree<usize>;
+
+    #[test]
+    fn put_back_it_is_where_it_was() {
+        use SplitAxis::{Horizontal as H, Vertical as V};
+        // [[1 / 2] | [3 | 4]]
+        let before = split(
+            H,
+            0.3,
+            split(V, 0.6, leaf(1), leaf(2)),
+            split(H, 0.8, leaf(3), leaf(4)),
+        );
+        for was in [1, 2, 3, 4] {
+            let mut tree = before.clone().without(&was).unwrap();
+            tree.put_back(&before, &was, was);
+            assert_eq!(tree, before, "{was}");
+        }
+        // Beside several, which keep the changes made since.
+        let several = split(V, 0.7, split(H, 0.5, leaf(1), leaf(2)), leaf(3));
+        let mut tree = split(H, 0.2, leaf(2), leaf(1));
+        tree.put_back(&several, &3, 9);
+        assert_eq!(
+            tree,
+            split(V, 0.7, split(H, 0.2, leaf(2), leaf(1)), leaf(9))
+        );
+    }
+
+    #[test]
+    fn put_back_in_a_tab_that_changed() {
+        use SplitAxis::{Horizontal as H, Vertical as V};
+        // [1 | [2 / 3]]
+        let before = split(H, 0.3, leaf(1), split(V, 0.6, leaf(2), leaf(3)));
+        // Its neighbour has one more beside it: only that one gives room.
+        let mut tree = split(H, 0.3, leaf(1), split(H, 0.5, leaf(2), leaf(4)));
+        tree.put_back(&before, &3, 3);
+        let beside = split(V, 0.6, leaf(2), leaf(3));
+        assert_eq!(tree, split(H, 0.3, leaf(1), split(H, 0.5, beside, leaf(4))));
+        // Its neighbour is gone: beside the next one, where both were.
+        let mut tree = leaf(1);
+        tree.put_back(&before, &3, 3);
+        assert_eq!(tree, split(H, 0.3, leaf(1), leaf(3)));
+        // All of them are: beside what is there now.
+        let mut tree = split(H, 0.5, leaf(7), leaf(8));
+        tree.put_back(&before, &3, 3);
+        assert_eq!(
+            tree,
+            split(V, 0.6, split(H, 0.5, leaf(7), leaf(8)), leaf(3))
+        );
     }
 
     #[test]

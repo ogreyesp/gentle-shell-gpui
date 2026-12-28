@@ -11,6 +11,7 @@ use super::ask::Work;
 use super::menu::{Pop, table_line};
 use super::*;
 use crate::shared::button::ActionButton;
+use crate::shared::pane::close_button;
 use crate::shared::ui::ScrollArea as _;
 
 /// Under this width (px at 100 %) the header's buttons are their icons.
@@ -243,6 +244,7 @@ impl TableView {
                 action(go, icon, label, fit.labeled)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
             )
+            .children(close_button(cx.entity_id(), cx))
     }
 
     /// How many rows of how many.

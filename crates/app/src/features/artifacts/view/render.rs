@@ -279,6 +279,7 @@ impl ArtifactsView {
                     .debug_selector(move || go.into())
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
             ))
+            .children(crate::shared::pane::close_button(cx.entity_id(), cx))
     }
 
     /// Nothing is kept: how things get in.

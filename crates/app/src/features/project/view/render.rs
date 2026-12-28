@@ -354,6 +354,7 @@ impl ProjectView {
                     .debug_selector(move || go.into())
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
             ))
+            .children(crate::shared::pane::close_button(cx.entity_id(), cx))
     }
 
     fn render_gone(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

@@ -233,6 +233,7 @@ impl DatabaseView {
             button(go, icon, label)
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
         );
+        ways.extend(crate::shared::pane::close_button(cx.entity_id(), cx));
         ui::screen_header()
             .flex_none()
             .when(fit.narrow, |d| d.px_3().py_2().flex_wrap().gap_2())

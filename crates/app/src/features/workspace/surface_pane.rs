@@ -70,7 +70,7 @@ impl Workspace {
 
     /// Put `view`, with a surface of the agent in pane `owner`, beside it: on
     /// the right, below when only that leaves both their room, else in a tab
-    /// of its own.
+    /// of its own. Back from a window, where it was before it.
     pub(super) fn show_surface_pane(
         &mut self,
         owner: PaneId,
@@ -100,6 +100,11 @@ impl Workspace {
             self.panes.insert(id, new);
             self.reveal_pane(id, window, cx);
             return;
+        }
+        let seat = view.read(cx).seat().take();
+        if seat.is_some_and(|seat| self.sit_back(pane, &seat)) {
+            self.reveal_pane(pane, window, cx);
+            return self.schedule_save(cx);
         }
         match self.room_beside(owner, window) {
             Some(axis) => self.split_built_pane(owner, pane, axis, false, window, cx),
@@ -148,7 +153,10 @@ impl Workspace {
             return;
         };
         match event {
-            SurfacePaneEvent::Gone => self.take_pane_out(id, window, cx),
+            SurfacePaneEvent::Gone => {
+                view.read(cx).seat().replace(Some(self.seat_of(id)));
+                self.take_pane_out(id, window, cx)
+            }
             SurfacePaneEvent::Reveal => self.reveal_pane(id, window, cx),
             SurfacePaneEvent::Open => {
                 if let Some(file) = view.read(cx).file().cloned() {

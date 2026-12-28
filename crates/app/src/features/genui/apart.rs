@@ -12,7 +12,7 @@ use gpui_kit::component::{TitleBar, WindowExt as _, v_flex};
 use gpui_kit::*;
 
 use super::form::TextField;
-use super::pane::{Left, SurfacePane, SurfacePaneEvent};
+use super::pane::{LastSeat, Left, SurfacePane, SurfacePaneEvent};
 use super::panel::Body;
 use super::share::PAGE_WINDOWS;
 use super::{DiagramView, GenUi, HtmlView, MERMAID, PanelView, Surface, TODO_BOARD, TODO_SURFACE};
@@ -56,6 +56,8 @@ pub(super) struct Apart {
     conversation: u64,
     /// It was expanded, and goes back to that.
     expanded: bool,
+    /// Its pane, or the one it went to its window from.
+    seat: LastSeat,
 }
 
 /// Where the window goes: beside the corner of the `main` one, inside
@@ -332,8 +334,13 @@ impl GenUi {
             || self.expanded.as_deref() == Some(id),
             |apart| apart.expanded,
         );
+        let mut seat = LastSeat::default();
         if let Some(was) = was {
+            seat = was.seat.clone();
             was.host.dismiss(cx);
+        }
+        if let Host::Pane(pane) = &host {
+            let _ = pane.update(cx, |pane, _| pane.seat = seat.clone());
         }
         self.apart.insert(
             id.to_string(),
@@ -342,6 +349,7 @@ impl GenUi {
                 request: self.requests,
                 conversation: self.conversation,
                 expanded,
+                seat,
             },
         );
         if self.expanded.as_deref() == Some(id) {

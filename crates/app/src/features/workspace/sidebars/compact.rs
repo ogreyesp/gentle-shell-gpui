@@ -248,9 +248,15 @@ impl Workspace {
                         };
                         let tip: SharedString =
                             format!("{} · {} · {}", space.name, number, title).into();
+                        let row = format!("compact-pane-{tab_id}-{leaf}");
+                        let which = (tab_id, leaf, pane);
+                        let close = Self::pane_row_close(&row, which, &title, cx);
+                        let named = title.clone();
                         list = list.child(
                             h_flex()
-                                .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
+                                .id(SharedString::from(row.clone()))
+                                .debug_selector(|| row)
+                                .group("compact-pane")
                                 .role(Role::Tab)
                                 .aria_label(title)
                                 .aria_selected(selected)
@@ -287,6 +293,27 @@ impl Workspace {
                                     done_unseen,
                                     cx.reduce_motion(),
                                 ))
+                                // In its corner: the rest of the tile shows
+                                // the pane, as before.
+                                .child(
+                                    close
+                                        .absolute()
+                                        .top_0()
+                                        .right_0()
+                                        .size(rems(12. / 16.))
+                                        .bg(ui::popover_bg())
+                                        .invisible()
+                                        .group_hover("compact-pane", |s| s.visible())
+                                        .test_support(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let (title, at) = (named.clone(), event.position);
+                                        this.open_pane_row_menu(which, title, at, window, cx);
+                                    }),
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(pane) = pane {
                                         this.reveal_pane(pane, window, cx);

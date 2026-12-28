@@ -2285,6 +2285,7 @@
   "workspace.sidebar.workspaces": "Workspaces",
   "workspace.surface.no_conversation": "This conversation's file isn't there any more.",
   "workspace.library.gone": "It isn't in the library any more.",
+  "workspace.panes.close": "Close pane",
   "workspace.tabs.close": "Close tab",
   "workspace.tabs.list": "Open tabs",
   "workspace.tabs.close_count.prefix": "Close",

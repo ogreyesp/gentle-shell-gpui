@@ -2285,6 +2285,7 @@
   "workspace.sidebar.workspaces": "Espacios de trabajo",
   "workspace.surface.no_conversation": "El archivo de esta conversación ya no está.",
   "workspace.library.gone": "Ya no está en la biblioteca.",
+  "workspace.panes.close": "Cerrar el panel",
   "workspace.tabs.close": "Cerrar la pestaña",
   "workspace.tabs.list": "Pestañas abiertas",
   "workspace.tabs.close_count.prefix": "Cerrar",

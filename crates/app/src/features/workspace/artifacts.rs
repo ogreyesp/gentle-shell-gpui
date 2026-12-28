@@ -32,14 +32,13 @@ struct InWindow {
     view: Entity<ArtifactsView>,
     /// `None` while it opens.
     window: Option<AnyWindowHandle>,
-    /// The workspace its pane was in, by its id.
-    space: Option<u64>,
+    seat: Seat,
 }
 
 struct Apart {
     view: Entity<SurfacePane>,
     window: Option<AnyWindowHandle>,
-    space: Option<u64>,
+    seat: Seat,
     cwd: PathBuf,
     _events: Subscription,
 }
@@ -225,11 +224,10 @@ impl Workspace {
         let Some(id) = pane.map(|(id, _)| *id) else {
             return;
         };
-        let space = self.space_of(id);
         self.libraries.windows.push(InWindow {
             view: view.clone(),
             window: None,
-            space,
+            seat: self.seat_of(id),
         });
         self.take_pane_out(id, window, cx);
         view.update(cx, |view, cx| view.set_place(Place::Window, cx));
@@ -266,8 +264,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The library comes back to a pane, a tab of its own in the workspace it
-    /// left, and its window goes.
+    /// The library comes back to where its pane was, and its window goes.
     fn library_to_pane(
         &mut self,
         view: &Entity<ArtifactsView>,
@@ -287,33 +284,7 @@ impl Workspace {
         let item = artifacts::pane_item(view.clone(), cx);
         let id = self.register_built_pane(item, folder, None, cx);
         self.follow_library(id, window, cx);
-        self.put_back(id, was.space, window, cx);
-    }
-
-    /// The workspace pane `id` is in, by its id.
-    fn space_of(&self, id: PaneId) -> Option<u64> {
-        let (space, _) = self.pane_location(id)?;
-        Some(self.spaces[space].id)
-    }
-
-    /// Pane `id`, back from a window, gets a tab of its own in the workspace
-    /// it left, and shows.
-    fn put_back(
-        &mut self,
-        id: PaneId,
-        space: Option<u64>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut spaces = self.spaces.iter();
-        if let Some(space) = spaces.position(|own| Some(own.id) == space) {
-            self.push_tab_in(space, id);
-        } else if self.add_pane_tab(id, window, cx).is_none() {
-            return;
-        }
-        window.activate_window();
-        self.uncover_pane(id, window, cx);
-        self.schedule_save(cx);
+        self.put_back(id, was.seat, window, cx);
     }
 }
 
@@ -385,8 +356,11 @@ impl Workspace {
         }
         let cwd = artifact.folder;
         if to_window {
-            let space = self.space().map(|space| space.id);
-            return self.surface_in_window(view, space, cwd, window, cx);
+            let seat = Seat {
+                space: self.space().map(|space| space.id),
+                tab: None,
+            };
+            return self.surface_in_window(view, seat, cwd, window, cx);
         }
         let before = list.filter(|_| place.is_none());
         let before = before.and_then(|_| self.opened_before(cx));
@@ -520,15 +494,15 @@ impl Workspace {
         let Some((id, cwd)) = pane.map(|(id, pane)| (*id, pane.cwd.clone())) else {
             return;
         };
-        let space = self.space_of(id);
+        let seat = self.seat_of(id);
         self.take_pane_out(id, window, cx);
-        self.surface_in_window(view.clone(), space, cwd, window, cx);
+        self.surface_in_window(view.clone(), seat, cwd, window, cx);
     }
 
     fn surface_in_window(
         &mut self,
         view: Entity<SurfacePane>,
-        space: Option<u64>,
+        seat: Seat,
         cwd: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -537,7 +511,7 @@ impl Workspace {
         self.libraries.apart.push(Apart {
             view: view.clone(),
             window: None,
-            space,
+            seat,
             cwd,
             _events: cx.subscribe_in(&view, window, Self::on_apart_event),
         });
@@ -576,8 +550,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The surface of the library `view` comes back to a pane, a tab of its
-    /// own in the workspace it left, and its window goes.
+    /// The surface of the library `view` comes back to where its pane was, and
+    /// its window goes.
     fn surface_to_pane(
         &mut self,
         view: &Entity<SurfacePane>,
@@ -594,7 +568,7 @@ impl Workspace {
         }
         view.update(cx, |view, cx| view.set_in_window(false, cx));
         let id = self.register_surface_pane(view, was.cwd, window, cx);
-        self.put_back(id, was.space, window, cx);
+        self.put_back(id, was.seat, window, cx);
     }
 
     /// What a surface of the library asks from its own window.
