@@ -901,3 +901,40 @@ fn the_summary_opens_as_it_was_left(cx: &mut TestAppContext) {
     t.cx.update(|_, cx| table_viewer::settings::init(cx));
     assert!(!open(&mut t));
 }
+
+#[gpui_kit::test]
+fn a_file_leaves_a_conversations_table_where_it_is(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.answer(ANSWER);
+    t.click(&button(ANSWER, "| Name"));
+    let table = t.table();
+    let kept = t.path(table);
+    let path = t.file("sales.csv");
+    t.open("a click", &path);
+    let tables = t.panes(PaneKind::Table);
+    let paths: Vec<_> = tables.iter().map(|pane| t.path(*pane)).collect();
+    assert!(
+        paths.contains(&kept) && paths.contains(&Some(path)),
+        "{paths:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_question_leaves_the_keyboard_in_a_dialog(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let path = t.file("sales.csv");
+    t.open("a tab", &path);
+    t.fake.read();
+    t.click("table-to-window");
+    let mut own = t.own_window();
+    t.cx.update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog.title("Sure?")));
+    t.settle();
+    click(&mut own, "table-ask");
+    let session = t.session.clone();
+    assert!(t.written(&session).ends_with("My question: "));
+    let composer = session.read_with(&t.cx, |session, _| session.composer());
+    assert!(
+        !t.cx
+            .update(|window, cx| composer.focus_handle(cx).is_focused(window))
+    );
+}

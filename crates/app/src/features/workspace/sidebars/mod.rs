@@ -285,6 +285,7 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
         PaneKind::Canvas => "workspace.pane_kind.canvas",
         PaneKind::Tower => "workspace.pane_kind.tower",
         PaneKind::Project => "workspace.pane_kind.project",
+        PaneKind::Artifacts => "workspace.pane_kind.artifacts",
         PaneKind::Surface => "workspace.pane_kind.surface",
         PaneKind::Table => "workspace.pane_kind.table",
         PaneKind::Browser => "workspace.pane_kind.browser",

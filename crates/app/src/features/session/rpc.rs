@@ -1105,6 +1105,7 @@ impl SessionView {
         self.session_file = state["sessionFile"].as_str().map(PathBuf::from);
         let session = self.session_file();
         self.genui.settle_pins(session.as_deref(), cx);
+        self.genui.kept.settle();
         self.look_for_file(cx);
         cx.notify();
     }

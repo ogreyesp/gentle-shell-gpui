@@ -51,6 +51,7 @@ use gentle_core::commands::Screen;
 
 mod actions;
 mod all_sessions;
+mod artifacts;
 mod badge;
 mod browser_pane;
 mod closed;
@@ -98,6 +99,7 @@ use leader::LeaderSelection;
 use crate::features::devices::{DevicePanel, DevicePanelEvent};
 use crate::features::music::{Music, MusicChanged};
 use layout::*;
+pub(in crate::features) use panes::may_resume;
 use stages::Stage;
 use tables::Put;
 
@@ -793,6 +795,9 @@ pub struct Workspace {
     right_sidebar_focus: gpui_kit::FocusHandle,
     /// The project's screens in windows of their own ([`project_screen`]).
     projects: project_screen::Projects,
+    /// The libraries in windows of their own, and what is open from them
+    /// ([`artifacts`]).
+    libraries: artifacts::Libraries,
     /// Where each viewer of a table is, and where its table is from
     /// ([`tables`]).
     tables: tables::Tables,
@@ -1029,6 +1034,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             shell_check: Default::default(),
             projects: Default::default(),
+            libraries: Default::default(),
             tables: Default::default(),
             right_sidebar_focus: cx.focus_handle(),
             _surge_end: None,
@@ -1582,7 +1588,12 @@ impl Workspace {
                 " "
             };
             state.insert(format!("{lead}{text}{tail}"), window, cx);
-            state.focus(window, cx);
+            // A dialog over it keeps the keyboard.
+            if !window.has_active_dialog(cx) {
+                state.focus(window, cx);
+            }
         });
+        // It may come from another window, with a page here that has it.
+        crate::features::browser::reclaim_keyboard(window);
     }
 }

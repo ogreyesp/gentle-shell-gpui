@@ -39,6 +39,8 @@ pub enum PaletteAction {
     Docs,
     /// What the shown project loads: skills, MCP servers, packages.
     Project,
+    /// What the shown project's library keeps of its conversations.
+    Library,
     History,
     Devices,
     Settings,

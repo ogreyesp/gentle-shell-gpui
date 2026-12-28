@@ -5,7 +5,10 @@
 
 use super::surface_pane::same_file;
 use super::*;
+use crate::features::artifacts::{self, Where};
+use crate::features::genui::SurfacePane;
 use crate::features::table_viewer::{self, Place, TableEvent, TableView, settings, snapshots};
+use gentle_core::artifacts::Artifact;
 use gentle_core::tabular::{Plain, is_tabular};
 
 #[cfg(test)]
@@ -199,14 +202,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = match snapshots::save(table, cx) {
-            Ok(path) => path,
-            Err(error) => {
-                let failed = language::text(cx, "workspace.table.not_opened");
-                let note = Notification::warning(format!("{failed}: {error}"));
-                return window.push_notification(note, cx);
-            }
-        };
         let (title, cwd, from) = {
             let agent = session.read(cx);
             let from = Origin {
@@ -215,14 +210,135 @@ impl Workspace {
             };
             (agent.title(), agent.cwd().clone(), from)
         };
-        let Some(pane) = self.new_factory_pane(PaneKind::Table, path, window, cx) else {
+        let pane = self.new_table_pane(table, title.into(), cwd, from, window, cx);
+        let Some((pane, _)) = pane else {
             return;
         };
-        self.set_table_origin(pane, title.into(), cwd, from, cx);
         match self.room_beside(owner, window) {
             Some(axis) => self.split_built_pane(owner, pane, axis, false, window, cx),
             None => self.push_pane_tab(pane, window, cx),
         }
+    }
+
+    /// Open the table of an answer that the library keeps as `artifact`: the
+    /// viewer it was opened in or, with `place`, one moved there; else a new
+    /// one beside the pane `list`, or in the place of the one there. The pane
+    /// it is in, when a window was asked for.
+    pub(super) fn open_kept_table(
+        &mut self,
+        artifact: &Artifact,
+        place: Option<Where>,
+        list: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let which = artifact.key();
+        let known = self.libraries.tables.get(&which).cloned();
+        if let Some(path) = known.filter(|path| path.is_file()) {
+            let mut windows = self.tables.windows.iter();
+            let apart = windows.find(|it| same_file(&it.path, &path));
+            if let Some(view) = apart.map(|it| it.view.clone())
+                && place == Some(Where::Pane)
+            {
+                self.table_to_pane(&view, window, cx);
+                return None;
+            }
+            if self.show_table(&path, window, cx) {
+                return self.table_pane(&path);
+            }
+        }
+        let text = artifact.spec.as_str();
+        let Some(table) = text.and_then(Plain::from_csv) else {
+            let failed = language::text(cx, "workspace.table.not_opened");
+            window.push_notification(Notification::warning(failed), cx);
+            return None;
+        };
+        let day = artifacts::written_on(artifact.updated, cx);
+        let title = format!("{} · {day}", artifacts::title(artifact, cx));
+        let from = Origin {
+            session: WeakEntity::new_invalid(),
+            file: artifact.session.clone(),
+        };
+        let cwd = artifact.folder.clone();
+        let (pane, path) = self.new_table_pane(&table, title.into(), cwd, from, window, cx)?;
+        self.libraries.tables.insert(which, path);
+        // Another one of the library gives its place.
+        let shown = self.tab().map(|tab| tab.leaves()).unwrap_or_default();
+        let before = shown.into_iter().find(|id| {
+            let path = self.panes.get(id).and_then(|pane| pane.path.as_ref());
+            path.is_some_and(|path| self.libraries.tables.values().any(|own| own == path))
+        });
+        if let Some(before) = before.filter(|_| place.is_none())
+            && let Some(new) = self.panes.remove(&pane)
+        {
+            self.panes.insert(before, new);
+            self.focus_pane(before, window, cx);
+            self.schedule_save(cx);
+            return Some(before);
+        }
+        self.put_beside(pane, list, window, cx);
+        Some(pane)
+    }
+
+    /// Open `rows`, of the library's surface `view`, beside the pane `beside`.
+    pub(super) fn open_table_of(
+        &mut self,
+        view: &Entity<SurfacePane>,
+        rows: &Plain,
+        beside: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, file, folder) = {
+            let view = view.read(cx);
+            let folder = view.folder().cloned().unwrap_or_else(|| self.root());
+            (view.title(cx), view.file().cloned(), folder)
+        };
+        let from = Origin {
+            session: WeakEntity::new_invalid(),
+            file,
+        };
+        let pane = self.new_table_pane(rows, title, folder, from, window, cx);
+        if let Some((pane, _)) = pane {
+            self.put_beside(pane, beside, window, cx);
+        }
+    }
+
+    /// The viewer in pane `id` goes to a window of its own.
+    pub(super) fn table_pane_to_window(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.panes.get(&id).and_then(Pane::table_view) {
+            self.table_to_window(&view, window, cx);
+        }
+    }
+
+    /// Keep `table`, of the conversation `from`, and a pane for it called
+    /// `title`, without a place yet; its file.
+    fn new_table_pane(
+        &mut self,
+        table: &Plain,
+        title: SharedString,
+        cwd: PathBuf,
+        from: Origin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(PaneId, PathBuf)> {
+        let path = match snapshots::save(table, cx) {
+            Ok(path) => path,
+            Err(error) => {
+                let failed = language::text(cx, "workspace.table.not_opened");
+                let note = Notification::warning(format!("{failed}: {error}"));
+                window.push_notification(note, cx);
+                return None;
+            }
+        };
+        let pane = self.new_factory_pane(PaneKind::Table, path.clone(), window, cx)?;
+        self.set_table_origin(pane, title, cwd, from, cx);
+        Some((pane, path))
     }
 
     /// Pane `id` shows a table of the conversation `from`, called `title`,
@@ -253,6 +369,13 @@ impl Workspace {
     fn table_origin(&self, view: &Entity<TableView>) -> Option<&Origin> {
         let mut heard = self.tables.heard.iter();
         heard.find(|it| it.view == *view)?.from.as_ref()
+    }
+
+    /// Whether `pane` has a table asked for from a conversation: opening a
+    /// file doesn't take its place.
+    pub(super) fn is_conversations_table(&self, pane: &Pane) -> bool {
+        pane.table_view()
+            .is_some_and(|view| self.table_origin(&view).is_some())
     }
 
     /// What a pane saves of the conversation its table is from: how it is
@@ -310,6 +433,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A dialog over it all keeps the keyboard.
+        let dialog = window.has_active_dialog(cx);
+        let held = dialog.then(|| window.focused(cx)).flatten();
         let from = self.table_origin(view).cloned();
         let own = from.and_then(|from| self.origin_pane(&from, window, cx));
         let left = match own.and_then(|pane| Some((pane, self.pane_agent(pane, cx)?))) {
@@ -329,6 +455,9 @@ impl Workspace {
         if !left {
             let none = language::text(cx, "workspace.table.no_agent");
             window.push_notification(Notification::info(none), cx);
+        }
+        if let Some(held) = held {
+            window.focus(&held, cx);
         }
     }
 

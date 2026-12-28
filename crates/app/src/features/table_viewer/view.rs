@@ -147,6 +147,9 @@ pub struct TableView {
     percent: Option<u8>,
     /// The file isn't the one that was read.
     changed: bool,
+    /// The user asked to stop the reading; it may also stop because the file
+    /// changed meanwhile.
+    halted: bool,
     columns: Vec<Column>,
     meta: Option<Meta>,
     query: Query,
@@ -230,6 +233,7 @@ impl TableView {
             stage: Stage::Opening,
             percent: None,
             changed: false,
+            halted: false,
             columns: Vec::new(),
             meta: None,
             query: Query::default(),
@@ -344,7 +348,10 @@ impl TableView {
                 }
             }
             Progress::Ready(meta) => self.was_read(meta, Stage::Ready, cx),
-            Progress::Stopped(meta) => self.was_read(meta, Stage::Stopped, cx),
+            Progress::Stopped(meta) => {
+                self.was_read(meta, Stage::Stopped, cx);
+                self.changed = !self.halted;
+            }
             Progress::Failed(problem) => {
                 self.stage = Stage::Failed(problem);
                 self.close(cx);
@@ -406,6 +413,7 @@ impl TableView {
         };
         self.percent = None;
         self.changed = false;
+        self.halted = false;
         self.problem = None;
         self.said = None;
         self.doing = None;

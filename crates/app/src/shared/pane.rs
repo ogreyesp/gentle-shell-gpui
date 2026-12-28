@@ -70,6 +70,9 @@ pub enum PaneKind {
     /// What a folder gives its agents
     /// ([`crate::features::project::ProjectView`]).
     Project,
+    /// What a folder's library keeps of its conversations
+    /// ([`crate::features::artifacts::ArtifactsView`]).
+    Artifacts,
     /// A conversation's generative UI surface, away from it
     /// ([`crate::features::genui::SurfacePane`]).
     Surface,
@@ -91,6 +94,7 @@ impl PaneKind {
             PaneKind::Canvas => IconName::PenTool,
             PaneKind::Tower => IconName::Building2,
             PaneKind::Project => IconName::Boxes,
+            PaneKind::Artifacts => IconName::Library,
             PaneKind::Surface => IconName::Shapes,
             PaneKind::Table => IconName::Table,
             PaneKind::Browser => IconName::Globe,
@@ -138,6 +142,8 @@ pub struct PaneFactories {
     pub tower: Option<PaneFactory>,
     /// The project's screen of a folder.
     pub project: Option<PaneFactory>,
+    /// The library of a folder.
+    pub artifacts: Option<PaneFactory>,
     /// The viewer of a table in a file.
     pub table: Option<PaneFactory>,
 }

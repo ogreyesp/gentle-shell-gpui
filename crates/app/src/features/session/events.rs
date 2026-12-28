@@ -1204,7 +1204,7 @@ impl SessionView {
 
     /// Show `note` where the person is: the window `surface` has, while it
     /// is in front, or else (the note comes back) this tab's.
-    fn note_there(
+    pub(super) fn note_there(
         &self,
         surface: &Surface,
         note: Notification,
@@ -1298,9 +1298,11 @@ impl SessionView {
                 // Where the panel folds, what was just pinned is in sight.
                 if *on {
                     self.genui.set_pinned_open(true);
+                    self.keep_surface(surface, true, cx);
                 }
                 cx.notify();
             }
+            DiagramEvent::Keep => self.keep_surface(surface, false, cx),
             DiagramEvent::Apart(true) => {
                 let id = surface.id(cx);
                 self.open_surface_window(id, cx);

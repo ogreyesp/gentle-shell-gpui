@@ -20,7 +20,7 @@ pub use filling::Filling;
 pub use gentle_core::table_query::{Problem, Progress};
 
 use gentle_core::table_query::{Cell, Groups, Measure, Query, Row, Source, Summary};
-use reading::{Reading, Stamp, Stop};
+use reading::{Origin, Reading, Stop};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -32,18 +32,21 @@ use store::Store;
 /// Where the reading goes, which tests make small.
 #[derive(Clone, Copy, Debug)]
 struct Limits {
+    /// A file with more bytes than these tells its first rows at once.
+    first: u64,
     /// A file with more bytes than these is copied to the disk.
     memory: u64,
     /// How many bytes are read at once, by each thread.
     part: usize,
-    /// The free disk there is, when it isn't asked of the system.
-    spare: Option<u64>,
+    /// The bytes that can still be written in a folder, if it is known.
+    free: fn(&Path) -> Option<u64>,
 }
 
 const LIMITS: Limits = Limits {
+    first: 20 << 20,
     memory: 100 << 20,
     part: 8 << 20,
-    spare: None,
+    free: scratch::free,
 };
 
 /// A table that is open. When the last of its clones goes away, so do its
@@ -67,8 +70,8 @@ struct Shared {
 struct State {
     /// What there is to ask, or why there is nothing.
     store: Result<Arc<Store>, Problem>,
-    /// The file as it was when it was read.
-    stamp: Option<Stamp>,
+    /// The file that was read, as it was.
+    origin: Option<Origin>,
     stop: Arc<Stop>,
     reader: Option<JoinHandle<()>>,
 }
@@ -79,6 +82,13 @@ fn still_reading() -> Problem {
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes away the copies that a crash left, for the app to call as it starts:
+/// they are of the user's files. It waits for nobody.
+#[cfg_attr(test, allow(dead_code))]
+pub fn sweep() {
+    scratch::sweep(&scratch::root());
 }
 
 impl Table {
@@ -114,16 +124,24 @@ impl Table {
             told: Mutex::new(Box::new(told)),
             state: Mutex::new(State {
                 store: Err(still_reading()),
-                stamp: None,
+                origin: None,
                 stop: Arc::default(),
                 reader: None,
             }),
         }))))
     }
 
-    /// Stops the reading; what was read stays.
+    /// Stops the reading; what was read stays. Once it is over, stops whatever
+    /// is being asked, which gives [`Problem::Superseded`]: whoever closes the
+    /// table says so with this, as those who ask hold a clone of it.
     pub fn cancel(&self) {
-        locked(&self.shared().state).stop.cancel();
+        let state = locked(&self.shared().state);
+        state.stop.cancel();
+        let store = state.store.clone();
+        drop(state);
+        if let Ok(store) = store {
+            store.stop();
+        }
     }
 
     /// Reads it again whole, after it was cancelled or its file changed. What
@@ -188,13 +206,18 @@ impl Table {
     }
 
     /// Writes what the query leaves, in its order, whole or not at all and
-    /// never over the file that is open. How many rows it wrote.
+    /// never over the file that was read, wherever it is now. How many rows it
+    /// wrote.
     pub fn export(&self, query: &Query, to: &Path) -> Result<u64, Problem> {
-        let open = match &self.shared().source {
-            Source::File(path) => Some(&**path),
+        let shared = self.shared();
+        let state = locked(&shared.state);
+        let (store, origin) = (state.store.clone()?, state.origin.clone());
+        drop(state);
+        let open = match &shared.source {
+            Source::File(path) => Some((&**path, origin.as_ref())),
             Source::Rows { .. } | Source::Result { .. } => None,
         };
-        export::export(&*self.store()?, query, open, to)
+        export::export(&store, query, open, to)
     }
 
     /// Whether the file isn't the one that was read, or is no longer there.
@@ -202,8 +225,8 @@ impl Table {
         let Source::File(path) = &self.shared().source else {
             return false;
         };
-        let read = locked(&self.shared().state).stamp.clone();
-        read.is_some_and(|read| Stamp::of(path).ok() != Some(read))
+        let origin = locked(&self.shared().state).origin.clone();
+        origin.is_some_and(|origin| origin.changed(path))
     }
 
     fn shared(&self) -> &Arc<Shared> {
@@ -246,13 +269,16 @@ impl Shared {
                     self.tell(progress);
                 }
             },
-            begun: &|stamp| {
+            begun: &|origin| {
                 let mut state = locked(&self.state);
                 if !stop.is_abandoned() {
-                    state.stamp = stamp;
+                    state.origin = origin;
                     let before = std::mem::replace(&mut state.store, Err(still_reading()));
                     drop(state);
-                    drop(before);
+                    // Its room is for the new one.
+                    if let Ok(before) = before {
+                        store::let_go(before);
+                    }
                 }
             },
         };

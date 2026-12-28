@@ -1140,6 +1140,7 @@ impl SessionView {
     pub(super) fn reset_conversation(&mut self) {
         self.history.clear();
         self.genui.turn_to(self.conversation());
+        self.genui.kept.turn_to(self.conversation());
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
         self.markdown.clear();

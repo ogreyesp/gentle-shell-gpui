@@ -236,6 +236,32 @@ fn the_pin_button_pins_and_unpins(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The library's button asks to keep it, and says when it is there; it is
+/// left of Pin, away from it too.
+#[gpui::test]
+fn the_library_button_keeps_it_and_says_so(cx: &mut TestAppContext) {
+    let root = temp("library");
+    let (host, cx) = open(cx, "checklist", json!({"items": ["One"]}), &root);
+    click(cx, "genui-library-save");
+    assert_eq!(seen(&host, cx), [Seen::Keep]);
+    let (save, pin) = ["genui-library-save", "genui-pin"]
+        .map(|tool| cx.debug_bounds(tool).unwrap())
+        .into();
+    assert!(save.right() <= pin.left());
+    cx.update(|_, cx| {
+        let view = host.read(cx).view.clone();
+        view.update(cx, |view, cx| {
+            (view.env.kept, view.env.apart) = (true, true);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("genui-library-save").is_none());
+    click(cx, "genui-library-kept");
+    assert_eq!(seen(&host, cx), [Seen::Keep]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn tool_item(id: &str, kind: &str, spec: Value) -> Item {
     Item::Tool {
         call_id: format!("call-{id}"),

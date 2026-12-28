@@ -86,7 +86,10 @@ fn write(folder: &Path, table: &Plain) -> io::Result<PathBuf> {
                 continue;
             }
         };
-        let written = file.write_all(table.to_csv().as_bytes());
+        // On the disk before it has its name: a power cut can't leave it empty.
+        let written = file
+            .write_all(table.to_csv().as_bytes())
+            .and_then(|()| file.sync_all());
         drop(file);
         let written = written.and_then(|()| std::fs::rename(&half, &path));
         if let Err(error) = written {
@@ -151,7 +154,11 @@ fn clean(folder: &Path, panes: &str, now: SystemTime) {
                 .and_then(|then| now.duration_since(then).ok());
             age.is_some_and(|age| age > SPARED)
         });
-        if old && !panes.contains(name) {
+        if panes.contains(name) {
+            // Its day begins when no pane names it any more.
+            let named = std::fs::File::options().append(true).open(path);
+            let _ = named.and_then(|file| file.set_modified(now));
+        } else if old {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -194,6 +201,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn one_a_pane_named_has_its_day_since_it_stopped_being_named() {
+        let dir = crate::TestDir::new();
+        let folder = folder(&dir.0);
+        let file = write(&folder, &table("x")).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        let start = SystemTime::now();
+        clean(&folder, &name, start + HOUR * 100);
+        clean(&folder, "", start + HOUR * 110);
+        assert!(file.exists(), "closed ten hours ago");
+        clean(&folder, "", start + HOUR * 125);
+        assert!(!file.exists());
+    }
+
     #[test]
     fn one_that_cant_be_written_leaves_nothing() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -272,12 +293,13 @@ mod tests {
     fn the_app_cleans_them_as_it_starts(cx: &mut gpui_kit::TestAppContext) {
         let dir = crate::TestDir::new();
         let folder = folder(&dir.0);
-        let [one, two] = ["1", "2"].map(|cell| {
-            let file = write(&folder, &table(cell)).unwrap();
-            let handle = std::fs::File::options().write(true).open(&file).unwrap();
+        let [one, two] = ["1", "2"].map(|cell| write(&folder, &table(cell)).unwrap());
+        let aged = |file: &Path| {
+            let handle = std::fs::File::options().write(true).open(file).unwrap();
             handle.set_modified(SystemTime::now() - HOUR * 30).unwrap();
-            file
-        });
+        };
+        aged(&one);
+        aged(&two);
         let list = dir.0.join("workspaces.json");
         cx.update(|cx| cx.set_global(DataDir(dir.0.clone())));
         let start = || {
@@ -289,11 +311,36 @@ mod tests {
         assert_eq!(start(), (true, true));
         std::fs::remove_dir(&list).unwrap();
         // One it couldn't read was put aside: it may be mended by hand.
-        let named = |path: &Path| path.display().to_string();
+        let named = |path: &Path| serde_json::json!([path]).to_string();
         std::fs::write(&list, named(&two)).unwrap();
         std::fs::write(dir.0.join("workspaces.json.unreadable"), named(&one)).unwrap();
         assert_eq!(start(), (true, true));
         std::fs::remove_file(dir.0.join("workspaces.json.unreadable")).unwrap();
+        // Named until now, it has its day.
+        assert_eq!(start(), (true, true));
+        aged(&one);
         assert_eq!(start(), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_list_cut_short_takes_nothing_away(cx: &mut gpui_kit::TestAppContext) {
+        let dir = crate::TestDir::new();
+        let file = write(&folder(&dir.0), &table("1")).unwrap();
+        let handle = std::fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(SystemTime::now() - HOUR * 30).unwrap();
+        cx.update(|cx| cx.set_global(DataDir(dir.0.clone())));
+        let start = |list: Option<&str>| {
+            if let Some(list) = list {
+                std::fs::write(dir.0.join("workspaces.json"), list).unwrap();
+            }
+            cx.update(super::super::init);
+            cx.run_until_parked();
+            file.exists()
+        };
+        assert!(start(None), "there is no list");
+        for list in ["", r#"{"version":1,"workspaces":[{"name":"a","ta"#] {
+            assert!(start(Some(list)), "{list:?}");
+        }
+        assert!(!start(Some(r#"{"version":1,"workspaces":[]}"#)));
     }
 }

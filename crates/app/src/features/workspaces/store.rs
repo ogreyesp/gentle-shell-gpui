@@ -118,13 +118,14 @@ fn prune(node: Value) -> Option<(Value, bool)> {
 /// the list put aside when it couldn't be read: for who looks for the name of
 /// a file in it, whatever the build that wrote it and the kind of its pane.
 pub fn written(data: &Path) -> std::io::Result<String> {
-    let mut text = String::new();
-    for name in ["workspaces.json", "workspaces.json.unreadable"] {
-        match std::fs::read(data.join(name)) {
-            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
+    let list = std::fs::read(data.join("workspaces.json"))?;
+    // One cut short doesn't say all that is needed.
+    serde_json::from_slice::<serde::de::IgnoredAny>(&list)?;
+    let mut text = String::from_utf8_lossy(&list).into_owned();
+    match std::fs::read(data.join("workspaces.json.unreadable")) {
+        Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
     Ok(text)
 }

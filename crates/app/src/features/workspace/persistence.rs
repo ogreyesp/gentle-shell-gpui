@@ -274,8 +274,12 @@ impl Workspace {
         let pane = self.panes.get(&id)?;
         if let Some(view) = pane.surface_view() {
             let view = view.read(cx);
-            // Another machine's, or with no file yet: it couldn't be found.
-            let session = Some(view.file()?.clone());
+            // Another machine's, or with no file yet: it couldn't be found,
+            // unless the library has it.
+            let session = view.file().cloned();
+            if session.is_none() && !view.is_saved() {
+                return None;
+            }
             return Some(SavedPane {
                 kind: pane.item.kind,
                 cwd: pane.cwd.clone(),
