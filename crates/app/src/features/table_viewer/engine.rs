@@ -17,8 +17,6 @@ pub fn open(source: Source, told: Told) -> Arc<dyn TableData> {
 /// A table for the rows of a query, which come through the other half: from
 /// any thread, until it is dropped. Nothing of them is written with a name of
 /// its own, and closing the table takes them away.
-// Whoever calls it comes apart, with the screen of the databases.
-#[allow(dead_code)]
 pub fn fill(title: String, told: Told) -> (Arc<dyn TableData>, impl RowSink + Send + 'static) {
     let (table, filling) = Table::fill(title, told);
     (Arc::new(table), filling)

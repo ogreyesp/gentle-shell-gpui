@@ -70,13 +70,15 @@ impl TableView {
             Stage::Stopped if !self.changed => {
                 let rows = self.meta.as_ref().map_or(0, |meta| meta.rows);
                 let stopped = said(cx, "tables.stopped", &[("rows", &rows_said(rows, cx))]);
+                // A query never runs again by itself: who ran it says so.
+                let resume = (!self.result).then(|| {
+                    button("table-resume", language::text(cx, "tables.resume"))
+                        .on_click(cx.listener(|this, _, _, cx| this.read_again(cx)))
+                });
                 notes.push(
                     line("table-stopped", Role::Status, stopped, warns)
                         .child(div().flex_1())
-                        .child(
-                            button("table-resume", language::text(cx, "tables.resume"))
-                                .on_click(cx.listener(|this, _, _, cx| this.read_again(cx))),
-                        )
+                        .children(resume)
                         .into_any_element(),
                 );
             }
@@ -179,10 +181,13 @@ impl TableView {
     /// What there is instead of the whole grid.
     pub(super) fn render_no_grid(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Stage::Failed(problem) = &self.stage {
-            let again = button("table-read-again", language::text(cx, "tables.read_again"));
+            let again = (!self.result).then(|| {
+                button("table-read-again", language::text(cx, "tables.read_again"))
+                    .on_click(cx.listener(|this, _, _, cx| this.read_again(cx)))
+            });
             let failed = instead("table-failed", problem_said(problem, cx), None)
                 .child(Icon::new(IconName::CircleAlert).text_color(ui::danger()))
-                .child(again.on_click(cx.listener(|this, _, _, cx| this.read_again(cx))));
+                .children(again);
             return Some(failed.into_any_element());
         }
         self.columns.is_empty().then(|| {

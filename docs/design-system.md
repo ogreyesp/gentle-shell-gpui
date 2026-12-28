@@ -641,6 +641,18 @@ A CSV of any size, or a table of a conversation (`features/table_viewer/view/`; 
 - By its own width at 100 %: under 1060 px Open as text is its icon, and under 900 px so are the header's other buttons; under 680 px the search and the chips have a line of their own and the panel goes over the grid, leaving 48 px of it in sight, where Escape closes it; under 420 px the bars' buttons are their icons too, except Ask the agent.
 - Keyboard: the arrows, Page Up and Down, Home and End (with ⌘ or Ctrl, the first and the last row), Shift to select on the way, Space to select, Enter for the whole cell. Over the first row are the names: Space sorts and Enter opens the menu.
 
+### Databases
+
+The user's databases, only to read (`features/database/view/`; `PaneKind::Database`, `Database` on its tab). The same view in a pane or in a window of its own (`database/window.rs`, on `screen_bg`); one for the app.
+
+- Header (`ui::screen_header`): the connection's name, its version and place, the `info` chip Read only (`Lock`), which is there at every width and on every screen of it, Connections, Connect (`primary`) or Disconnect, and Open in a window or Back to the panel.
+- Notes under it: connecting, what went wrong, the password when it has to be asked for, and the quiet one for a user that could write. A problem is a `well` card with a `danger` edge: the app's words, and the server's own below in `ui::mono()` (`words::problem_card`).
+- Connections: a `card` with a row for each, its state as a word in a `chip`. Removing one asks in its own row. The form is one column of `field`s; its password field is masked, and nothing else of the screen ever has what is in it.
+- Tables, 248 px at the left: a filter and 28 px rows with an icon by kind and about how many rows in `faint`; the one shown on `raised` with its icon in `accent`, and the one the keys are on with a `petal` edge.
+- Tabs (`Role::Tab`): Structure, Data, Diagram and each query. Structure is `card`s of rows: the key's icon in `champagne` or `info`, name and type in `ui::mono()`, and words in `chip`s. A key that leads to another table is a `ghost` button.
+- Query: the kit's editor on `well`, its bar (Run or Stop with the time it takes, the limit, History, and how it ended, in `warning` when rows were left out) and the table viewer under it, which gives the editor 38 % of the height.
+- By its own width at 100 %: under 980 px the header's buttons are their icons, except Connect; under 760 px the header wraps and the tables go to a drawer over the rest, leaving 48 px in sight, which Escape, a press outside or choosing one closes; under 420 px History is its icon too.
+
 ### CPU and memory meter
 
 Off until it is turned on in Configuration › Appearance (`features/resource_meter/`). One title-bar button before Music: each figure in `ui::mono()` with its icon in `muted`, `warning` over half of the computer and `danger` over three quarters, each by itself; the tooltip and the accessible name always say the figures. Its digits keep their width, so no button moves. In a narrow bar the figures give way first and the icons stay; then the whole meter goes, before any button does. The detail (a popover, or its own window) has both figures with the line of the last minutes and the rows by memory.

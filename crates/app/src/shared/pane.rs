@@ -79,6 +79,9 @@ pub enum PaneKind {
     /// A table ([`crate::features::table_viewer::TableView`]); the pane's path
     /// is its file, or the app's copy of a table of a conversation.
     Table,
+    /// The user's databases ([`crate::features::database::DatabaseView`]):
+    /// one screen for the app.
+    Database,
     /// A live browser stage; never part of a saved workspace.
     #[serde(skip)]
     Browser,
@@ -97,6 +100,7 @@ impl PaneKind {
             PaneKind::Artifacts => IconName::Library,
             PaneKind::Surface => IconName::Shapes,
             PaneKind::Table => IconName::Table,
+            PaneKind::Database => IconName::Database,
             PaneKind::Browser => IconName::Globe,
         }
     }
@@ -146,6 +150,8 @@ pub struct PaneFactories {
     pub artifacts: Option<PaneFactory>,
     /// The viewer of a table in a file.
     pub table: Option<PaneFactory>,
+    /// The databases; the folder is only where its tab goes.
+    pub database: Option<PaneFactory>,
 }
 
 impl Global for PaneFactories {}

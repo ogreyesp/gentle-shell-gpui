@@ -793,33 +793,56 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The project's screen and its library in the right rail, beside Usage:
-    /// always there, as the title bar's + isn't with vertical tabs.
-    fn project_buttons(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
-        [
-            self.screen_button(
-                ("rail-project", "workspace.menu.project"),
-                (PaneKind::Project, self.shows_project()),
-                PaletteAction::Project,
-                cx,
-            ),
-            self.screen_button(
-                ("rail-artifacts", "workspace.menu.library"),
-                (PaneKind::Artifacts, self.shows_library()),
-                PaletteAction::Library,
-                cx,
-            ),
-        ]
+    /// The project's screen in the right rail, beside Usage: always there, as
+    /// the title bar's + isn't with vertical tabs.
+    fn project_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = language::text(cx, "workspace.menu.project");
+        self.screen_button(
+            "rail-project",
+            PaneKind::Project,
+            label,
+            self.shows_project(),
+            PaletteAction::Project,
+            cx,
+        )
     }
 
+    /// What the project's library keeps, beside it.
+    fn library_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = language::text(cx, "workspace.menu.library");
+        self.screen_button(
+            "rail-artifacts",
+            PaneKind::Artifacts,
+            label,
+            self.shows_library(),
+            PaletteAction::Library,
+            cx,
+        )
+    }
+
+    /// The databases, beside what the project loads.
+    fn database_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = language::text(cx, "workspace.menu.databases");
+        self.screen_button(
+            "rail-database",
+            PaneKind::Database,
+            label,
+            self.shows_databases(),
+            PaletteAction::Database,
+            cx,
+        )
+    }
+
+    /// The button of a screen that is a pane, `selected` while it shows.
     fn screen_button(
         &self,
-        (id, label): (&'static str, &'static str),
-        (kind, selected): (PaneKind, bool),
+        id: &'static str,
+        kind: PaneKind,
+        label: String,
+        selected: bool,
         action: PaletteAction,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let label = language::text(cx, label);
         h_flex()
             .id(id)
             .debug_selector(move || id.into())
@@ -951,15 +974,22 @@ impl Workspace {
             .map(|tool| self.shortcut_button(tool, placement, cx))
             .collect::<Vec<_>>();
         let mut tools = Vec::new();
-        let mut project = (placement == ToolPlacement::Right).then(|| self.project_buttons(cx));
+        let mut screens = match placement {
+            ToolPlacement::Right => vec![
+                self.project_button(cx),
+                self.library_button(cx),
+                self.database_button(cx),
+            ],
+            _ => Vec::new(),
+        };
         for tool in profile.rail_tools(placement, false) {
             tools.push(self.shortcut_button(tool, placement, cx));
             if tool == LayoutTool::Usage {
-                tools.extend(project.take().into_iter().flatten());
+                tools.append(&mut screens);
             }
         }
         // With Usage somewhere else, after the rest.
-        tools.extend(project.into_iter().flatten());
+        tools.append(&mut screens);
         rail.child(
             // No scrollbar: the kit's thumb (6–8 px plus its inset) is wider
             // than the 4 px beside the 34 px buttons and would cover them.

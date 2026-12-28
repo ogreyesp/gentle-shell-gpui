@@ -41,6 +41,8 @@ pub enum PaletteAction {
     Project,
     /// What the shown project's library keeps of its conversations.
     Library,
+    /// The user's databases: tables, diagram and queries, only to read.
+    Database,
     History,
     Devices,
     Settings,

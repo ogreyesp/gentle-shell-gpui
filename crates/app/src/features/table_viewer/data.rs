@@ -14,9 +14,6 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-// Until the screen of the databases is joined.
-#[allow(unused_imports)]
-pub use filling::Filling;
 pub use gentle_core::table_query::{Problem, Progress};
 
 use gentle_core::table_query::{Cell, Groups, Measure, Query, Row, Source, Summary};

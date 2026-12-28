@@ -69,7 +69,9 @@ pub trait Database: Send + Sync {
         text: &str,
         limit: usize,
         sink: &mut dyn RowSink,
-    ) -> Result<Ran, DbProblem>;
+    ) -> Result<Ran, DbProblem> {
+        self.run(text, limit, sink)
+    }
 }
 
 /// Opens it, in some seconds at most.

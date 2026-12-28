@@ -1477,6 +1477,7 @@ pub(super) mod tests {
                         projects: Default::default(),
                         libraries: Default::default(),
                         tables: Default::default(),
+                        databases: Default::default(),
                         notices: cx.new(|_| Notices::default()),
                         renaming: None,
                         surge: None,
