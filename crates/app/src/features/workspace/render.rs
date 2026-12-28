@@ -340,7 +340,6 @@ impl Render for Workspace {
         }
         // The home shares the web pages with the tabs, and hides the tools not
         // asked for there (the plan leaves them out).
-        let at_home = self.home.is_some();
         let at_command_center = self.shows_home(Home::CommandCenter);
         let maximized = self.maximized_browser(cx);
         let browser_pane_zoom = self.browser_pane_zoom();
