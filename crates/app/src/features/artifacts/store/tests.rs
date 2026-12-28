@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use gentle_core::artifacts::{Artifact, Key, MAX_BYTES, SCHEMA};
+use gentle_core::artifacts::{Artifact, MAX_BYTES, SCHEMA, Unsent};
 use serde_json::{Value, json};
 
-use super::{Refusal, bring_pins, get, list, record_name, remove, save};
+use super::{Followed, Refusal, bring_pins, follow, get, list, remove, save};
 use crate::TestDir;
 
 /// `id` of the conversation `file`, in the project `/w`.
@@ -15,7 +15,7 @@ fn artifact(file: &str, id: &str, updated: u64) -> Artifact {
         title: format!("Title of {id}"),
         version: 1,
         spec: json!({"items": ["One"]}),
-        edits: None,
+        unsent: None,
         folder: "/w".into(),
         session: Some(Path::new("/s").join(file)),
         machine: None,
@@ -23,10 +23,6 @@ fn artifact(file: &str, id: &str, updated: u64) -> Artifact {
         created: updated,
         updated,
     }
-}
-
-fn keep_edits(data: &Path, which: &Key, edits: Option<Value>) -> std::io::Result<()> {
-    super::keep_edits(data, &record_name(&which.file, &which.id), edits)
 }
 
 fn ids(data: &Path) -> Vec<String> {
@@ -86,21 +82,64 @@ fn each_is_found_by_its_conversation_and_its_id() {
     remove(data, &again.key()).unwrap();
 }
 
+/// A record follows its conversation, and is written only when it is there
+/// and shows something else.
 #[test]
-fn the_users_edits_stay_until_they_are_taken_out() {
+fn a_record_follows_only_when_there_is_one() {
     let dir = TestDir::new();
-    let one = artifact("a.jsonl", "plan", 10);
-    let some = || Some(json!({"a": 1}));
-    assert!(keep_edits(&dir.0, &one.key(), some()).is_err());
-    assert!(records(&dir.0).is_empty(), "none is made for them");
-    save(&dir.0, &one).unwrap();
-    keep_edits(&dir.0, &one.key(), some()).unwrap();
-    // The agent goes on.
-    save(&dir.0, &artifact("a.jsonl", "plan", 20)).unwrap();
-    let now = || get(&dir.0, &one.key()).unwrap();
-    assert_eq!((now().edits, now().updated), (some(), 20));
-    keep_edits(&dir.0, &one.key(), None).unwrap();
-    assert_eq!((now().edits, now().updated), (None, 20));
+    let data = &dir.0;
+    let mut now = artifact("a.jsonl", "plan", 10);
+    assert_eq!(follow(data, &now, false).unwrap(), Followed::Gone);
+    assert!(records(data).is_empty(), "none is made");
+    save(data, &now).unwrap();
+    let was = now.clone();
+    now.updated = 20;
+    assert_eq!(follow(data, &now, false).unwrap(), Followed::Same);
+    assert_eq!(get(data, &now.key()), Some(was));
+    // The user changes something: the version is the same one.
+    (now.unsent, now.conversation) = (Some(Unsent::Here), String::new());
+    now.spec = json!({"items": ["One", "Mine"]});
+    assert_eq!(follow(data, &now, false).unwrap(), Followed::Written);
+    let kept = get(data, &now.key()).unwrap();
+    assert_eq!((kept.created, kept.updated), (10, 20));
+    assert_eq!((&kept.spec, kept.unsent), (&now.spec, now.unsent));
+    assert_eq!(kept.conversation, "Plan it", "it has no title yet");
+    // Closed by the agent, its conversation doesn't have it any more: what is
+    // here stays, but for a later version.
+    let mut closed = artifact("a.jsonl", "plan", 30);
+    assert_eq!(follow(data, &closed, true).unwrap(), Followed::Same);
+    assert_eq!(get(data, &now.key()), Some(kept));
+    closed.version = 2;
+    assert_eq!(follow(data, &closed, true).unwrap(), Followed::Written);
+    assert_eq!(get(data, &now.key()).unwrap().unsent, None);
+}
+
+/// Another app, stopped halfway, holds the library: all of those that write
+/// wait for it together, not one after another.
+#[test]
+fn who_waits_does_not_wait_again() {
+    let dir = TestDir::new();
+    let data = &dir.0;
+    save(data, &artifact("a.jsonl", "plan", 1)).unwrap();
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(data.join("artifacts/lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let from = std::time::Instant::now();
+    for id in ["a", "b", "c", "d"] {
+        save(data, &artifact("a.jsonl", id, 1)).unwrap();
+    }
+    let took = from.elapsed();
+    assert!(took >= super::PATIENCE, "it waits: {took:?}");
+    assert!(took < super::PATIENCE + super::PATIENCE / 2, "{took:?}");
+    drop(lock);
+    // Free again, the next one waits for as long.
+    save(data, &artifact("a.jsonl", "e", 1)).unwrap();
+    assert_eq!(ids(data).len(), 6);
+    let busy = super::kept::hold(&super::BUSY);
+    let since = busy.as_ref().and_then(|busy| busy.get(&super::root(data)));
+    assert_eq!(since, None);
 }
 
 /// Whatever a conversation's file or a surface is called.
@@ -155,7 +194,7 @@ fn one_it_cannot_read_is_left_as_it_is() {
         assert_eq!(ids(&dir.0), ["two"], "{text}");
         assert_eq!(get(&dir.0, &one.key()), None);
         assert!(matches!(save(&dir.0, &one), Err(Refusal::Io(_))), "{text}");
-        assert!(keep_edits(&dir.0, &one.key(), None).is_err());
+        assert!(follow(&dir.0, &one, false).is_err());
         assert!(remove(&dir.0, &one.key()).is_err());
         assert_eq!(std::fs::read_to_string(&at).unwrap(), text);
     }
@@ -182,20 +221,6 @@ fn one_that_is_too_big_changes_nothing() {
     assert_eq!(records(&dir.0).len(), 1, "nothing half written");
 }
 
-/// The user's changes hold the whole of it twice: they are never what makes
-/// a record too big, nor what keeps it from following the agent.
-#[test]
-fn the_users_edits_always_fit() {
-    let dir = TestDir::new();
-    let mut one = artifact("a.jsonl", "plan", 1);
-    one.spec = Value::String("x".repeat(MAX_BYTES as usize / 2));
-    save(&dir.0, &one).unwrap();
-    let edits = Some(json!({"base": one.spec, "working": one.spec, "from": one.spec}));
-    keep_edits(&dir.0, &one.key(), edits.clone()).unwrap();
-    save(&dir.0, &one).unwrap();
-    assert_eq!(get(&dir.0, &one.key()).unwrap().edits, edits);
-}
-
 /// The folder is the same one through a link to it, and after it is gone.
 #[cfg(unix)]
 #[test]
@@ -217,8 +242,7 @@ fn a_folder_reached_another_way_is_the_same_project() {
     assert_eq!(get(&dir.0, &kept[0].key()).as_ref(), Some(&kept[0]));
 }
 
-/// Two copies of the app write at once: every record is there, and the edits
-/// one keeps aren't lost to the version the other writes.
+/// Two copies of the app write at once: every record is there, and whole.
 #[test]
 fn two_at_once_lose_nothing() {
     let dir = TestDir::new();
@@ -231,10 +255,11 @@ fn two_at_once_lose_nothing() {
             scope.spawn(move || {
                 for n in 0..40 {
                     save(data, &artifact("a.jsonl", &format!("{copy}-{n}"), 1)).unwrap();
-                    if copy == 0 {
-                        save(data, &artifact("a.jsonl", "shared", n + 2)).unwrap();
-                    } else {
-                        keep_edits(data, of_it, Some(json!(n))).unwrap();
+                    let mut one = artifact("a.jsonl", "shared", n + 2);
+                    one.version = copy * 100 + n;
+                    match copy {
+                        0 => save(data, &one).unwrap(),
+                        _ => assert_eq!(follow(data, &one, false).unwrap(), Followed::Written),
                     }
                     assert!(get(data, of_it).is_some(), "never half of it");
                 }
@@ -243,7 +268,7 @@ fn two_at_once_lose_nothing() {
     });
     let now = get(data, of_it).unwrap();
     assert_eq!((now.created, now.updated), (1, 41));
-    assert_eq!(now.edits, Some(json!(39)));
+    assert_eq!(now.version % 100, 39, "the last of one or of the other");
     assert_eq!(ids(data).len(), 81);
     assert_eq!(records(data).len(), 81, "nothing half written stays");
 }
@@ -323,6 +348,34 @@ fn the_pins_there_were_go_in_once() {
     assert_eq!((bring_pins(&dir.0), ids(&dir.0).len()), (0, 0), "only once");
 }
 
+/// They go in with the changes that weren't sent and their conversation keeps,
+/// done over what the agent showed since.
+#[test]
+fn the_pins_there_were_go_in_with_their_changes() {
+    let dir = TestDir::new();
+    let a = dir.0.join("a.jsonl");
+    let list = |version: u64, items: Value| {
+        json!({"id": "plan", "version": version, "kind": "checklist", "title": "Plan",
+            "spec": {"items": items}})
+    };
+    let first = json!([{"id": "one", "label": "One"}]);
+    let more = json!([{"id": "one", "label": "One"}, {"id": "two", "label": "Two"}]);
+    conversation(&a, "/w", &[list(1, first.clone()), list(2, more)]);
+    let pins = json!({"sessions": {a.to_str().unwrap(): ["plan"]}});
+    std::fs::write(dir.0.join("genui-pins.json"), pins.to_string()).unwrap();
+    let entry = json!({"kind": "checklist", "version": 1, "base": {"items": first},
+        "working": {"items": [{"id": "one", "label": "Mine"}]}});
+    let edits = json!({"sessions": {a.to_str().unwrap(): {"plan": entry}}});
+    std::fs::write(dir.0.join("genui-edits.json"), edits.to_string()).unwrap();
+    assert_eq!(bring_pins(&dir.0), 1);
+    let kept = super::list(&dir.0, Path::new("/w")).remove(0);
+    let labels: Vec<_> = [0, 1]
+        .map(|at| kept.spec["items"][at]["label"].clone())
+        .into();
+    assert_eq!((kept.version, kept.unsent), (2, Some(Unsent::Here)));
+    assert_eq!(labels, ["Mine", "Two"]);
+}
+
 /// One whose record can't be read doesn't keep the rest from going in, nor
 /// from being done: what is taken out later doesn't come back at each start.
 #[test]
@@ -379,8 +432,7 @@ fn a_pin_that_cannot_be_written_waits() {
 fn it_goes_to_the_folder_it_is_saved_in() {
     let dir = TestDir::new();
     let data = &dir.0;
-    let mut one = artifact("a.jsonl", "plan", 10);
-    one.edits = Some(json!({"base": 1}));
+    let one = artifact("a.jsonl", "plan", 10);
     save(data, &one).unwrap();
     let there = |folder: &str| list(data, Path::new(folder));
     let mut other = artifact("a.jsonl", "plan", 20);
@@ -391,7 +443,7 @@ fn it_goes_to_the_folder_it_is_saved_in() {
         (there("/w").len(), kept.len(), records(data).len()),
         (0, 1, 1)
     );
-    assert_eq!((kept[0].created, &kept[0].edits), (10, &one.edits));
+    assert_eq!(kept[0].created, 10);
     // Known by its old folder too: a pane open since before.
     assert_eq!(get(data, &one.key()).as_ref(), Some(&kept[0]));
     // Halfway there was a copy in each: the last one is it.
@@ -409,14 +461,14 @@ fn it_goes_to_the_folder_it_is_saved_in() {
     assert_eq!(records(data).len(), 0);
 }
 
-/// A move that was cut short leaves a copy in the old folder: what is crossed
-/// out of one doesn't come back from the other.
+/// A move that was cut short leaves a copy in the old folder: following goes
+/// on in one, and the others go.
 #[test]
-fn what_is_crossed_out_does_not_come_back_from_a_copy() {
+fn what_a_copy_has_does_not_come_back() {
     let dir = TestDir::new();
     let data = &dir.0;
     let mut one = artifact("a.jsonl", "plan", 10);
-    one.edits = Some(json!({"base": 1}));
+    one.unsent = Some(Unsent::Here);
     save(data, &one).unwrap();
     let path = records(data).pop().unwrap();
     for copy in ["0000000000000000", "ffffffffffffffff"] {
@@ -424,11 +476,10 @@ fn what_is_crossed_out_does_not_come_back_from_a_copy() {
         std::fs::create_dir(&old).unwrap();
         std::fs::copy(&path, old.join(path.file_name().unwrap())).unwrap();
     }
-    keep_edits(data, &one.key(), None).unwrap();
+    one.unsent = None;
+    assert_eq!(follow(data, &one, false).unwrap(), Followed::Written);
     assert_eq!(records(data).len(), 1);
-    one.edits = None;
-    save(data, &one).unwrap();
-    assert_eq!(get(data, &one.key()).unwrap().edits, None);
+    assert_eq!(get(data, &one.key()), Some(one));
 }
 
 /// One saved meanwhile isn't written over, and a list that can't be read now

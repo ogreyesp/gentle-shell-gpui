@@ -302,8 +302,9 @@ macro_rules! edits {
 }
 
 impl Body {
-    fn parse(kind: &str, spec: &Value, cx: &App) -> Result<Body, Vec<String>> {
-        Ok(match kind {
+    /// `None` for a kind that isn't a panel's.
+    pub(super) fn read(kind: &str, spec: &Value) -> Result<Option<Body>, Vec<String>> {
+        Ok(Some(match kind {
             "table" => Body::Table(TableState::new(Table::parse(spec)?)),
             "form" => Body::Form(FormState::new(Form::parse(spec)?)),
             "checklist" => Body::Checklist(ChecklistState::new(Checklist::parse(spec)?)),
@@ -314,12 +315,14 @@ impl Body {
             "erd" => Body::Erd(ErdState::new(erd::Erd::parse(spec)?)),
             "state" => Body::State(MachineState::new(states::Machine::parse(spec)?)),
             "timeline" => Body::Timeline(TimelineState::new(timeline::Timeline::parse(spec)?)),
-            other => {
-                return Err(vec![format!(
-                    "{} \"{other}\"",
-                    language::text(cx, "genui.panel.unknown_kind")
-                )]);
-            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn parse(kind: &str, spec: &Value, cx: &App) -> Result<Body, Vec<String>> {
+        Self::read(kind, spec)?.ok_or_else(|| {
+            let unknown = language::text(cx, "genui.panel.unknown_kind");
+            vec![format!("{unknown} \"{kind}\"")]
         })
     }
 
@@ -349,7 +352,12 @@ impl Body {
     }
 
     /// See [`PanelView::restore`].
-    fn restore(&mut self, kept: &Value, versions: &[(u64, &Value)], under: bool) -> Value {
+    pub(super) fn restore(
+        &mut self,
+        kept: &Value,
+        versions: &[(u64, &Value)],
+        under: bool,
+    ) -> Value {
         fn put<S: Editable>(
             edits: &mut Edits<S>,
             parse: fn(&Value) -> Result<S, Vec<String>>,
@@ -384,41 +392,6 @@ impl Body {
             Body::State(s) => put(&mut s.edits, states::Machine::parse, entry),
             Body::Timeline(s) => put(&mut s.edits, timeline::Timeline::parse, entry),
             Body::Form(_) | Body::Chart(_) | Body::Mermaid(_) => kept.clone(),
-        }
-    }
-
-    /// Do here, over the edits there are, what turned `from` into `to`: how
-    /// much of it can't be, for what the agent did since.
-    fn redo(&mut self, from: &Value, to: &Value) -> usize {
-        fn go<S: Editable>(
-            edits: &mut Edits<S>,
-            parse: fn(&Value) -> Result<S, Vec<String>>,
-            (from, to): (&Value, &Value),
-        ) -> usize {
-            let (Ok(mut from), Ok(to)) = (parse(from), parse(to)) else {
-                return 1;
-            };
-            let mut lost = 0;
-            for step in S::steps(&from, &to) {
-                let refused = edits.edit(&S::onto(&step, &from, edits.working()));
-                let _ = from.apply(&step);
-                // One that is already here is refused as where it was made.
-                let again = from.clone().apply(&step);
-                lost += usize::from(refused.is_err() && refused != again);
-            }
-            lost
-        }
-        let both = (from, to);
-        match self {
-            Body::Table(s) => go(&mut s.edits, Table::parse, both),
-            Body::Checklist(s) => go(&mut s.edits, Checklist::parse, both),
-            Body::Kanban(s) => go(&mut s.edits, Board::parse, both),
-            Body::Review(s) => go(&mut s.edits, Review::parse, both),
-            Body::Sequence(s) => go(&mut s.edits, sequence::Sequence::parse, both),
-            Body::Erd(s) => go(&mut s.edits, erd::Erd::parse, both),
-            Body::State(s) => go(&mut s.edits, states::Machine::parse, both),
-            Body::Timeline(s) => go(&mut s.edits, timeline::Timeline::parse, both),
-            Body::Form(_) | Body::Chart(_) | Body::Mermaid(_) => 0,
         }
     }
 
@@ -622,7 +595,7 @@ impl Body {
 
 /// The versions of the surface `id` that `items` show, since it was last
 /// shown anew: a closed one's numbers start over.
-fn versions<'a>(items: &'a [Item], id: &str) -> Vec<(u64, &'a Value)> {
+pub(super) fn versions<'a>(items: &'a [Item], id: &str) -> Vec<(u64, &'a Value)> {
     let mut versions = Vec::new();
     for item in items {
         let (Item::Tool { details, .. } | Item::Custom { details, .. }) = item else {
@@ -920,10 +893,11 @@ impl PanelView {
         }
     }
 
-    /// Nothing to edit: the app's own list (the todo list), or a checklist
-    /// whose items come from live data.
+    /// Nothing to edit: the app's own list (the todo list), one opened from
+    /// the project's library, or a checklist whose items come from live data.
     pub(super) fn locked(&self) -> bool {
         self.read_only
+            || self.env.saved
             || matches!(&self.body, Some(Body::Checklist(s)) if s.edits.base().live.is_some())
     }
 
@@ -970,16 +944,6 @@ impl PanelView {
         body.restore(kept, &versions(items, &self.id), under)
     }
 
-    /// See [`Body::redo`].
-    pub(super) fn redo_steps(&mut self, from: &Value, to: &Value, cx: &mut Context<Self>) -> usize {
-        self.refused = None;
-        if matches!(self.send, SendState::Failed(_) | SendState::Sent) {
-            self.send = SendState::Idle;
-        }
-        cx.notify();
-        self.body.as_mut().map_or(0, |body| body.redo(from, to))
-    }
-
     /// Another conversation takes this one's place: the edits kept for this
     /// one don't go with it, not even through undo.
     pub(super) fn drop_edits(&mut self, cx: &mut Context<Self>) {
@@ -1014,6 +978,11 @@ impl PanelView {
         };
         cx.emit(DiagramEvent::Send(command));
         cx.notify();
+    }
+
+    /// Whether there is an agent to ask about it.
+    pub(super) fn asks(&self) -> bool {
+        !self.env.saved
     }
 
     /// "Ask about this": put a reference to `subject` in the composer.
@@ -1090,10 +1059,12 @@ impl PanelView {
         let add = match &self.body {
             Some(Body::Checklist(_)) if !locked => Some(language::text(cx, "genui.panel.add_item")),
             Some(Body::Kanban(_)) if !locked => Some(language::text(cx, "genui.panel.add_card")),
-            Some(Body::Sequence(_)) => Some(language::text(cx, "genui.panel.add_participant")),
-            Some(Body::Erd(_)) => Some(language::text(cx, "genui.panel.add_table")),
-            Some(Body::State(_)) => Some(language::text(cx, "genui.panel.add_state")),
-            Some(Body::Timeline(_)) => Some(language::text(cx, "genui.panel.add_task")),
+            Some(Body::Sequence(_)) if !locked => {
+                Some(language::text(cx, "genui.panel.add_participant"))
+            }
+            Some(Body::Erd(_)) if !locked => Some(language::text(cx, "genui.panel.add_table")),
+            Some(Body::State(_)) if !locked => Some(language::text(cx, "genui.panel.add_state")),
+            Some(Body::Timeline(_)) if !locked => Some(language::text(cx, "genui.panel.add_task")),
             _ => None,
         };
         // A checklist the agent wrote can become a plan the user runs.
@@ -1181,7 +1152,7 @@ impl PanelView {
                             ),
                         )
                     })
-                    .when(matches!(self.body, Some(Body::Review(_))), |d| {
+                    .when(!locked && matches!(self.body, Some(Body::Review(_))), |d| {
                         d.child(
                             div()
                                 .debug_selector(|| "genui-review-accept-all".into())
@@ -1345,7 +1316,9 @@ impl PanelView {
             .border_t_1()
             .border_color(ui::border())
             .text_size(rems(12. / 16.));
-        if let Some(Body::Form(form)) = &self.body {
+        if let Some(Body::Form(form)) = &self.body
+            && !self.locked()
+        {
             return self.form_footer(form, footer, cx).into_any_element();
         }
         if let Some(refused) = &self.refused {
@@ -1508,6 +1481,9 @@ impl PanelView {
     /// The footer's hint while nothing is pending.
     fn hint(&self, cx: &App) -> String {
         match &self.body {
+            Some(body) if self.env.saved && !matches!(body, Body::Mermaid(_)) => {
+                language::text(cx, "genui.saved.hint")
+            }
             Some(Body::Checklist(_)) if self.read_only => {
                 language::text(cx, "genui.panel.hint.todo")
             }

@@ -280,6 +280,9 @@ impl PanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.locked() {
+            return cx.notify();
+        }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
         let subscription = cx.subscribe_in(
             &input,
@@ -325,6 +328,46 @@ impl PanelView {
             Some(Body::Timeline(_)) => self.timeline_text(&edit.target, text, cx),
             _ => {}
         }
+    }
+
+    /// The pointer over what is dragged, unless it can only be looked at.
+    pub(super) fn grab_cursor(&self) -> CursorStyle {
+        match self.locked() {
+            true => CursorStyle::PointingHand,
+            false => CursorStyle::OpenHand,
+        }
+    }
+
+    /// The choices of a detail, or only the one it has when it can't be
+    /// changed. See [`pills`].
+    pub(super) fn pills(
+        &self,
+        id: &'static str,
+        choices: &[&'static str],
+        current: &str,
+        on_pick: impl Fn(&mut PanelView, &'static str, &mut Context<PanelView>) + Clone + 'static,
+        cx: &mut Context<PanelView>,
+    ) -> AnyElement {
+        if !self.locked() {
+            return pills(id, choices, current, on_pick, cx);
+        }
+        let own = choices.iter().find(|choice| **choice == current);
+        let chip = own.map(|own| ui::chip(*own, ui::muted()));
+        gpui_kit::component::h_flex()
+            .children(chip)
+            .into_any_element()
+    }
+
+    /// The island's actions: secondary buttons in a row; none in one that is
+    /// only looked at.
+    pub(super) fn actions(&self, buttons: Vec<ActionButton>) -> Option<AnyElement> {
+        (!self.locked()).then(|| {
+            gpui_kit::component::h_flex()
+                .flex_wrap()
+                .gap_1()
+                .children(buttons)
+                .into_any_element()
+        })
     }
 
     /// Keys the canvas kinds share: Escape closes a rename or clears the
@@ -391,7 +434,7 @@ pub(super) fn details(
 
 /// A row of choice pills (the current one in `accent`), each with its
 /// `debug_selector` `"{id}-{value}"`.
-pub(super) fn pills(
+fn pills(
     id: &'static str,
     choices: &[&'static str],
     current: &str,
@@ -434,16 +477,7 @@ pub(super) fn pills(
         .into_any_element()
 }
 
-/// The island's actions: secondary buttons in a row.
-pub(super) fn actions(buttons: Vec<ActionButton>) -> AnyElement {
-    gpui_kit::component::h_flex()
-        .flex_wrap()
-        .gap_1()
-        .children(buttons)
-        .into_any_element()
-}
-
-/// A secondary button for [`actions`].
+/// A secondary button for [`PanelView::actions`].
 pub(super) fn action(
     id: &'static str,
     icon: IconName,

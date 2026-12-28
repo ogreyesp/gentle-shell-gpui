@@ -14,8 +14,9 @@
 //! the conversation's side panel ([`GenUi::pin`]), that panel's width
 //! (`pinned.rs`), which are in a window of their own or in a pane
 //! (`apart.rs`), the edits not sent yet ([`unsent::Unsent`]) and saved
-//! templates (`store.rs`). What the project's library keeps of a surface is
-//! drawn by the same views, without its conversation (`saved.rs`).
+//! templates (`store.rs`). What the project's library keeps of a surface
+//! comes from here, and is drawn by the same views without its conversation,
+//! only to be looked at (`saved.rs`).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -38,7 +39,6 @@ mod extension;
 mod form;
 mod html;
 mod kanban;
-mod lent;
 mod live;
 mod mermaid;
 pub mod mode;
@@ -48,6 +48,8 @@ mod pane;
 mod panel;
 pub mod pinned;
 mod pointer;
+#[cfg(test)]
+pub(crate) mod probe;
 mod refs;
 mod review;
 mod saved;
@@ -74,10 +76,11 @@ pub use mermaid::{MERMAID, mermaid_title};
 pub use pane::{Left, SurfacePane, SurfacePaneEvent, is_surface_id};
 pub use panel::PanelView;
 use pinned::Place;
+pub use saved::{Told, shown_ids};
 pub use share::{diagram_places, library_tool};
 #[cfg(test)]
 pub use store::StoreDir;
-pub use store::dir as data_dir;
+pub use store::{dir as data_dir, edits as unsent_edits};
 pub use templates::{TemplatesEvent, TemplatesView};
 
 use crate::features::artifacts::store::Kept;
@@ -336,9 +339,6 @@ pub struct GenUi {
     closed: HashSet<usize>,
     /// The ids of those not shown again since.
     ended: HashSet<String>,
-    /// The ids of those that were, and are shown again: they can be another
-    /// thing by the same name.
-    anew: HashSet<String>,
     expanded: Option<String>,
     /// Something is drawn over the conversation, or it isn't on screen.
     obscured: bool,
@@ -400,27 +400,6 @@ pub struct GenUi {
     pub kept: Kept,
 }
 
-/// The last version `items` have of each surface whose id `wanted` says, as
-/// the agent wrote it. Closed, it is the one before that.
-pub fn latest(items: &[Item], wanted: impl Fn(&str) -> bool) -> HashMap<String, Snapshot> {
-    let mut found = HashMap::new();
-    for item in items.iter().rev() {
-        let details = match item {
-            Item::Tool { name, details, .. } if name == genui::TOOL => details,
-            Item::Custom { kind, details, .. } if kind == genui::EVENT_MESSAGE => details,
-            _ => continue,
-        };
-        let id = details["id"].as_str().unwrap_or_default();
-        if details["closed"] == true || found.contains_key(id) || !wanted(id) {
-            continue;
-        }
-        if let Some(snapshot) = genui::snapshot(details) {
-            found.insert(snapshot.id.clone(), snapshot);
-        }
-    }
-    found
-}
-
 /// Whether `item` carries a surface version (or will).
 fn is_surface(item: &Item) -> bool {
     match item {
@@ -454,12 +433,11 @@ impl GenUi {
         self.news = true;
         // The surfaces about to go or change kind take their edits along.
         self.note_edits(cx);
-        self.leave_diagrams(cx);
+        self.kept.note_sync();
         // Each id's latest version and live card, in conversation order.
         let mut latest: HashMap<String, Snapshot> = HashMap::new();
         let mut homes: HashMap<String, usize> = HashMap::new();
         self.closed.clear();
-        let mut anew: HashSet<String> = HashSet::new();
         for (ix, item) in items.iter().enumerate() {
             let (snapshot, args, inserted) = match item {
                 Item::Tool {
@@ -491,7 +469,6 @@ impl GenUi {
             if let Some(snapshot) = snapshot {
                 if snapshot.closed {
                     self.closed.insert(ix);
-                    anew.insert(snapshot.id.clone());
                 }
                 latest.insert(snapshot.id.clone(), snapshot);
             }
@@ -499,12 +476,13 @@ impl GenUi {
         self.homes = homes.into_iter().map(|(id, ix)| (ix, id)).collect();
         // One in its own window stays there until the agent closes it: the
         // part of the conversation that is loaded may not have it.
+        let ended = self.ended.clone();
+        let here: HashSet<String> = self.surfaces.keys().cloned().collect();
         if self.older {
             latest.retain(|id, _| !self.is_apart(id));
         } else {
             let ended = latest.values().filter(|snapshot| snapshot.closed);
             self.ended = ended.map(|snapshot| snapshot.id.clone()).collect();
-            self.anew = anew;
         }
         let gone: Vec<String> = self
             .surfaces
@@ -523,24 +501,16 @@ impl GenUi {
         }
         for (id, snapshot) in latest {
             if snapshot.closed {
-                self.closed_with(&id, cx);
-                // Its record stays, with the last one before that.
-                if !self.older && self.kept.follows(&id) {
-                    let last = self::latest(items, |other| other == id);
-                    last.values().for_each(|last| self.kept.follow(last));
+                if !self.older && !ended.contains(&id) {
+                    self.tell_closed(&id, here.contains(&id), items);
                 }
+                self.unsent.forget(&id);
                 continue;
-            }
-            if !self.older {
-                self.kept.follow(&snapshot);
             }
             match self.surfaces.get(&id) {
                 Some(surface) if surface.fits(&snapshot.kind, cx) => {
                     if surface.set_snapshot(&snapshot, reset, cx) {
                         self.unsent.owe(&id);
-                    } else if self.unsent.took.contains_key(&id) {
-                        // A diagram whose changes the agent may have now.
-                        self.edited(id);
                     }
                 }
                 _ => {
@@ -550,7 +520,6 @@ impl GenUi {
                     let surface = Surface::new(&snapshot, cx);
                     surface.set_env(self.root.as_deref(), self.pins.contains(&id), cx);
                     self.kept.meet(&id);
-                    self.kept.ask(&id);
                     surface.set_kept(self.kept.has(&id), cx);
                     if let Surface::Panel(view) = &surface {
                         let env = self.live.clone();
@@ -574,10 +543,7 @@ impl GenUi {
 
     /// Whether the items the next [`Self::sync`] reads are older pages.
     pub fn set_older(&mut self, older: bool) {
-        if std::mem::replace(&mut self.older, older) && !older {
-            // What was left meanwhile in the library is for now.
-            self.kept.ask_all();
-        }
+        self.older = older;
     }
 
     /// The agent's surfaces there are, by their ids.

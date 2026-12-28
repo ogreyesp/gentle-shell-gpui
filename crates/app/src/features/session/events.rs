@@ -1383,6 +1383,7 @@ impl SessionView {
             DiagramEvent::Edited => {
                 self.genui.edited(surface.id(cx));
                 self.keep_edits(cx);
+                self.library_edited(cx);
             }
             // A kanban card's Stop: the same `cancel_subagent` as the agents panel.
             DiagramEvent::CancelSubagent(id) => self.stop_agent(id, cx),

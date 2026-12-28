@@ -521,7 +521,6 @@ impl SessionView {
         cx.on_app_quit(|this, cx| {
             this.genui.save_edits(cx);
             this.finish_library(cx);
-            crate::features::artifacts::store::desk::flush(cx);
             async {}
         })
         .detach();
@@ -635,10 +634,6 @@ impl SessionView {
             // Something went in the project's library or was taken out.
             cx.observe_global::<crate::features::artifacts::store::Changed>(|this, cx| {
                 this.library_changed(cx)
-            }),
-            // What it keeps was changed there.
-            cx.observe_global::<crate::features::artifacts::store::desk::Desk>(|this, cx| {
-                this.take_left(cx)
             }),
             // A language chosen later: the composer and the pickers keep
             // the prompt they were made with until they are given the new one,
@@ -1251,6 +1246,12 @@ impl SessionView {
     pub(crate) fn unmark(&mut self, cx: &mut Context<Self>) {
         self.had_messages = None;
         self.sync_chrome(cx);
+    }
+
+    /// The live surface `id`, of any kind.
+    #[cfg(test)]
+    pub(crate) fn surface_of(&self, id: &str) -> Option<crate::features::genui::Surface> {
+        self.genui.surface(id).cloned()
     }
 
     /// Load the conversation saved in `file`, as a start does before its

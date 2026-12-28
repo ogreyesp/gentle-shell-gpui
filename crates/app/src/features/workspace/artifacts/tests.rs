@@ -1,13 +1,13 @@
 //! The library in the window: one list for each folder and the ways in; what
-//! is opened from it, in a pane or a window, without its conversation; and
-//! how the live one takes its place with nothing lost.
+//! is opened from it, in a pane or a window, only to look at it; and how the
+//! live one takes its place.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gentle_core::artifacts::{Artifact, Key, MERMAID, TABLE};
+use gentle_core::artifacts::{Artifact, Key, MERMAID, TABLE, Unsent};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
@@ -27,6 +27,9 @@ use crate::shared::pane::{PaneFactories, PaneKind};
 
 mod edits;
 mod elsewhere;
+mod looked_at;
+mod times;
+mod walk;
 
 const SAVED: &str = "genui-saved";
 const SAID: &str = "genui-saved-said";
@@ -120,14 +123,24 @@ fn click_away(cx: &mut VisualTestContext, selector: &'static str) {
 
 /// A conversation in which the agent showed `details`.
 fn conversation(file: &Path, details: &Value) {
-    let args = json!({"action": "show", "id": details["id"], "kind": details["kind"]});
-    let messages = [
-        json!({"role": "user", "content": "plan it"}),
-        json!({"role": "assistant", "stopReason": "toolUse", "content": [
-            {"type": "toolCall", "id": "t1", "name": gentle_core::genui::TOOL, "arguments": args}]}),
-        json!({"role": "toolResult", "toolCallId": "t1", "isError": false,
+    conversation_of(file, std::slice::from_ref(details));
+}
+
+/// One in which it showed each of `shown`.
+fn conversation_of(file: &Path, shown: &[Value]) {
+    let mut messages = vec![json!({"role": "user", "content": "plan it"})];
+    for (at, details) in shown.iter().enumerate() {
+        let args = json!({"action": "show", "id": details["id"], "kind": details["kind"]});
+        let call = format!("t{at}");
+        messages.push(
+            json!({"role": "assistant", "stopReason": "toolUse", "content": [{"type": "toolCall",
+            "id": call, "name": gentle_core::genui::TOOL, "arguments": args}]}),
+        );
+        messages.push(
+            json!({"role": "toolResult", "toolCallId": call, "isError": false,
             "content": [{"type": "text", "text": "ok"}], "details": details}),
-    ];
+        );
+    }
     let head = json!({"type": "session", "version": 3, "id": "a", "cwd": "/w",
         "timestamp": "2026-01-01T00:00:00.000Z"});
     let mut text = format!("{head}\n");
@@ -173,14 +186,23 @@ impl Test {
         self.keep("plan", "kanban", "Plan", "pagos")
     }
 
-    /// The record's edits, and those the conversation keeps.
-    fn edits(&self, which: &Key) -> (bool, bool) {
-        let record = store::get(&self.data(), which).unwrap().edits.is_some();
+    fn record(&self, which: &Key) -> Artifact {
+        store::get(&self.data(), which).expect("its record")
+    }
+
+    /// The card `id` of the board `which`, as its record has it.
+    fn card(&self, which: &Key, id: &str) -> Value {
+        let spec = self.record(which).spec;
+        let mut cards = spec["cards"].as_array().unwrap().iter();
+        cards.find(|it| it["id"] == id).expect(id).clone()
+    }
+
+    /// Whether the conversation of `which` keeps changes of it.
+    fn keeps(&self, which: &Key) -> bool {
         let kept = std::fs::read_to_string(self.data().join("genui-edits.json"));
         let kept: Value = serde_json::from_str(&kept.unwrap_or_default()).unwrap_or_default();
-        let of = |file: &PathBuf| kept["sessions"][file.to_string_lossy().as_ref()].clone();
         let file = self.dir.0.join(&which.file);
-        (record, !of(&file)[&which.id].is_null())
+        !kept["sessions"][file.to_string_lossy().as_ref()][&which.id].is_null()
     }
 
     fn settle(&mut self) {
@@ -308,6 +330,37 @@ impl Test {
         session
     }
 
+    /// Open the conversation `name` in a tab of its own.
+    fn conv(&mut self, name: &str) -> Entity<SessionView> {
+        let (file, folder) = (self.file(name), self.folder());
+        self.ws.update_in(&mut self.cx, |ws, window, cx| {
+            ws.go_to_conversation(file, folder, None, window, cx)
+        });
+        self.loaded()
+    }
+
+    fn pane_of(&self, session: &Entity<SessionView>) -> PaneId {
+        self.ws.read_with(&self.cx, |ws, _| {
+            let mut panes = ws.panes.iter();
+            let own = panes.find(|(_, pane)| pane.session.as_ref() == Some(session));
+            *own.unwrap().0
+        })
+    }
+
+    /// Close the tab of `session`.
+    fn close_conv(&mut self, session: Entity<SessionView>) {
+        let agent = self.pane_of(&session);
+        drop(session);
+        self.close(agent);
+    }
+
+    /// The changes to be sent of the live surface `id`.
+    fn pending(&mut self, session: &Entity<SessionView>, id: &str) -> usize {
+        self.settle();
+        let live = session.read_with(&self.cx, |view, _| view.surface_panel(id));
+        live.read_with(&self.cx, |panel, _| panel.pending())
+    }
+
     /// Move the first card a column on.
     fn move_card(&mut self) {
         self.click(CARD);
@@ -326,16 +379,6 @@ impl Test {
         let said = nodes.find(|node| node["element_id"] == format!("Name({SAID:?})"));
         let said = said.expect("the line");
         said["aria"]["label"].as_str().unwrap().to_string()
-    }
-
-    fn undo(&mut self) {
-        let undo = if cfg!(target_os = "macos") {
-            "cmd-z"
-        } else {
-            "ctrl-z"
-        };
-        self.cx.simulate_keystrokes(undo);
-        self.settle();
     }
 
     /// The app closes and opens again on what it saved.
@@ -504,61 +547,6 @@ fn a_press_opens_it_without_its_conversation(cx: &mut TestAppContext) {
     assert!(!t.drawn(CARD));
 }
 
-/// What needs the agent says to open the conversation, and nothing of the
-/// session is asked for.
-#[gpui_kit::test]
-fn it_sends_nothing(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    let which = t.board();
-    t.open(&which, None);
-    t.move_card();
-    t.click(SEND);
-    assert!(t.drawn("genui-panel-send-error"), "it says why");
-    assert!(t.drawn(SEND), "and keeps the change");
-    let view = t.view();
-    let ask = |t: &mut Test, event: DiagramEvent| {
-        t.cx.update(|window, cx| window.clear_notifications(cx));
-        t.wait();
-        view.update(&mut t.cx, |view, cx| view.ask(event, cx));
-        t.notes()
-    };
-    assert_eq!(ask(&mut t, DiagramEvent::Ask("About it".into())), 1);
-    assert_eq!(ask(&mut t, DiagramEvent::Request("/x".into())), 1);
-    assert_eq!(ask(&mut t, DiagramEvent::Expand), 0);
-}
-
-/// A page of the library runs, and what it tells the agent goes nowhere: a
-/// message says so, and what it notes by itself doesn't.
-#[gpui_kit::test]
-fn a_page_is_refused_too(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    let mut kept = artifact("page", "html", "Página", "pagos", 3600);
-    (kept.folder, kept.session) = (t.folder(), Some(t.file("pagos")));
-    kept.spec = json!({"html": "<p>hi</p>"});
-    t.keep_this(&kept);
-    std::fs::write(t.file("pagos"), "").unwrap();
-    t.open(&kept.key(), None);
-    assert!(t.drawn(SAVED) && t.drawn("genui-html-page"));
-    let view = t.view();
-    let send = |t: &mut Test, op: &str| {
-        let change = json!({"op": op});
-        let command =
-            gentle_core::genui::event_command_json("page", 1, &[change], &[], &json!({}), None);
-        view.update(&mut t.cx, |view, cx| {
-            view.ask(DiagramEvent::Send(command), cx)
-        });
-        t.settle();
-    };
-    send(&mut t, "context");
-    send(&mut t, "message");
-    // Asking to be closed, it doesn't open anybody's conversation.
-    let before = t.agents();
-    view.update(&mut t.cx, |view, cx| {
-        view.ask(DiagramEvent::Apart(false), cx)
-    });
-    assert_eq!((t.panes(PaneKind::Surface), t.agents()), (vec![], before));
-}
-
 #[gpui_kit::test]
 fn it_goes_to_a_window_and_back(cx: &mut TestAppContext) {
     let mut t = start(cx);
@@ -667,8 +655,7 @@ fn a_diagram_of_an_answer_opens_as_one(cx: &mut TestAppContext) {
     assert!(t.drawn(SAVED) && t.drawn("mermaid-picture"));
 }
 
-/// The table of an agent goes on to the viewer with the user's edits, as from
-/// its conversation.
+/// The table of an agent goes on to the viewer, as from its conversation.
 #[gpui_kit::test]
 fn the_table_of_a_surface_goes_on_to_the_viewer(cx: &mut TestAppContext) {
     let mut t = start(cx);
@@ -680,77 +667,37 @@ fn the_table_of_a_surface_goes_on_to_the_viewer(cx: &mut TestAppContext) {
     assert_eq!(t.title(tables[0]), "Riesgos");
 }
 
-// ── Its edits and its conversation ──────────────────────────────────────────
+// ── And its conversation ───────────────────────────────────────────────────
 
 /// The button opens the conversation beside it, and once it is loaded its
-/// live surface is drawn in the same pane, with what was changed.
+/// live surface is drawn in the same pane, where it can be changed.
 #[gpui_kit::test]
-fn the_live_one_takes_its_place_with_the_edits(cx: &mut TestAppContext) {
+fn the_live_one_takes_its_place(cx: &mut TestAppContext) {
     let mut t = start(cx);
     let which = t.board();
     t.open(&which, None);
     let pane = t.surface();
-    t.move_card();
-    t.wait();
-    assert_eq!(
-        t.edits(&which),
-        (true, false),
-        "the record's, until the live one has them"
-    );
     let (_, agents) = t.agents();
     t.click(GO);
     assert_eq!(t.agents().1, agents + 1);
     assert!(t.drawn(SAVED), "until it is loaded");
     let session = t.loaded();
     assert_eq!(t.surface(), pane, "the same pane");
-    assert!(!t.drawn(SAVED) && t.drawn(CARD) && t.drawn(SEND));
+    assert!(!t.drawn(SAVED) && t.drawn(CARD));
     assert!(
         t.drawn("genui-window-here"),
         "the conversation says where it is"
     );
-    let live = session.read_with(&t.cx, |view, _| view.surface_panel("plan"));
-    assert_eq!(live.read_with(&t.cx, |panel, _| panel.pending()), 1, "once");
-    t.wait();
-    assert_eq!(t.edits(&which), (false, true), "in its own file");
-    // Its undo came too.
-    t.click(CARD);
-    t.undo();
-    assert!(!t.drawn(SEND));
-}
-
-/// Changed again while the conversation was being read, or taken back: what
-/// is in the pane is what counts.
-#[gpui_kit::test]
-fn what_was_done_while_it_loaded_isnt_lost(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    let which = t.board();
-    t.open(&which, None);
     t.move_card();
-    t.wait();
-    t.click(GO);
-    let pane = t.surface();
-    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.focus_pane(pane, window, cx));
-    t.click("genui-card-two");
-    t.cx.simulate_keystrokes("alt-right");
-    let agent = t.ws.read_with(&t.cx, |ws, _| {
-        let own = ws
-            .panes
-            .iter()
-            .find(|(id, pane)| **id != t.agent && pane.session.is_some());
-        *own.unwrap().0
-    });
-    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.focus_pane(agent, window, cx));
-    let session = t.loaded();
-    let live = session.read_with(&t.cx, |view, _| view.surface_panel("plan"));
-    assert_eq!(live.read_with(&t.cx, |panel, _| panel.pending()), 2);
-    // Closed, the pane gives it back to the conversation with them.
+    assert_eq!(t.pending(&session, "plan"), 1);
+    // Closed, the pane gives it back to the conversation.
     t.close(pane);
-    assert_eq!(live.read_with(&t.cx, |panel, _| panel.pending()), 2);
+    assert_eq!(t.pending(&session, "plan"), 1);
     assert_eq!(t.panes(PaneKind::Surface), NONE);
 }
 
 /// Opened from the library while its conversation is open, it is the live
-/// one: there is one editor only.
+/// one: there is one only.
 #[gpui_kit::test]
 fn with_its_conversation_open_it_is_the_live_one(cx: &mut TestAppContext) {
     let mut t = start(cx);
@@ -769,7 +716,7 @@ fn with_its_conversation_open_it_is_the_live_one(cx: &mut TestAppContext) {
 }
 
 /// The tab of the conversation is closed: the pane has what the library
-/// keeps, with the changes not sent, instead of a note.
+/// keeps, with the changes not sent, instead of a note, and only to look at.
 #[gpui_kit::test]
 fn it_stays_when_its_conversation_is_closed(cx: &mut TestAppContext) {
     let mut t = start(cx);
@@ -779,128 +726,90 @@ fn it_stays_when_its_conversation_is_closed(cx: &mut TestAppContext) {
     let session = t.loaded();
     t.move_card();
     let pane = t.surface();
-    let agent = t.ws.read_with(&t.cx, |ws, _| {
-        let own = ws
-            .panes
-            .iter()
-            .find(|(_, pane)| pane.session.as_ref() == Some(&session));
-        *own.unwrap().0
-    });
-    drop(session);
-    t.close(agent);
+    t.close_conv(session);
     assert_eq!(t.surface(), pane);
-    assert!(t.drawn(SAVED) && t.drawn(SEND) && !t.drawn(NOTE));
-    t.wait();
-    assert_eq!(t.edits(&which), (false, true));
+    assert!(t.drawn(SAVED) && t.drawn(CARD) && !t.drawn(NOTE) && !t.drawn(SEND));
+    assert!(t.said().contains("con cambios que no has enviado"));
+    assert_eq!(t.record(&which).unsent, Some(Unsent::Here));
+    assert_eq!(t.card(&which, "one")["column"], "doing");
+    assert!(t.keeps(&which), "the conversation has them");
 }
 
-/// After a restart it is there again, saved, with its edits.
+/// One that isn't in the library waits for its conversation, as always.
+#[gpui_kit::test]
+fn one_that_isnt_in_the_library_waits(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let which = t.board();
+    let session = t.conv("pagos");
+    t.open(&which, None);
+    store::remove(&t.data(), &which).unwrap();
+    t.cx.update(|_, cx| store::changed(cx));
+    t.wait();
+    t.close_conv(session);
+    assert!(t.drawn(NOTE) && !t.drawn(SAVED));
+    // Until the library has it, whoever puts it there.
+    t.board();
+    t.cx.update(|_, cx| store::changed(cx));
+    assert!(t.drawn(SAVED) && !t.drawn(NOTE));
+}
+
+/// After a restart it is there again, as it was.
 #[gpui_kit::test]
 fn it_is_back_after_a_restart(cx: &mut TestAppContext) {
     let mut t = start(cx);
     let which = t.board();
     t.open(&which, None);
-    t.move_card();
     let before = t.agents().1;
     t.restart();
     let pane = t.surface();
     assert_eq!(t.title(pane), "Plan");
-    assert!(t.drawn(SAVED) && t.drawn(SEND) && !t.drawn(NOTE));
+    assert!(t.drawn(SAVED) && t.drawn(CARD) && !t.drawn(NOTE));
     assert!(t.agents().1 <= before, "its conversation stays closed");
     // Asked for, it is that one.
     t.open(&which, None);
     assert_eq!(t.surface(), pane);
 }
 
-/// A deleted conversation doesn't take the pane away: its edits are the
-/// record's then, and come back from there.
+/// A deleted conversation doesn't take the pane away, nor its record: it says
+/// that there is nowhere to go, at the latest when it is asked to.
 #[gpui_kit::test]
 fn a_deleted_conversation_leaves_it(cx: &mut TestAppContext) {
     let mut t = start(cx);
     let which = t.board();
     t.open(&which, None);
+    let record = t.record(&which);
     std::fs::remove_file(t.file("pagos")).unwrap();
-    t.move_card();
-    t.wait();
-    assert_eq!(t.edits(&which), (true, false));
+    let agents = t.agents();
+    t.click(GO);
+    assert!(!t.drawn(GO) && t.drawn(CARD));
+    assert!(t.said().contains("su conversación ya no está"));
     t.restart();
-    let pane = t.surface();
-    assert!(t.drawn(SAVED) && t.drawn(SEND));
-    assert!(!t.drawn(GO), "there is no conversation to go to");
+    assert!(t.drawn(SAVED) && !t.drawn(GO));
+    assert_eq!((t.record(&which), t.agents().1 <= agents.1), (record, true));
     // Without a record, there would be nothing to show.
     store::remove(&t.data(), &which).unwrap();
     t.restart();
     assert_eq!(t.panes(PaneKind::Surface), NONE);
-    let _ = pane;
-}
-
-/// The conversation doesn't keep a diagram's edits: the record does.
-#[gpui_kit::test]
-fn a_diagrams_edits_are_the_records(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    let which = t.keep("arch", "diagram", "Arquitectura", "pagos");
-    t.open(&which, None);
-    t.click("genui-add");
-    t.cx.simulate_keystrokes("enter");
-    assert!(t.drawn("genui-send"));
-    t.wait();
-    assert_eq!(t.edits(&which), (true, false));
-    t.restart();
-    assert!(t.drawn(SAVED) && t.drawn("genui-send"));
-    // The live one has them, and so does the record.
-    t.click(GO);
-    t.loaded();
-    assert!(!t.drawn(SAVED) && t.drawn("genui-send"));
-    t.wait();
-    assert_eq!(t.edits(&which), (true, false));
-}
-
-/// A form's answers are never written: closing it asks, and its live one
-/// gets them as they were typed.
-#[gpui_kit::test]
-fn a_forms_answers_go_to_the_live_one(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    let mut kept = artifact("ask", "form", "Preguntas", "pagos", 3600);
-    (kept.folder, kept.session) = (t.folder(), Some(t.file("pagos")));
-    kept.spec = json!({"fields": [{"id": "name", "label": "Name", "type": "text"}]});
-    t.keep_this(&kept);
-    let shown = json!({"id": "ask", "version": 1, "kind": "form", "title": "Preguntas",
-        "spec": kept.spec});
-    conversation(&t.file("pagos"), &shown);
-    t.open(&kept.key(), None);
-    t.click("genui-input-name");
-    t.cx.simulate_input("Ana");
-    let pane = t.surface();
-    t.close(pane);
-    assert!(t.cx.update(|window, cx| window.has_active_dialog(cx)));
-    t.cx.update(|window, cx| window.close_all_dialogs(cx));
-    t.wait();
-    assert_eq!((t.surface(), t.edits(&kept.key())), (pane, (false, false)));
-    t.click(GO);
-    let session = t.loaded();
-    let live = session.read_with(&t.cx, |view, _| view.surface_panel("ask"));
-    let name = t.cx.update(|_, cx| live.read(cx).answer("name", cx));
-    assert_eq!(name, Some(json!("Ana")));
 }
 
 /// Its conversation open without it (the agent closed it): the library's
-/// stays, and its edits don't go where the open one writes its own.
+/// stays.
 #[gpui_kit::test]
 fn one_the_agent_closed_stays_in_the_library(cx: &mut TestAppContext) {
     let mut t = start(cx);
     let which = t.board();
+    let record = t.record(&which);
     let closed = json!({"id": "plan", "version": 2, "kind": "kanban", "title": "Plan",
         "spec": spec("kanban"), "closed": true});
-    conversation(&t.file("pagos"), &closed);
+    let shown = json!({"id": "plan", "version": 1, "kind": "kanban", "title": "Plan",
+        "spec": spec("kanban")});
+    conversation_of(&t.file("pagos"), &[shown, closed]);
     t.open(&which, None);
     t.click(GO);
     t.loaded();
-    let pane = t.surface();
-    assert!(t.drawn(SAVED));
-    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.focus_pane(pane, window, cx));
-    t.move_card();
     t.wait();
-    assert_eq!(t.edits(&which), (true, false));
+    assert!(t.drawn(SAVED) && t.drawn(CARD));
+    assert_eq!(t.record(&which), record);
 }
 
 /// Nothing live is read: no command is asked about nor run, and it says that
@@ -922,32 +831,6 @@ fn nothing_live_is_read(cx: &mut TestAppContext) {
     assert!(!ran.exists());
     let said = t.said();
     assert!(said.contains("sus datos en vivo no se guardan"), "{said}");
-}
-
-/// Its window asks as its pane does before a form's answers are lost, and
-/// quitting counts them.
-#[gpui_kit::test]
-fn a_window_asks_for_a_forms_answers(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    let mut kept = artifact("ask", "form", "Preguntas", "pagos", 3600);
-    (kept.folder, kept.session) = (t.folder(), Some(t.file("pagos")));
-    kept.spec = json!({"fields": [{"id": "name", "label": "Name", "type": "text"}]});
-    t.keep_this(&kept);
-    t.open(&kept.key(), Some(Where::Window));
-    let mut own = t.own_window();
-    let unsaved = |t: &Test| {
-        t.ws.read_with(&t.cx, |ws, cx| ws.unsaved_surface_windows(cx))
-    };
-    assert_eq!(unsaved(&t), 0);
-    click(&mut own, "genui-input-name");
-    own.simulate_input("Ana");
-    assert_eq!(unsaved(&t), 1);
-    own.update(|window, cx| {
-        window.dispatch_action(Box::new(super::super::ClosePane), cx);
-    });
-    own.run_until_parked();
-    assert!(own.update(|window, cx| window.has_active_dialog(cx)));
-    assert_eq!(t.windows(), 2);
 }
 
 /// What it says, whole and in a narrow pane.

@@ -716,9 +716,11 @@ impl PanelView {
         super::apart::scrolled(list, &self.scroll).into_any_element()
     }
 
-    /// Progress and Run / Run next / Stop over a run plan's rows.
+    /// Progress and Run / Run next / Stop over a run plan's rows; only its
+    /// progress in one of the library.
     fn render_run_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.locked() {
+        let looked_at = self.env.saved;
+        if self.locked() && !looked_at {
             return None;
         }
         let list = self.checklist()?.edits.working();
@@ -815,7 +817,7 @@ impl PanelView {
                         .text_color(ui::muted())
                         .child(status),
                 )
-                .child(controls)
+                .children((!looked_at).then_some(controls))
                 .into_any_element(),
         )
     }
@@ -881,7 +883,9 @@ impl PanelView {
             .when(!locked, |d| d.cursor_pointer())
             .child(Icon::new(icon).small().text_color(color))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(&toggle_id, cx)))
+            .when(!locked, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| this.toggle_item(&toggle_id, cx)))
+            })
             .role(Role::CheckBox)
             .aria_label(label.clone())
             .aria_toggled(if item.done {
@@ -1014,16 +1018,18 @@ impl PanelView {
                     })),
                 )
             })
-            .child(
+            .children(self.asks().then(|| {
+                let selector = format!("genui-item-ask-{}", item.id);
                 action(
-                    SharedString::from(format!("genui-item-ask-{}", item.id)),
+                    SharedString::from(selector.clone()),
                     IconName::MessageSquare,
                     ask_tip.clone(),
                 )
+                .debug_selector(move || selector)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ask(&format!("the item “{label}” ({ask_id})"), cx)
-                })),
-            )
+                }))
+            }))
             .when(!locked, |d| {
                 d.child(
                     action(

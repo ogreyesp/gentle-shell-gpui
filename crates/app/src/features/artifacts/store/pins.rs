@@ -9,14 +9,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead as _};
 use std::path::{Path, PathBuf};
 
-use gentle_core::artifacts::{Artifact, SCHEMA};
+use gentle_core::artifacts::SCHEMA;
 use gentle_core::transcript::Transcript;
 use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Refusal, add, changed, data_dir, now, root, seconds, turn, write_text};
-use crate::features::{genui, sessions};
+use super::kept::fitting;
+use super::{Origin, Refusal, add, changed, data_dir, now, root, seconds, turn, write_text};
+use crate::features::genui::{self, Told};
+use crate::features::sessions;
 
 #[derive(Serialize, Deserialize)]
 struct Pins {
@@ -68,19 +70,19 @@ pub(super) fn bring(data: &Path) -> usize {
             continue;
         };
         let found = match session.exists() {
-            true => of_conversation(&session, &ids),
+            true => of_conversation(data, &session, &ids),
             // Deleted: there is nothing to read.
             false if session.parent().is_some_and(Path::is_dir) => continue,
             false => None,
         };
-        let Some(found) = found else {
+        let Some((from, when, found)) = found else {
             // One conversation can be there under two spellings of its path.
             let name = name.to_string_lossy().into_owned();
             waiting.entry(name).or_default().extend(ids);
             continue;
         };
-        for artifact in found {
-            match add(data, &artifact) {
+        for told in found {
+            match fitting(&told, &from, when, |record| add(data, record)).0 {
                 Ok(added) => brought += usize::from(added),
                 Err(Refusal::TooBig { .. }) => {}
                 // Its record is there, and can't be read. Trying it at each
@@ -89,7 +91,7 @@ pub(super) fn bring(data: &Path) -> usize {
                 Err(Refusal::Io(error)) => {
                     eprintln!("gentle-shell-gpui: could not keep a pinned surface: {error}");
                     let name = name.to_string_lossy().into_owned();
-                    waiting.entry(name).or_default().push(artifact.id);
+                    waiting.entry(name).or_default().push(told.seen.id);
                 }
             }
         }
@@ -125,36 +127,32 @@ fn pinned(text: &str) -> HashMap<PathBuf, Vec<String>> {
         .collect()
 }
 
-/// The surfaces `ids` as the conversation in `session` last showed them;
-/// `None` when it can't be read.
-fn of_conversation(session: &Path, ids: &[String]) -> Option<Vec<Artifact>> {
+/// The surfaces `ids` as the conversation in `session` shows them, with the
+/// changes it keeps, and since when; `None` when it can't be read.
+fn of_conversation(
+    data: &Path,
+    session: &Path,
+    ids: &[String],
+) -> Option<(Origin, u64, Vec<Told>)> {
     let messages = sessions::resumed_messages(session)?;
     let mut transcript = Transcript::default();
     transcript.load_messages(&messages);
-    let shown = genui::latest(&transcript.items, |id| ids.iter().any(|pin| pin == id));
-    if shown.is_empty() {
-        return Some(Vec::new());
-    }
-    let folder = cwd(session)?;
-    let conversation = sessions::file_title(session).unwrap_or_default();
+    let unsent = genui::unsent_edits(data, session);
+    let told = |id: &String| Told::of(&transcript.items, id, unsent.get(id));
+    let shown: Vec<Told> = ids.iter().filter_map(told).collect();
+    let folder = match shown.is_empty() {
+        true => PathBuf::new(),
+        false => cwd(session)?,
+    };
+    let from = Origin {
+        session: session.to_path_buf(),
+        machine: None,
+        folder,
+        title: sessions::file_title(session).unwrap_or_default(),
+    };
     let written = std::fs::metadata(session).and_then(|file| file.modified());
     let when = written.map_or_else(|_| now(), seconds);
-    let artifact = |surface: gentle_core::genui::Snapshot| Artifact {
-        schema: SCHEMA,
-        id: surface.id,
-        kind: surface.kind,
-        title: surface.title,
-        version: surface.version,
-        spec: surface.spec,
-        edits: None,
-        folder: folder.clone(),
-        session: Some(session.to_path_buf()),
-        machine: None,
-        conversation: conversation.clone(),
-        created: when,
-        updated: when,
-    };
-    Some(shown.into_values().map(artifact).collect())
+    Some((from, when, shown))
 }
 
 /// The folder a session file says it is of, in its first line.

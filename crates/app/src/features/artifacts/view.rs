@@ -257,7 +257,7 @@ impl ArtifactsView {
         let (which, view) = (listed.artifact.key(), cx.weak_entity());
         let name = super::title(&listed.artifact, cx);
         let title = language::text(cx, "artifacts.remove.title").replace("{name}", &name);
-        let mut note = match &listed.conversation {
+        let note = match &listed.conversation {
             Conversation::Here | Conversation::Unseen => {
                 language::text(cx, "artifacts.remove.note")
             }
@@ -266,10 +266,6 @@ impl ArtifactsView {
                 language::text(cx, "artifacts.remove.elsewhere").replace("{machine}", machine)
             }
         };
-        if listed.artifact.edits.is_some() {
-            let edits = language::text(cx, "artifacts.remove.edits");
-            note = format!("{note} {edits}");
-        }
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let (which, view) = (which.clone(), view.clone());
             alert
@@ -291,15 +287,11 @@ impl ArtifactsView {
         // The row that had the keyboard goes.
         window.focus(&self.focus, cx);
         let library = self.library.clone();
-        let name = store::record_name(&which.file, &which.id);
         cx.spawn_in(window, async move |_, cx| {
             let work = async move { library.remove(&which) };
             let removed = cx.background_executor().spawn(work).await;
             let _ = cx.update(|window, cx| match removed {
-                Ok(()) => {
-                    store::desk::forget(&name, cx);
-                    store::changed(cx);
-                }
+                Ok(()) => store::changed(cx),
                 Err(error) => {
                     let failed = language::text(cx, "artifacts.remove.failed");
                     let note = Notification::warning(format!("{failed}: {error}"));

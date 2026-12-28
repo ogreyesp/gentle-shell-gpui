@@ -375,7 +375,6 @@ impl DiagramView {
             }
             Err(error) => self.send = SendState::Failed(error.clone()),
         }
-        cx.emit(DiagramEvent::Edited);
         cx.notify();
     }
 
@@ -446,6 +445,9 @@ impl DiagramView {
 
     /// Apply edits as one undo step, all or none.
     pub(super) fn edit_all(&mut self, edits: &[Change], cx: &mut Context<Self>) -> bool {
+        if self.env.saved {
+            return false;
+        }
         let mut next = self.working.clone();
         let result = edits
             .iter()
@@ -460,7 +462,6 @@ impl DiagramView {
         self.edited();
         self.forget_missing();
         self.relayout();
-        cx.emit(DiagramEvent::Edited);
         true
     }
 
@@ -485,7 +486,6 @@ impl DiagramView {
         self.edited();
         self.forget_missing();
         self.relayout();
-        cx.emit(DiagramEvent::Edited);
         cx.notify();
     }
 
@@ -506,20 +506,6 @@ impl DiagramView {
         self.rename = None;
         self.refused = None;
         self.send = SendState::Idle;
-        self.forget_missing();
-        self.relayout();
-        cx.emit(DiagramEvent::Edited);
-        cx.notify();
-    }
-
-    /// Another conversation takes this one's place: what was changed in this
-    /// one doesn't go with it, not even through undo.
-    pub(super) fn drop_edits(&mut self, cx: &mut Context<Self>) {
-        self.working = self.base.clone();
-        self.undo.clear();
-        self.redo.clear();
-        (self.rename, self.fields) = (None, None);
-        self.edited();
         self.forget_missing();
         self.relayout();
         cx.notify();

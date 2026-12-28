@@ -405,7 +405,7 @@ impl PanelView {
             // it can't clip the header.
             .rounded_t(px((look::CARD_RADIUS - 1.) * scale))
             .bg(tone.opacity(0.14))
-            .cursor(CursorStyle::OpenHand)
+            .cursor(self.grab_cursor())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -434,6 +434,7 @@ impl PanelView {
                 t.code_ref.clone().filter(|_| scale >= 0.5),
                 |d, code_ref| d.child(self.erd_ref_button(ti, &t.id, code_ref, scale, cx)),
             );
+        let locked = self.locked();
         let rows = t.columns.iter().map(|col| {
             let end = End::new(&t.id, &col.name);
             let key = column_key("c", &end);
@@ -540,8 +541,7 @@ impl PanelView {
                             if col.unique && !col.pk { " uq" } else { "" }
                         )),
                 )
-                .child(handle(true))
-                .child(handle(false))
+                .when(!locked, |d| d.child(handle(true)).child(handle(false)))
         });
         look::card(tone, scale)
             .flex()
@@ -581,10 +581,13 @@ impl PanelView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selector = format!("genui-erd-ref-{table}");
-        let found = matches!(
-            self.env.ref_state(&code_ref),
-            RefState::Found(_) | RefState::Unknown
-        );
+        // One of the library leads nowhere: it only says that there is one.
+        let opens = !self.env.saved;
+        let found = opens
+            && matches!(
+                self.env.ref_state(&code_ref),
+                RefState::Found(_) | RefState::Unknown
+            );
         div()
             .id(("genui-erd-ref", ti))
             .debug_selector(move || selector)
@@ -594,9 +597,7 @@ impl PanelView {
             .items_center()
             .justify_center()
             .rounded(px(5. * scale))
-            .cursor_pointer()
             .text_color(if found { ui::accent() } else { ui::faint() })
-            .hover(|d| d.bg(ui::surface_hover()))
             .tooltip({
                 let tip: SharedString = code_ref.text().into();
                 move |window, cx| {
@@ -604,20 +605,24 @@ impl PanelView {
                 }
             })
             .child(
-                Icon::new(if found {
+                Icon::new(if found || !opens {
                     IconName::FileCode
                 } else {
                     IconName::FileX
                 })
                 .size(px(12. * scale)),
             )
-            .role(Role::Link)
             .aria_label(code_ref.text())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.emit(DiagramEvent::OpenRef(code_ref.clone()));
-            }))
+            .when(opens, |d| {
+                d.role(Role::Link)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(ui::surface_hover()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(DiagramEvent::OpenRef(code_ref.clone()));
+                    }))
+            })
             .test_support()
             .into_any_element()
     }
@@ -660,7 +665,7 @@ impl PanelView {
                         cx,
                     )
                 }));
-                rows.push(canvas::actions(vec![
+                rows.extend(self.actions(vec![
                     rename(
                         "genui-erd-rename",
                         rename_label.clone(),
@@ -701,7 +706,7 @@ impl PanelView {
                 let col = t.column(&end.column)?;
                 let flag = |name: &'static str, on: bool, cx: &mut Context<Self>| {
                     let end = end.clone();
-                    canvas::pills(
+                    self.pills(
                         "genui-erd-flag",
                         &[name],
                         if on { name } else { "" },
@@ -750,7 +755,7 @@ impl PanelView {
                         .child(format!("→ {}.{}", fk.table, fk.column))
                         .into_any_element()
                 }));
-                rows.push(canvas::actions(vec![
+                rows.extend(self.actions(vec![
                     rename(
                         "genui-erd-rename",
                         rename_label.clone(),
@@ -796,57 +801,48 @@ impl PanelView {
                 );
                 let subject = format!("the relation {title}");
                 let (id, gone) = (r.id.clone(), r.id.clone());
+                let rows = [
+                    Some(self.pills(
+                        "genui-erd-cardinality",
+                        &Cardinality::ALL.map(Cardinality::name),
+                        r.cardinality.name(),
+                        move |this, value, cx| {
+                            this.erd_edit(
+                                Change::UpdateRelation {
+                                    relation: id.clone(),
+                                    cardinality: Cardinality::parse(value),
+                                    label: None,
+                                },
+                                cx,
+                            );
+                        },
+                        cx,
+                    )),
+                    self.actions(vec![
+                        rename(
+                            "genui-erd-rename",
+                            language::text(cx, "genui.erd.label"),
+                            key.to_string(),
+                            cx,
+                        ),
+                        canvas::action("genui-erd-ask", IconName::MessageSquare, ask_label.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
+                        canvas::action("genui-erd-delete", IconName::Trash, delete_label.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.erd_remove(
+                                    Change::RemoveRelation {
+                                        relation: gone.clone(),
+                                    },
+                                    cx,
+                                )
+                            })),
+                    ]),
+                ];
                 Some(canvas::details(
                     IconName::Link,
                     ui::info(),
                     title,
-                    vec![
-                        canvas::pills(
-                            "genui-erd-cardinality",
-                            &Cardinality::ALL.map(Cardinality::name),
-                            r.cardinality.name(),
-                            move |this, value, cx| {
-                                this.erd_edit(
-                                    Change::UpdateRelation {
-                                        relation: id.clone(),
-                                        cardinality: Cardinality::parse(value),
-                                        label: None,
-                                    },
-                                    cx,
-                                );
-                            },
-                            cx,
-                        ),
-                        canvas::actions(vec![
-                            rename(
-                                "genui-erd-rename",
-                                language::text(cx, "genui.erd.label"),
-                                key.to_string(),
-                                cx,
-                            ),
-                            canvas::action(
-                                "genui-erd-ask",
-                                IconName::MessageSquare,
-                                ask_label.clone(),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
-                            canvas::action(
-                                "genui-erd-delete",
-                                IconName::Trash,
-                                delete_label.clone(),
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.erd_remove(
-                                        Change::RemoveRelation {
-                                            relation: gone.clone(),
-                                        },
-                                        cx,
-                                    )
-                                },
-                            )),
-                        ]),
-                    ],
+                    rows.into_iter().flatten().collect(),
                     cx,
                 ))
             }
@@ -878,6 +874,9 @@ impl PanelView {
         if event.click_count >= 2 {
             self.erd_rename(&key, window, cx);
             return;
+        }
+        if self.locked() {
+            return self.canvas_select(Some(key), cx);
         }
         let rem = window.rem_size();
         let Some(rect) = self

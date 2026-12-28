@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use gentle_core::artifacts::{Artifact, Key, MERMAID, SCHEMA, TABLE};
+use gentle_core::artifacts::{Artifact, Key, MERMAID, SCHEMA, TABLE, Unsent};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, TestAppContext,
@@ -36,7 +36,7 @@ pub(crate) fn artifact(id: &str, kind: &str, title: &str, whose: &str, ago: u64)
         title: title.into(),
         version: 1,
         spec: spec(kind),
-        edits: None,
+        unsent: None,
         folder: "/w".into(),
         session: Some(format!("/s/{whose}.jsonl").into()),
         machine: None,
@@ -462,33 +462,21 @@ fn a_row_opens_what_it_is(cx: &mut TestAppContext) {
     assert_eq!(s.asked(), [ArtifactsEvent::ToWindow]);
 }
 
-/// The question says when changes of the user's go with it.
+/// What wasn't sent is the conversation's: the question doesn't speak of it.
 #[gpui_kit::test]
-fn it_says_that_its_changes_go_with_it(cx: &mut TestAppContext) {
+fn its_question_says_nothing_of_changes(cx: &mut TestAppContext) {
     let mut s = screen(cx);
-    let mut asked = |id: &'static str| {
-        s.menu(id, "up enter");
-        s.cx.simulate_accessibility_activation();
-        s.settle();
-        let tree = s.cx.update(|window, _| window.debug_a11y_tree_json());
-        s.keys("escape");
-        s.cx.executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        s.settle();
-        tree.expect("a tree")
-            .contains("esos cambios no se enviaron")
-    };
-    assert!(!asked("artifacts-menu-plan"));
     let mut all = kept();
-    all.iter_mut()
-        .for_each(|it| it.edits = Some(json!({"base": 1})));
+    all.iter_mut().for_each(|it| it.unsent = Some(Unsent::Here));
     *s.shelf.kept.lock().unwrap() = all;
     s.changed();
     s.menu("artifacts-menu-plan", "up enter");
     s.cx.simulate_accessibility_activation();
     s.settle();
     let tree = s.cx.update(|window, _| window.debug_a11y_tree_json());
-    assert!(tree.unwrap().contains("esos cambios no se enviaron"));
+    let tree = tree.expect("a tree");
+    assert!(tree.contains("La conversación no cambia."), "{tree}");
+    assert!(!tree.contains("cambios"), "{tree}");
 }
 
 /// Without its conversation there is nowhere to go: the third entry is the
