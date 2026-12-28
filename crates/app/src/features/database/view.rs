@@ -104,6 +104,7 @@ impl Doors {
         };
         (self.connect)(to, secret.as_ref()).map_err(|problem| match (problem, unread) {
             (DbProblem::Refused(_), Some(unread)) => unread,
+            (DbProblem::Refused(_), None) if secret.is_none() => DbProblem::NoSecret(String::new()),
             (problem, _) => problem,
         })
     }

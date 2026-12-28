@@ -91,6 +91,7 @@ pub fn problem_said(problem: &DbProblem, cx: &App) -> (String, Option<String>) {
         DbProblem::Query { said, .. } => ("database.problem.query", said),
         DbProblem::Cancelled => return (language::text(cx, "database.problem.cancelled"), None),
         DbProblem::Lost(own) => ("database.problem.lost", own),
+        DbProblem::NoSecret(own) if own.is_empty() => ("database.problem.no_password", own),
         DbProblem::NoSecret(own) => ("database.problem.no_secret", own),
         DbProblem::Other(own) => ("database.problem.other", own),
     };

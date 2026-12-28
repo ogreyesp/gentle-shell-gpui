@@ -403,6 +403,7 @@ fn a_user_mongo_doesnt_know_may_live_in_another_database(cx: &mut TestAppContext
     s.click("database-new");
     s.fill("host", "casa.example");
     s.fill("user", "ana");
+    s.fill("password", "otra");
     let tries = |s: &mut Screen| {
         s.click("database-try");
         s.until("it fails", |s| s.shows("database-problem"));
@@ -615,6 +616,13 @@ fn a_keychain_that_says_no_is_said(cx: &mut TestAppContext) {
     s.click("database-connect-c-1");
     s.until("it asks", |s| s.shows("database-field-ask"));
     is_said(&mut s);
+    // Nor is it wrong when there is none.
+    *s.fake.no_keychain.lock().unwrap() = false;
+    s.click("database-connect");
+    s.until("there is none", |s| {
+        s.shows("database-problem") && s.says("database-problem").starts_with("No hay ninguna")
+    });
+    assert!(s.shows("database-field-ask"));
     // One that was read and isn't good is still that.
     *s.fake.no_keychain.lock().unwrap() = false;
     s.fill("ask", "otra");

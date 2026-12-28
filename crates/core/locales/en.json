@@ -5574,6 +5574,7 @@
   "database.problem.query": "The database couldn’t run the query.",
   "database.problem.cancelled": "It was stopped before it ended.",
   "database.problem.lost": "The connection was lost. Connect again when you like: nothing runs again by itself.",
+  "database.problem.no_password": "No password is kept for this connection. Write it here to sign in.",
   "database.problem.no_secret": "The system’s keychain can’t be used, or doesn’t have that password.",
   "database.problem.other": "Something failed.",
   "database.diagram.search": "Search tables and columns",

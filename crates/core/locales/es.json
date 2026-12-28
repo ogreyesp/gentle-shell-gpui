@@ -5574,6 +5574,7 @@
   "database.problem.query": "La base de datos no pudo con la consulta.",
   "database.problem.cancelled": "Se paró antes de terminar.",
   "database.problem.lost": "Se ha perdido la conexión. Vuelve a conectar cuando quieras: nada se ejecuta otra vez solo.",
+  "database.problem.no_password": "No hay ninguna contraseña guardada para esta conexión. Escríbela aquí para entrar.",
   "database.problem.no_secret": "El llavero del sistema no se puede usar, o no tiene esa contraseña.",
   "database.problem.other": "Algo falló.",
   "database.diagram.search": "Buscar tablas y columnas",
