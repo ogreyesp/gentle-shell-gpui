@@ -3270,9 +3270,13 @@ done"#;
                 view.start_stand_in(&spec, window, cx);
                 view.replace_session(serde_json::json!({"type": command}), cx);
             });
+            // A slow run gives time for a notice of the app in the new one.
+            let old = |item: &gentle_core::transcript::Item| {
+                matches!(item, gentle_core::transcript::Item::User { .. })
+            };
             let switched = within(|| {
                 cx.run_until_parked();
-                view.read_with(cx, |view, _| view.transcript.items.is_empty())
+                view.read_with(cx, |view, _| !view.transcript.items.iter().any(old))
             });
             assert!(switched, "{command} was not answered");
             let server = serve(Vec::new(), cx);
