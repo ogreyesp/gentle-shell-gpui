@@ -430,6 +430,9 @@ fn the_search_goes_to_a_table_or_a_column(cx: &mut TestAppContext) {
     s.keys("enter");
     assert_eq!(s.picked(), wanted.name);
     assert!(!s.shows("db-diagram-list"));
+    let left = s.see(|view| view.search.as_ref().map(|field| field.input.clone()));
+    let left = left.map(|input| s.cx.read(|cx| input.read(cx).value().to_string()));
+    assert_eq!(left.as_deref(), Some(""), "ready for the next one");
     let (canvas, card) = (s.at("db-diagram-canvas"), s.card(&wanted.name));
     assert!(canvas.contains(&card.origin) && canvas.contains(&card.bottom_right()));
     assert!(card.size.width > px(200.), "big enough to be read");

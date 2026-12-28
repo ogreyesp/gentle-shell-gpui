@@ -708,6 +708,11 @@ impl DiagramView {
     /// Go to what the search found.
     fn find(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_search(window, cx);
+        // What was typed has been found: the field is for the next one.
+        if let Some(search) = &self.search {
+            let input = search.input.clone();
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
         let pick = match hit.column {
             Some(column) => Pick::Column(hit.table, column),
             None => Pick::Table(hit.table),
