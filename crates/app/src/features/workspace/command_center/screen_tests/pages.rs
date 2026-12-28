@@ -547,3 +547,23 @@ fn a_page_hides_under_a_canvas_agents_menu(cx: &mut TestAppContext) {
     home.redraw();
     assert!(home.seen(1).is_some(), "after it");
 }
+
+/// The databases show in its place too: a menu it had open isn't drawn any
+/// more, and the page beside them is in sight.
+#[gpui::test]
+fn a_menu_left_open_goes_with_it_to_the_databases(cx: &mut TestAppContext) {
+    let mut home = Home::docked(cx);
+    let dir = crate::TestDir::new();
+    let fake = crate::features::database::tests::Fake::new();
+    home.cx.update(|_, cx| fake.is_the_one(&dir.0, cx));
+    home.open_page("about:blank#one", true);
+    home.click("command-center-target");
+    home.redraw();
+    home.keys("cmd-k");
+    home.cx.simulate_input("databases");
+    home.redraw();
+    home.keys("enter");
+    home.redraw();
+    home.redraw();
+    assert!(home.shows("databases") && home.seen(1).is_some());
+}

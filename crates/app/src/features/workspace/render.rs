@@ -383,7 +383,7 @@ impl Render for Workspace {
         // Native web views would cover a screen or a dialog opened over
         // them, and swallow the pointer while a pane is dragged over them;
         // device cards stop capturing while covered.
-        if !at_home || self.selected_machine.is_some() {
+        if !at_command_center || self.selected_machine.is_some() {
             // Left open, it went with the Command center.
             for menu in [TARGET_MENU, NEW_MENU, PROFILE_MENU] {
                 popover_open(menu, false, window, cx);
