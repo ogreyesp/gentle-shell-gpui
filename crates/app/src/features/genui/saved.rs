@@ -26,6 +26,7 @@ use super::panel::{Body, PanelView, versions};
 use super::{DiagramEvent, GenUi, Surface, SurfacePane, SurfacePaneEvent};
 use crate::features::artifacts::{self, Conversation, store as library};
 use crate::shared::button::ActionButton;
+use crate::shared::pane::close_button;
 use crate::shared::{language, ui};
 
 /// Under this width (px at 100 %) the button is its icon.
@@ -408,7 +409,7 @@ impl SurfacePane {
         let said = SharedString::from(said.collect::<Vec<_>>().join(" · "));
         let go = text("genui.pane.go");
         let pane = cx.weak_entity();
-        let note = container_query(move |size, window, _| {
+        let note = container_query(move |size, window, cx| {
             let narrow = size.width < rems(NARROW / 16.).to_pixels(window.rem_size());
             let tip = said.clone();
             h_flex()
@@ -449,6 +450,7 @@ impl SurfacePane {
                         let _ = pane.update(cx, |pane, cx| pane.go(cx));
                     }))
                 })
+                .children(close_button(pane.entity_id(), cx).map(|button| button.xsmall()))
         });
         v_flex()
             .debug_selector(|| "genui-saved".into())

@@ -27,8 +27,7 @@ struct InWindow {
     view: Entity<ProjectView>,
     /// `None` while it opens.
     window: Option<AnyWindowHandle>,
-    /// The workspace its pane was in, by its id.
-    space: Option<u64>,
+    seat: Seat,
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -308,13 +307,10 @@ impl Workspace {
         let Some(id) = pane.map(|(id, _)| *id) else {
             return;
         };
-        let space = self
-            .pane_location(id)
-            .map(|(space, _)| self.spaces[space].id);
         self.projects.windows.push(InWindow {
             view: view.clone(),
             window: None,
-            space,
+            seat: self.seat_of(id),
         });
         self.take_pane_out(id, window, cx);
         view.update(cx, |view, cx| view.set_place(Place::Window, cx));
@@ -353,8 +349,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The screen comes back to a pane, a tab of its own in the workspace it
-    /// left, and its window goes.
+    /// The screen comes back to where its pane was, and its window goes.
     fn project_to_pane(
         &mut self,
         view: &Entity<ProjectView>,
@@ -374,17 +369,6 @@ impl Workspace {
         let item = project::pane_item(view.clone(), cx);
         let id = self.register_built_pane(item, folder, None, cx);
         self.follow_project(id, window, cx);
-        let space = self
-            .spaces
-            .iter()
-            .position(|space| Some(space.id) == was.space);
-        if let Some(space) = space {
-            self.push_tab_in(space, id);
-        } else if self.add_pane_tab(id, window, cx).is_none() {
-            return;
-        }
-        window.activate_window();
-        self.uncover_pane(id, window, cx);
-        self.schedule_save(cx);
+        self.put_back(id, was.seat, window, cx);
     }
 }

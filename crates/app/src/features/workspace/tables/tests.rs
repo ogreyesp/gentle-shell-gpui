@@ -15,8 +15,8 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use super::super::view::tests::agent_window;
-use super::super::{PaneId, SavedState, SplitAxis, Tab, TabState, Workspace};
+use super::super::view::tests::{agent_window, assert_seated, seat_at_left};
+use super::super::{PaneId, SavedState, SplitAxis, Tab, TabLayout, TabState, Workspace};
 use crate::features::files::{FileTreeEvent, FileView};
 use crate::features::palette::PaletteAction;
 use crate::features::session::{SessionEvent, SessionView};
@@ -618,6 +618,216 @@ fn a_table_of_an_answer_opens_beside_it(cx: &mut TestAppContext) {
     t.fake.read();
     t.settle();
     assert_eq!(t.title(table), title);
+}
+
+/// At its side and with its share of the room, whatever is in front.
+#[gpui_kit::test]
+fn back_from_its_window_it_is_beside_its_conversation(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.answer(ANSWER);
+    t.click(&button(ANSWER, "| Name"));
+    let table = t.table();
+    seat_at_left(&t.ws, &mut t.cx, t.agent, table);
+    let view = t.view(table);
+    t.click("table-to-window");
+    t.another_agent();
+    let mut own = t.own_window();
+    click(&mut own, "table-to-pane");
+    let table = t.table();
+    assert_eq!((t.windows(), t.view(table)), (1, view));
+    assert_seated(&t.ws, &mut t.cx, t.agent, table);
+}
+
+#[gpui_kit::test]
+fn with_its_tab_gone_it_comes_back_to_one_of_its_own(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.answer(ANSWER);
+    t.click(&button(ANSWER, "| Name"));
+    t.click("table-to-window");
+    t.close(t.agent);
+    t.another_agent();
+    let mut own = t.own_window();
+    click(&mut own, "table-to-pane");
+    let table = t.table();
+    assert_eq!(t.focused(), Some(table));
+    t.ws.read_with(&t.cx, |ws, _| {
+        assert_eq!(ws.tab().unwrap().leaves(), [table]);
+        assert_eq!(ws.spaces[0].tabs.len(), 2);
+    });
+}
+
+/// Without a question, and with its file and its conversation as they were.
+#[gpui_kit::test]
+fn beside_another_pane_its_header_closes_it(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.answer(ANSWER);
+    t.click(&button(ANSWER, "| Name"));
+    t.table();
+    t.click(CLOSE);
+    assert_eq!(t.panes(PaneKind::Table), NONE);
+    assert_eq!(t.panes(PaneKind::Agent), [t.agent]);
+    assert_eq!(t.kept().len(), 1, "to reopen it");
+    // A file's, in every width of a pane.
+    let path = t.file("sales.csv");
+    for width in [2400., 1500., 700.] {
+        t.cx.simulate_resize(size(px(1500.), px(900.)));
+        t.open("to the side", &path);
+        t.cx.simulate_resize(size(px(width), px(900.)));
+        t.settle();
+        let pane = t.cx.debug_bounds("workspace-focused-pane").unwrap();
+        let close = t.cx.debug_bounds(CLOSE).expect("its button");
+        assert!(close.left() > pane.left() && close.right() < pane.right());
+        t.click(CLOSE);
+        assert_eq!(t.panes(PaneKind::Table), NONE, "{width}");
+    }
+    assert!(path.is_file() && !t.cx.update(|window, cx| window.has_active_dialog(cx)));
+    t.cx.simulate_resize(size(px(1500.), px(900.)));
+    // Left alone it has its tab's, as in a tab of its own; in a window, its.
+    t.open("to the side", &path);
+    assert!(t.drawn(CLOSE));
+    t.close(t.agent);
+    t.table();
+    assert!(!t.drawn(CLOSE));
+    t.click("table-to-window");
+    assert!(t.own_window().debug_bounds(CLOSE).is_none());
+}
+
+/// With no other reason to draw it again, as in the app.
+#[gpui_kit::test]
+fn its_close_button_comes_and_goes_by_itself(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let path = t.file("sales.csv");
+    t.open("a tab", &path);
+    let table = t.table();
+    assert!(!t.drawn(CLOSE));
+    let agent = t.ws.update_in(&mut t.cx, |ws, window, cx| {
+        let agent = ws.new_agent_pane(ws.root(), None, None, false, window, cx);
+        ws.split_built_pane(table, agent, SplitAxis::Horizontal, false, window, cx);
+        agent
+    });
+    t.cx.run_until_parked();
+    assert!(t.cx.debug_bounds(CLOSE).is_some(), "it shares its tab");
+    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.close_pane(agent, window, cx));
+    t.cx.run_until_parked();
+    assert!(t.cx.debug_bounds(CLOSE).is_none(), "alone again");
+}
+
+// ── Its row in the sidebar ──────────────────────────────────────────────────
+
+const CLOSE: &str = "pane-close";
+
+impl Test {
+    /// Vertical tabs, wide or `compact`.
+    fn sidebar(&mut self, compact: bool) {
+        self.ws.update(&mut self.cx, |ws, cx| {
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+            if ws.sidebar_compact != compact {
+                ws.toggle_sidebar_compact(cx);
+            }
+        });
+        self.settle();
+    }
+
+    /// The row of pane `leaf` of the tab at `tab` of the first workspace.
+    fn row(&mut self, compact: bool, tab: usize, leaf: usize) -> String {
+        self.settle();
+        let id = self
+            .ws
+            .read_with(&self.cx, |ws, _| ws.spaces[0].tabs[tab].id);
+        let kind = if compact {
+            "compact-pane"
+        } else {
+            "sidebar-split"
+        };
+        format!("{kind}-{id}-{leaf}")
+    }
+
+    /// What a screen reader hears of the row.
+    fn heard(&mut self, row: &str) -> String {
+        self.cx.simulate_accessibility_activation();
+        self.settle();
+        let tree = self.cx.update(|window, _| window.debug_a11y_tree_json());
+        let tree: Value = serde_json::from_str(&tree.expect("a tree")).unwrap();
+        let mut nodes = tree["nodes"].as_object().unwrap().values();
+        let own = nodes.find(|node| node["element_id"] == format!("Name({row:?})"));
+        own.expect(row)["aria"]["label"].as_str().unwrap().into()
+    }
+
+    /// Press the × of `row`, which shows under the pointer.
+    fn press_x(&mut self, row: &str) {
+        self.clear_notes();
+        let at = self.cx.debug_bounds(name(row)).expect(row).center();
+        self.cx.simulate_mouse_move(at, None, Modifiers::none());
+        self.click(&format!("{row}-close"));
+    }
+
+    fn menu_of(&mut self, row: &str) {
+        self.clear_notes();
+        let at = self.cx.debug_bounds(name(row)).expect(row).center();
+        let right = gpui_kit::MouseButton::Right;
+        self.cx.simulate_mouse_down(at, right, Modifiers::none());
+        self.cx.simulate_mouse_up(at, right, Modifiers::none());
+        self.settle();
+    }
+}
+
+#[gpui_kit::test]
+fn its_row_says_its_name_and_closes_it(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.answer(ANSWER);
+    for compact in [false, true] {
+        t.sidebar(compact);
+        for menu in [false, true] {
+            t.click(&button(ANSWER, "| Name"));
+            let table = t.table();
+            let row = t.row(compact, 0, 1);
+            assert_eq!(t.heard(&row), t.title(table));
+            if menu {
+                t.menu_of(&row);
+                assert_eq!(t.panes(PaneKind::Table), [table], "it opens a menu");
+                t.cx.simulate_keystrokes("down enter");
+            } else {
+                t.press_x(&row);
+            }
+            let what = format!("compact {compact}, menu {menu}");
+            assert_eq!(t.panes(PaneKind::Table), NONE, "{what}");
+            assert_eq!(t.panes(PaneKind::Agent), [t.agent], "{what}");
+            assert!(!t.cx.update(|window, cx| window.has_active_dialog(cx)));
+        }
+    }
+}
+
+/// Its row in a tab behind, in one not shown since the app opened and in
+/// another workspace: what is in front stays.
+#[gpui_kit::test]
+fn its_row_closes_it_wherever_it_is(cx: &mut TestAppContext) {
+    for compact in [false, true] {
+        let mut t = start(cx);
+        t.sidebar(compact);
+        let path = t.file("sales.csv");
+        t.another_agent();
+        for place in ["behind", "unbuilt", "another workspace"] {
+            t.ws.update_in(&mut t.cx, |ws, window, cx| ws.activate(1, window, cx));
+            t.open("to the side", &path);
+            t.ws.update_in(&mut t.cx, |ws, window, cx| match place {
+                "another workspace" => ws.switch_workspace(1, window, cx),
+                _ => ws.activate(0, window, cx),
+            });
+            if place == "unbuilt" {
+                t.restart();
+                assert_eq!(t.panes(PaneKind::Table), NONE);
+            }
+            let front = t.focused();
+            let row = t.row(compact, 1, 1);
+            t.press_x(&row);
+            assert_eq!(t.focused(), front, "{place}");
+            t.ws.read_with(&t.cx, |ws, _| {
+                assert_eq!(ws.spaces[0].tabs.len(), 2, "{place}");
+                assert_eq!(ws.spaces[0].tabs[1].state.len(), 1, "{place}");
+            });
+            assert_eq!(t.panes(PaneKind::Table), NONE, "{place}");
+        }
+    }
 }
 
 #[gpui_kit::test]

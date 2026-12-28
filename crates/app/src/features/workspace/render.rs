@@ -448,6 +448,7 @@ impl Render for Workspace {
             pages_covered || active_overlay.is_some() || maximized_id.is_some(),
             cx,
         );
+        self.sync_sharing(cx);
         let (devices_docked, devices_floating, devices_overlay) = {
             let panel = self.devices.read(cx);
             let docked = panel.mode() == crate::shared::floating::Mode::Docked;

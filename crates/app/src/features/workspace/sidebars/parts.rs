@@ -248,36 +248,70 @@ impl Workspace {
                 )
             })
             .child(
-                div()
-                    .id(("sidebar-close-tab", id))
-                    .role(Role::Button)
-                    .aria_label(close_tip.clone())
-                    .flex_none()
-                    .size(rems(18. / 16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .text_color(ui::faint())
-                    // Reserve the same space in every row, even before hover.
-                    .when(!tab.shown, |d| {
-                        d.invisible().group_hover("sidebar-tab", |s| s.visible())
-                    })
-                    // No `.occlude()`: it would stop the row from counting as
-                    // hovered, hiding this button the moment the pointer
-                    // reaches it. Mouse-down (either button) and click stop propagation.
-                    .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                    .tooltip(move |window, cx| Tooltip::new(close_tip.clone()).build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_tab_by_id(id, window, cx);
-                    }))
-                    .child(Icon::new(IconName::X).xsmall())
-                    .test_support(),
+                Self::row_close(("sidebar-close-tab", id).into(), close_tip, cx, {
+                    move |this, window, cx| this.close_tab_by_id(id, window, cx)
+                })
+                // Reserve the same space in every row, even before hover.
+                .when(!tab.shown, |d| {
+                    d.invisible().group_hover("sidebar-tab", |s| s.visible())
+                })
+                .test_support(),
             );
         self.tab_row_behavior(row, tab, cx)
+    }
+
+    /// The × of a row, which runs `close`.
+    pub(super) fn row_close(
+        id: ElementId,
+        tip: SharedString,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(tip.clone())
+            .flex_none()
+            .size(rems(18. / 16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .text_color(ui::faint())
+            // No `.occlude()`: it would stop the row from counting as
+            // hovered, hiding this button the moment the pointer
+            // reaches it. Mouse-down (either button) and click stop propagation.
+            .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                close(this, window, cx);
+            }))
+            .child(Icon::new(IconName::X).xsmall())
+    }
+
+    /// The × of the row `row` of a pane that shares its tab, pane `leaf` of
+    /// `tab`, called `title`: closing it leaves the others.
+    pub(super) fn pane_row_close(
+        row: &str,
+        (tab, leaf, pane): (usize, usize, Option<PaneId>),
+        title: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let name = format!("{row}-close");
+        let tip = format!(
+            "{} \"{title}\"",
+            language::text(cx, "workspace.panes.close")
+        );
+        Self::row_close(
+            SharedString::from(name.clone()).into(),
+            tip.into(),
+            cx,
+            move |this, window, cx| this.close_pane_row(tab, leaf, pane, window, cx),
+        )
+        .debug_selector(|| name)
     }
 
     /// Individual panes under a split tab, including restored placeholders.
@@ -334,10 +368,14 @@ impl Workspace {
                         Some(TabStatus::DoneUnseen) => ui::success(),
                         None => ui::muted(),
                     };
+                    let row = format!("sidebar-split-{tab_id}-{index}");
+                    let which = (tab_id, index, pane);
+                    let close = Self::pane_row_close(&row, which, &title, cx);
+                    let named = title.clone();
                     h_flex()
-                        .id(SharedString::from(format!(
-                            "sidebar-split-{tab_id}-{index}"
-                        )))
+                        .id(SharedString::from(row.clone()))
+                        .debug_selector(|| row)
+                        .group("sidebar-split")
                         .role(Role::Tab)
                         .aria_label(title.clone())
                         .aria_selected(selected)
@@ -370,6 +408,22 @@ impl Workspace {
                                 cx.reduce_motion(),
                             )
                         })
+                        // As a tab's.
+                        .child(
+                            close
+                                .when(!selected, |d| {
+                                    d.invisible().group_hover("sidebar-split", |s| s.visible())
+                                })
+                                .test_support(),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                let (title, at) = (named.clone(), event.position);
+                                this.open_pane_row_menu(which, title, at, window, cx);
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(pane) = pane {
                                 this.reveal_pane(pane, window, cx);

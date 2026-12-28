@@ -1,4 +1,5 @@
-//! Move a stage's existing view between card and tree, never its page data.
+//! Move a stage's existing view between card and tree, never its page data;
+//! and what a pane shows between its place and a window of its own.
 use super::*;
 use crate::features::browser::BrowserPanel;
 
@@ -57,6 +58,70 @@ impl Workspace {
         };
         panel.update(cx, |p, cx| p.set_pane(None, cx));
         self.take_pane_out(pane, window, cx);
+    }
+
+    /// Where pane `id` is, to put back what it shows ([`Self::put_back`]).
+    pub(super) fn seat_of(&self, id: PaneId) -> Seat {
+        let space = self.pane_location(id).map(|(s, t)| (&self.spaces[s], t));
+        let tab = space.and_then(|(space, tab)| {
+            let tab = &space.tabs[tab];
+            Some((tab.id, tab.built_tree()?.clone(), id))
+        });
+        Seat {
+            space: space.map(|(space, _)| space.id),
+            tab,
+        }
+    }
+
+    /// Whether the tab of `seat` is still there: pane `id` goes to it then,
+    /// beside what it had beside it.
+    pub(super) fn sit_back(&mut self, id: PaneId, seat: &Seat) -> bool {
+        let Some((tab, before, was)) = &seat.tab else {
+            return false;
+        };
+        let mut tabs = self.spaces.iter_mut().flat_map(|space| &mut space.tabs);
+        let own = tabs.find(|own| own.id == *tab);
+        let Some(tree) = own.and_then(Tab::built_tree_mut) else {
+            return false;
+        };
+        tree.put_back(before, was, id);
+        true
+    }
+
+    /// Pane `id`, back from a window, shows where it was: in its tab or, when
+    /// that one is gone, in one of its own in the workspace it left.
+    pub(super) fn put_back(
+        &mut self,
+        id: PaneId,
+        seat: Seat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sit_back(id, &seat) {
+            let mut spaces = self.spaces.iter();
+            if let Some(space) = spaces.position(|own| Some(own.id) == seat.space) {
+                self.push_tab_in(space, id);
+            } else if self.add_pane_tab(id, window, cx).is_none() {
+                return;
+            }
+        }
+        window.activate_window();
+        self.uncover_pane(id, window, cx);
+        self.schedule_save(cx);
+    }
+
+    /// Say which views share their tab, for their headers to have a way of
+    /// closing them. Called on every render.
+    pub(super) fn sync_sharing(&self, cx: &mut Context<Self>) {
+        let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        let split = tabs.filter(|tab| tab.is_built() && tab.state.len() > 1);
+        let panes = split.flat_map(Tab::leaves);
+        let views = panes.filter_map(|id| {
+            let pane = self.panes.get(&id)?;
+            // An agent's header has none.
+            (pane.session.is_none()).then(|| pane.item.view.entity_id())
+        });
+        crate::shared::pane::set_sharing(cx.entity_id(), views.collect(), cx);
     }
 
     /// Take the leaf out of its actual tab (not necessarily the shown one),

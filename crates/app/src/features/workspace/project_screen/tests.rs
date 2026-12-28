@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
-use super::super::view::tests::agent_window;
+use super::super::view::tests::{agent_window, assert_seated, seat_at_left};
 use super::super::{PaneId, SavedState, Tab, TabState, Workspace};
 use crate::features::palette::PaletteAction;
 use crate::features::project::tests::Fake;
@@ -220,6 +220,32 @@ fn it_goes_to_a_window_and_back(cx: &mut TestAppContext) {
     assert_eq!(t.focused(), t.pane());
     assert!(t.cx.debug_bounds("project-footer").is_some());
     assert!(t.cx.update(|window, _| window.is_window_active()));
+}
+
+#[gpui_kit::test]
+fn beside_a_pane_it_comes_back_there_and_closes(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.open();
+    assert!(
+        t.cx.debug_bounds("pane-close").is_none(),
+        "alone in its tab"
+    );
+    let pane = t.pane().unwrap();
+    seat_at_left(&t.ws, &mut t.cx, t.agent, pane);
+    t.click("project-to-window");
+    let mut own = t.own_window();
+    assert!(own.debug_bounds("pane-close").is_none());
+    click(&mut own, "project-to-pane");
+    let pane = t.pane().unwrap();
+    assert_seated(&t.ws, &mut t.cx, t.agent, pane);
+    // It asks as before, with a switch moved.
+    t.click("project-switch-docs");
+    t.click("pane-close");
+    assert!(t.cx.update(|window, cx| window.has_active_dialog(cx)));
+    t.cx.update(|window, cx| window.close_all_dialogs(cx));
+    t.click("project-discard");
+    t.click("pane-close");
+    assert_eq!((t.pane(), t.focused()), (None, Some(t.agent)));
 }
 
 #[gpui_kit::test]

@@ -4952,6 +4952,53 @@ exec /bin/cat >/dev/null
         (workspace, cx, session, pane)
     }
 
+    /// Put `pane` at the left of `beside`, in its tab and with two fifths of
+    /// the room: where nothing is opened by itself.
+    pub(in crate::features::workspace) fn seat_at_left(
+        ws: &gpui_kit::Entity<Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+        beside: super::super::PaneId,
+        pane: super::super::PaneId,
+    ) {
+        use super::super::layout::DropZone;
+        ws.update_in(cx, |ws, window, cx| {
+            let (_, tab) = ws.pane_location(pane).unwrap();
+            let tab = ws.space().unwrap().tabs[tab].id;
+            ws.reveal_pane(beside, window, cx);
+            match ws.tab().unwrap().id == tab {
+                true => ws.move_pane(pane, beside, DropZone::Left, window, cx),
+                false => ws.drop_tab_on_pane(tab, beside, DropZone::Left, window, cx),
+            }
+            let tree = ws.tab_mut().unwrap().built_tree_mut().unwrap();
+            assert!(tree.set_ratio(&[], 0.4));
+            ws.reveal_pane(pane, window, cx);
+        });
+        assert_seated(ws, cx, beside, pane);
+    }
+
+    /// Whether `pane` is where [`seat_at_left`] put it, with the keyboard.
+    #[track_caller]
+    pub(in crate::features::workspace) fn assert_seated(
+        ws: &gpui_kit::Entity<Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+        beside: super::super::PaneId,
+        pane: super::super::PaneId,
+    ) {
+        use crate::shared::pane::{PaneTree, SplitAxis};
+        cx.run_until_parked();
+        let (tree, focused) = ws.read_with(cx, |ws, _| {
+            let tab = ws.tab().unwrap();
+            (tab.built_tree().unwrap().clone(), ws.focused_pane())
+        });
+        let seated = PaneTree::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.4,
+            first: Box::new(PaneTree::Leaf(pane)),
+            second: Box::new(PaneTree::Leaf(beside)),
+        };
+        assert_eq!((tree, focused), (seated, Some(pane)));
+    }
+
     /// An agent's surface in a window of its own while the person is in
     /// another workspace: asking there shows that agent, and the window goes
     /// with its pane, or with the main window.

@@ -12,7 +12,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
-use super::super::view::tests::agent_window;
+use super::super::view::tests::{agent_window, assert_seated, seat_at_left};
 use super::super::{PaneId, SavedState, Tab, TabState, Workspace};
 use crate::features::artifacts::tests::{artifact, spec};
 use crate::features::artifacts::{self, Where, store};
@@ -37,6 +37,7 @@ const GO: &str = "genui-saved-open";
 const NOTE: &str = "surface-pane-note";
 const CARD: &str = "genui-card-one";
 const SEND: &str = "genui-panel-send";
+const CLOSE: &str = "pane-close";
 const NONE: [PaneId; 0] = [];
 
 struct Test {
@@ -482,6 +483,53 @@ fn the_list_goes_to_a_window_and_back(cx: &mut TestAppContext) {
     let list = t.panes(PaneKind::Artifacts);
     assert_eq!((list.len(), t.windows()), (1, 1));
     assert_eq!(t.focused(), Some(list[0]));
+}
+
+/// The list beside a conversation, and what it opens beside the list.
+#[gpui_kit::test]
+fn beside_a_pane_they_come_back_there_and_close(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.board();
+    let list = t.library();
+    assert!(!t.drawn(CLOSE), "alone in its tab");
+    seat_at_left(&t.ws, &mut t.cx, t.agent, list);
+    t.click("artifacts-to-window");
+    let mut own = t.own_window();
+    assert!(own.debug_bounds(CLOSE).is_none());
+    click_away(&mut own, "artifacts-to-pane");
+    let list = t.panes(PaneKind::Artifacts)[0];
+    assert_seated(&t.ws, &mut t.cx, t.agent, list);
+    t.click(CLOSE);
+    assert_eq!(t.panes(PaneKind::Artifacts), NONE);
+    assert_eq!(t.panes(PaneKind::Agent), [t.agent]);
+
+    let list = t.library();
+    t.click("artifacts-row-plan");
+    let pane = t.surface();
+    seat_at_left(&t.ws, &mut t.cx, list, pane);
+    t.click("genui-window");
+    let mut own = t.own_window();
+    assert!(own.debug_bounds(CLOSE).is_none());
+    click_away(&mut own, "genui-pane");
+    let pane = t.surface();
+    assert_seated(&t.ws, &mut t.cx, list, pane);
+    t.close(list);
+    assert!(t.drawn(SAVED) && !t.drawn(CLOSE), "alone in its tab");
+}
+
+#[gpui_kit::test]
+fn what_the_library_opened_closes_in_its_header(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let which = t.board();
+    t.open(&which, None);
+    t.surface();
+    // Beside its conversation or any other; only it is closed.
+    let pane = t.surface();
+    seat_at_left(&t.ws, &mut t.cx, t.agent, pane);
+    t.click(CLOSE);
+    assert_eq!(t.panes(PaneKind::Surface), NONE);
+    assert_eq!(t.panes(PaneKind::Agent), [t.agent]);
+    assert_eq!(t.record(&which).title, "Plan");
 }
 
 #[gpui_kit::test]

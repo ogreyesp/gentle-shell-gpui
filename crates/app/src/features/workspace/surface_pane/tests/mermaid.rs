@@ -86,6 +86,20 @@ fn a_diagram_of_an_answer_goes_to_a_pane_and_a_window(cx: &mut TestAppContext) {
     assert_eq!(t.cx.debug_bounds("answer-0-0"), Some(answered));
 }
 
+#[gpui::test]
+fn from_its_window_a_diagram_goes_back_to_its_place(cx: &mut TestAppContext) {
+    let mut t = drawing(cx, &[FLOW]);
+    t.click(tool(0, "pane"));
+    let pane = t.pane();
+    seat_at_left(&t.ws, &mut t.cx, t.agent, pane);
+    t.click(WINDOW);
+    let mut own = t.own_window();
+    let at = own.debug_bounds(PANE).expect("the tool").center();
+    own.simulate_click(at, Modifiers::none());
+    let pane = t.pane();
+    assert_seated(&t.ws, &mut t.cx, t.agent, pane);
+}
+
 /// Without a diagram that is drawn, an answer has nothing more than before:
 /// one that is still source, one refused, one in another language.
 #[gpui::test]

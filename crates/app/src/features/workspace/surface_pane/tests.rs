@@ -9,7 +9,7 @@ use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestCon
 use serde_json::{Value, json};
 
 use super::super::layout::DropZone;
-use super::super::view::tests::{agent_window, isolated};
+use super::super::view::tests::{agent_window, assert_seated, isolated, seat_at_left};
 use super::super::{PaneId, SavedState, Tab, TabState, Workspace};
 use crate::features::genui::SurfacePane;
 use crate::features::session::SessionView;
@@ -269,6 +269,37 @@ fn it_is_in_one_place_at_a_time(cx: &mut TestAppContext) {
     t.click(BACK);
     assert_eq!((t.windows(), t.panes()), (1, 1));
     assert!(t.drawn(CARD) && !t.drawn(HERE));
+}
+
+/// From its window it goes to the pane it left, where it was; back in the
+/// conversation, the next one opens as the first.
+#[gpui::test]
+fn from_its_window_it_goes_back_to_its_place(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(board(1));
+    t.click(PANE);
+    let pane = t.pane();
+    seat_at_left(&t.ws, &mut t.cx, t.agent, pane);
+    t.click(WINDOW);
+    let mut own = t.own_window();
+    let at = own.debug_bounds(PANE).expect("the tool").center();
+    own.simulate_click(at, Modifiers::none());
+    let pane = t.pane();
+    assert_seated(&t.ws, &mut t.cx, t.agent, pane);
+    // Its way of closing is the one it had.
+    assert!(t.drawn(BACK) && !t.drawn("pane-close"));
+    for window in [false, true] {
+        if window {
+            t.click(WINDOW);
+            let mut own = t.own_window();
+            own.update(|window, _| window.remove_window());
+        } else {
+            t.click(BACK);
+        }
+        t.click(PANE);
+        let pane = t.pane();
+        assert_eq!(t.leaves(), [t.agent, pane], "{window}");
+    }
 }
 
 /// With the Command center in the place of the tabs, the agent closing the

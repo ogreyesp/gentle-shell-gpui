@@ -5,6 +5,7 @@
 //! library keeps of it (`saved.rs`), else it waits for it, saying so. One
 //! opened from the library can be in a window of its own instead.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -18,6 +19,7 @@ use super::saved::Saved;
 use super::{HtmlView, MERMAID, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::features::artifacts::store::{Changed, Writer};
 use crate::shared::button::ActionButton;
+use crate::shared::pane::Seat;
 use crate::shared::{language, ui};
 
 /// What a surface's pane asks of the workspace.
@@ -43,6 +45,10 @@ pub enum SurfacePaneEvent {
 
 /// Run once the pane was closed, for the session to take the surface back.
 pub type Left = Rc<dyn Fn(&mut App)>;
+
+/// Where the last pane of a surface was: the workspace writes it as that pane
+/// goes, for the next one when it only went to a window.
+pub(super) type LastSeat = Rc<RefCell<Option<Seat>>>;
 
 /// Whether `id` can be a surface's: the agent's (a slug), or one of the app's
 /// own that has a pane.
@@ -79,6 +85,7 @@ pub struct SurfacePane {
     /// The library is to have it, once this has written it: nothing is said
     /// until it is read.
     pub(super) expected: Option<Writer>,
+    pub(super) seat: LastSeat,
     focus: FocusHandle,
     _changes: Subscription,
 }
@@ -98,6 +105,7 @@ impl SurfacePane {
             in_window: false,
             shown: Shown::Waiting,
             expected: None,
+            seat: LastSeat::default(),
             focus: cx.focus_handle(),
             _changes: cx.observe_global::<Changed>(Self::read_again),
         }
@@ -115,6 +123,10 @@ impl SurfacePane {
 
     pub fn folder(&self) -> Option<&PathBuf> {
         self.folder.as_ref()
+    }
+
+    pub fn seat(&self) -> &RefCell<Option<Seat>> {
+        &self.seat
     }
 
     /// It goes to a window of its own, or to a pane.

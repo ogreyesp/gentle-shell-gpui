@@ -1862,13 +1862,50 @@ impl Workspace {
         }
         let unsaved = self.unsaved_titles([pane], cx);
         let busy = self.busy_titles([pane], cx);
+        // Wherever it is: its row in the sidebar can be another workspace's.
+        let close = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if let Some((space, index)) = this.pane_location(pane) {
+                this.close_panes_now_in_tab(space, index, &[pane], window, cx);
+            }
+        };
         if unsaved.is_empty() && busy.is_empty() {
-            self.close_pane_now(pane, window, cx);
+            close(self, window, cx);
         } else {
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
-                this.close_pane_now(pane, window, cx)
-            });
+            self.confirm_close(unsaved, busy, window, cx, close);
         }
+    }
+
+    /// Close pane `leaf` of the tab `tab`, from its row in the sidebar. One in
+    /// a tab not shown since the app opened (no `pane`) is built for this.
+    pub(super) fn close_pane_row(
+        &mut self,
+        tab: usize,
+        leaf: usize,
+        pane: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = pane.or_else(|| {
+            let (space, index) = self.tab_location(tab)?;
+            let rows = self.spaces[space].tabs[index].state.len();
+            self.ensure_tab_built(space, index, window, cx);
+            let built = self.spaces[space].tabs.get(index);
+            let leaves = built.filter(|own| own.id == tab)?.leaves();
+            // One that couldn't be built left the row by itself.
+            leaves.get(leaf).copied().filter(|_| leaves.len() == rows)
+        });
+        match pane {
+            Some(pane) => self.close_pane(pane, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// The workspace of the tab `id`, and its place there.
+    fn tab_location(&self, id: usize) -> Option<(usize, usize)> {
+        self.spaces.iter().enumerate().find_map(|(space, entry)| {
+            let index = entry.tabs.iter().position(|tab| tab.id == id)?;
+            Some((space, index))
+        })
     }
 
     /// Explicit close of a relay shell waits for the relay to end it.
@@ -2096,14 +2133,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.spaces.iter().enumerate().find_map(|(space, entry)| {
-            entry
-                .tabs
-                .iter()
-                .position(|tab| tab.id == id)
-                .map(|index| (space, index))
-        });
-        if let Some((space, index)) = target {
+        if let Some((space, index)) = self.tab_location(id) {
             self.close_tab_in_space(space, index, window, cx);
         }
     }

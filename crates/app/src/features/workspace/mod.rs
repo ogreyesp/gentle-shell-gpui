@@ -44,7 +44,7 @@ use crate::features::workspaces::{
 use crate::shared::language;
 use crate::shared::pane::{
     AskAgent, CloseViewer, OpenCommitDiff, OpenTerminalAt, PaneDirection, PaneFactories, PaneId,
-    PaneItem, PaneKind, PaneTree, ShowInPane, SplitAxis,
+    PaneItem, PaneKind, PaneTree, Seat, ShowInPane, SplitAxis,
 };
 use crate::shared::ui;
 use gentle_core::commands::Screen;

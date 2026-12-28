@@ -543,6 +543,37 @@ impl Workspace {
         }
     }
 
+    /// Right-click on the row of a pane that shares its tab, pane `leaf` of
+    /// `tab`: its name, which the compact sidebar has no room for, and Close.
+    pub(super) fn open_pane_row_menu(
+        &mut self,
+        (tab, leaf, pane): (usize, usize, Option<PaneId>),
+        title: SharedString,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        self.open_owned_menu(
+            "pane-menu",
+            position,
+            move |menu, window, cx| {
+                let close = PopupMenuItem::new(language::text(cx, "workspace.panes.close"))
+                    .icon(Icon::new(IconName::X))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.close_pane_row(tab, leaf, pane, window, cx)
+                        });
+                    });
+                menu.max_w(rems(280. / 16.).to_pixels(window.rem_size()))
+                    .label(title)
+                    .item(close)
+            },
+            window,
+            cx,
+        );
+    }
+
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
     /// window's order; Search workspaces… reaches the rest. Then the machines

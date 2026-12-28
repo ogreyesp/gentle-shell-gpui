@@ -21,8 +21,7 @@ struct InWindow {
     view: Entity<DatabaseView>,
     /// `None` while it opens.
     window: Option<AnyWindowHandle>,
-    /// The workspace its pane was in, by its id.
-    space: Option<u64>,
+    seat: Seat,
     /// Its pane's.
     cwd: PathBuf,
 }
@@ -156,13 +155,10 @@ impl Workspace {
         let Some(id) = self.database_pane() else {
             return;
         };
-        let space = self
-            .pane_location(id)
-            .map(|(space, _)| self.spaces[space].id);
         self.databases.apart = Some(InWindow {
             view: view.clone(),
             window: None,
-            space,
+            seat: self.seat_of(id),
             cwd: self.panes[&id].cwd.clone(),
         });
         self.take_pane_out(id, window, cx);
@@ -199,8 +195,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// They come back to a pane, a tab of its own in the workspace it left,
-    /// and their window goes.
+    /// They come back to where their pane was, and their window goes.
     fn databases_to_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(was) = self.databases.apart.take() else {
             return;
@@ -213,15 +208,6 @@ impl Workspace {
         let item = database::pane_item(was.view, cx);
         let id = self.register_built_pane(item, was.cwd, None, cx);
         self.follow_databases(id, window, cx);
-        let mut spaces = self.spaces.iter();
-        let space = spaces.position(|space| Some(space.id) == was.space);
-        if let Some(space) = space {
-            self.push_tab_in(space, id);
-        } else if self.add_pane_tab(id, window, cx).is_none() {
-            return;
-        }
-        window.activate_window();
-        self.uncover_pane(id, window, cx);
-        self.schedule_save(cx);
+        self.put_back(id, was.seat, window, cx);
     }
 }
