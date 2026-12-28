@@ -468,7 +468,7 @@ impl DatabaseView {
         let events = cx.subscribe(&view, |this, _, event: &DiagramEvent, cx| match event {
             DiagramEvent::Open(table) => {
                 this.choose(table.clone(), cx);
-                this.go(Section::Structure, cx);
+                this.go(Section::Data, cx);
             }
             DiagramEvent::Changed(state) => {
                 let state = serde_json::to_value(state).unwrap_or_default();
@@ -480,10 +480,19 @@ impl DatabaseView {
     }
 
     /// Show the diagram from `table`.
-    fn see_in_diagram(&mut self, table: &TableId, cx: &mut Context<Self>) {
+    fn see_in_diagram(&mut self, table: &TableId, window: &mut Window, cx: &mut Context<Self>) {
         self.go(Section::Diagram, cx);
         if let Some(view) = self.diagram(cx) {
             view.update(cx, |view, cx| view.show(table, cx));
+        }
+        self.look_at_diagram(window, cx);
+    }
+
+    /// The diagram takes the keyboard, once it is drawn.
+    fn look_at_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.diagram(cx) {
+            let focus = view.focus_handle(cx);
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
     }
 

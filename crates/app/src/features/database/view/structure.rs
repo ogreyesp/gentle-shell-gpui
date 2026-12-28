@@ -187,7 +187,11 @@ impl DatabaseView {
                     Some(IconName::Workflow),
                     language::text(cx, "database.see.diagram"),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.see_in_diagram(&diagram, cx))),
+                .on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.see_in_diagram(&diagram, window, cx)
+                    }),
+                ),
             )
             .child(
                 action(

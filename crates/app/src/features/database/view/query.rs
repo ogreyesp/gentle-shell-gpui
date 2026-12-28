@@ -1207,7 +1207,14 @@ impl DatabaseView {
                 })
                 .when(runs, |d| d.child(Spinner::new().xsmall()))
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.go(section, cx))),
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.go(section, cx);
+                    match section {
+                        Section::Query(number) => this.write_on(number, window, cx),
+                        Section::Diagram => this.look_at_diagram(window, cx),
+                        _ => {}
+                    }
+                })),
         )
         .test_support()
     }

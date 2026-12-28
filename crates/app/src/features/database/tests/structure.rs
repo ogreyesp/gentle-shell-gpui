@@ -97,14 +97,17 @@ fn the_rows_shown_are_of_the_last_table_asked_for(cx: &mut TestAppContext) {
 fn the_diagram_is_of_all_of_them_or_from_one(cx: &mut TestAppContext) {
     let mut s = connected(cx);
     s.click("database-tab-diagram");
-    assert!(s.shows("database-diagram"));
+    assert!(s.shows("db-diagram"));
     s.click("database-row-2");
     assert_eq!(s.says("database-table-name"), "pedidos");
     s.click("database-see-diagram");
-    assert!(s.shows("database-diagram"));
+    assert!(s.shows("db-diagram"));
     s.wait(1_000);
     // Its places are kept with the rest.
     assert!(s.files().contains("\"diagram\""));
+    // It has the keyboard, and the rows of the table chosen are a key away.
+    s.keys("enter");
+    s.until("its rows", |s| s.fake.ran() == ["PEEK public.pedidos"]);
 }
 
 /// A query to go on from, with the text its database writes.
