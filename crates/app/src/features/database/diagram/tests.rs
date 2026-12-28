@@ -25,6 +25,65 @@ mod samples {
 }
 use samples::{collections, many, shop};
 
+/// Eleven tables in two schemas, all of them related.
+fn eleven() -> Catalog {
+    let tables = [
+        (
+            "public",
+            "clientes",
+            "id! | nombre! | email! | pais | creado_at!",
+        ),
+        (
+            "public",
+            "direcciones",
+            "id! | cliente_id! > clientes.id | calle! | ciudad",
+        ),
+        (
+            "public",
+            "categorias",
+            "id! | nombre! | padre_id > categorias.id",
+        ),
+        (
+            "public",
+            "productos",
+            "id! | categoria_id! > categorias.id | nombre! | price! | descripcion",
+        ),
+        (
+            "public",
+            "pedidos",
+            "id! | cliente_id! > clientes.id | direccion_id > direcciones.id | estado! | creado_at!",
+        ),
+        (
+            "public",
+            "lineas",
+            "pedido_id! > pedidos.id | producto_id! > productos.id | unidades! | price!",
+        ),
+        (
+            "public",
+            "resenas",
+            "id! | cliente_id! > clientes.id | producto_id! > productos.id | texto",
+        ),
+        ("almacen", "almacenes", "id! | nombre! | ciudad"),
+        (
+            "almacen",
+            "existencias",
+            "almacen_id! > almacenes.id | producto_id! > public.productos.id | unidades!",
+        ),
+        (
+            "almacen",
+            "envios",
+            "id! | pedido_id! > public.pedidos.id | almacen_id! > almacenes.id | enviado_at",
+        ),
+        (
+            "almacen",
+            "movimientos",
+            "id! | almacen_id! > almacenes.id | producto_id! > public.productos.id | unidades! | hecho_at!",
+        ),
+    ];
+    let tables = tables.map(|(schema, name, columns)| samples::table(schema, name, columns));
+    samples::catalog(Engine::Postgres, tables.into())
+}
+
 struct Screen {
     catalog: Arc<Catalog>,
     view: Entity<DiagramView>,
@@ -172,6 +231,54 @@ impl Screen {
     fn press(&mut self, table: &str) {
         let at = self.card(table).origin + point(px(6.), px(4.));
         self.cx.simulate_click(at, Modifiers::none());
+        self.settle();
+    }
+
+    /// Press Keys or Columns.
+    fn press_fold(&mut self, columns: bool) {
+        let folds = self.at("db-diagram-folds");
+        let x = match columns {
+            true => folds.right() - px(12.),
+            false => folds.left() + px(12.),
+        };
+        self.cx
+            .simulate_click(point(x, folds.center().y), Modifiers::none());
+        self.settle();
+    }
+
+    /// Which of the two looks pressed.
+    fn pressed_fold(&mut self) -> Option<String> {
+        self.settle();
+        self.cx.simulate_accessibility_activation();
+        self.settle();
+        let tree = self.cx.update(|window, _| window.debug_a11y_tree_json());
+        let tree: serde_json::Value = serde_json::from_str(&tree.expect("a tree")).unwrap();
+        let nodes = tree["nodes"].as_object().expect("nodes").values();
+        let folds: Vec<_> = nodes
+            .map(|node| &node["aria"])
+            .filter(|aria| ["Claves", "Columnas"].contains(&aria["label"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(folds.len(), 2);
+        let on = folds.iter().find(|aria| aria["selected"] == true)?;
+        on["label"].as_str().map(Into::into)
+    }
+
+    /// Whether a column of a table is drawn in sight, as the pointer finds it.
+    fn finds(&mut self, table: &str, column: &str) -> bool {
+        let row = self.row(table, column).center();
+        let canvas = self.at("db-diagram-canvas");
+        self.point_at(row);
+        let own = self.ix(table);
+        let hover = self.see(|view| view.hover);
+        canvas.contains(&row) && matches!(hover, Some(Pick::Column(table, _)) if table == own)
+    }
+
+    /// See it all, with the middle of `table` in the middle.
+    fn far_over(&mut self, table: &str) {
+        self.keys("0");
+        let by = self.at("db-diagram-canvas").center() - self.card(table).center();
+        self.cx
+            .update(|_, cx| self.view.update(cx, |view, _| view.canvas.pan_by(by)));
         self.settle();
     }
 
@@ -323,7 +430,7 @@ fn the_minimap_takes_the_view_there(cx: &mut TestAppContext) {
 fn a_table_under_the_pointer_lights_up_its_neighbours(cx: &mut TestAppContext) {
     let mut s = opened(shop(), cx);
     assert!(s.see(|view| view.lit()).is_none());
-    let at = s.card("payments").center();
+    let at = s.card("payments").origin + point(px(6.), px(4.));
     s.point_at(at);
     let lit = s.see(|view| view.lit()).expect("something lit");
     let mut names: Vec<&str> = lit.tables.iter().map(|&t| s.named(Some(t))).collect();
@@ -587,6 +694,64 @@ fn one_folds_to_its_keys_or_all_do(cx: &mut TestAppContext) {
     assert_eq!(s.kept().turned.len(), 1);
 }
 
+/// As they are first seen in a pane, at half their size.
+#[gpui::test]
+fn a_few_tables_show_their_columns_at_first(cx: &mut TestAppContext) {
+    let mut s = opened(eleven(), cx);
+    s.width(780.);
+    let zoom = s.see(|view| view.canvas.zoom);
+    assert!((0.4..0.6).contains(&zoom), "{zoom}");
+    assert!(s.finds("pedidos", "estado"));
+    assert_eq!(s.pressed_fold().as_deref(), Some("Columnas"));
+    // All of it still fits: it is seen whole.
+    s.press_fold(false);
+    assert_eq!(s.pressed_fold().as_deref(), Some("Claves"));
+    assert!(s.finds("pedidos", "id"));
+    s.press_fold(true);
+    assert_eq!(s.see(|view| view.canvas.zoom), zoom);
+    assert!(s.finds("pedidos", "estado"));
+}
+
+#[gpui::test]
+fn asked_for_the_columns_are_always_shown(cx: &mut TestAppContext) {
+    let mut s = opened(many(300, 400, 1), cx);
+    for (columns, name) in [(true, "Columnas"), (false, "Claves")] {
+        // From far none shows, and none looks pressed.
+        s.far_over("report_3");
+        assert!(!s.finds("report_3", "id"));
+        assert_eq!(s.pressed_fold(), None, "{name}");
+        // What was in the middle comes near.
+        s.press_fold(columns);
+        assert_eq!(s.pressed_fold().as_deref(), Some(name));
+        assert!(s.finds("report_3", "id"), "{name}");
+        // What is chosen goes before what is in the middle.
+        let chosen = s.catalog.tables[s.ix("invoice_lines_13")].id.clone();
+        s.cx.update(|_, cx| s.view.update(cx, |view, cx| view.show(&chosen, cx)));
+        s.far_over("report_3");
+        s.press_fold(columns);
+        assert_eq!(s.pressed_fold().as_deref(), Some(name));
+        assert!(s.finds("invoice_lines_13", "id"), "{name}");
+        // Near enough already, it stays where it is.
+        s.keys("- -");
+        let near = |s: &mut Screen| {
+            let zoom = s.see(|view| view.canvas.zoom);
+            (s.card("invoice_lines_13").origin, zoom)
+        };
+        let before = near(&mut s);
+        s.press_fold(!columns);
+        s.press_fold(columns);
+        let after = near(&mut s);
+        assert_eq!(after.1, before.1);
+        let off = after.0 - before.0;
+        assert!(off.x.abs() < px(1.) && off.y.abs() < px(1.), "{off:?}");
+        s.keys("escape");
+    }
+    // One of them the other way: neither is what all show.
+    s.press("invoice_lines_13");
+    s.click("db-diagram-fold");
+    assert_eq!(s.pressed_fold(), None);
+}
+
 #[gpui::test]
 fn a_schema_is_hidden_and_nothing_moves(cx: &mut TestAppContext) {
     let mut s = opened(shop(), cx);
@@ -778,8 +943,19 @@ mod texts {
 #[ignore = "a measure, for a release build"]
 fn frames_while_it_is_moved(cx: &mut TestAppContext) {
     let mut s = opened(many(300, 400, 1), cx);
-    s.width(1600.);
-    for zoom in [0.2, 0.35, 0.6, 1.] {
+    // At their tallest.
+    s.press_fold(true);
+    for (width, height, zoom) in [
+        (1600., 800., 0.2),
+        (1600., 800., 0.35),
+        (1600., 800., 0.4),
+        (1600., 800., 0.6),
+        (1600., 800., 1.),
+        // All of a big screen.
+        (2560., 1400., 0.4),
+    ] {
+        s.cx.simulate_resize(size(px(width), px(height)));
+        s.settle();
         s.cx.update(|_, cx| s.view.update(cx, |view, _| view.canvas.zoom = zoom));
         s.settle();
         let mut times = Vec::new();
@@ -796,7 +972,7 @@ fn frames_while_it_is_moved(cx: &mut TestAppContext) {
         }
         times.sort_by(f64::total_cmp);
         println!(
-            "zoom {zoom}: {:.2} ms, worst {:.2} ms",
+            "{width} px, zoom {zoom}: {:.2} ms, worst {:.2} ms",
             times[60], times[119]
         );
         if !cfg!(debug_assertions) {

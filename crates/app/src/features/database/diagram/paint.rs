@@ -22,8 +22,9 @@ use crate::shared::ui;
 
 /// The marks at the ends of a relation show from this scale on.
 const MARKS: f32 = 0.34;
-/// The texts kept from one frame to the next.
-const KEPT: usize = 6_000;
+/// The texts kept from one frame to the next: more than a big screen shows
+/// from far, or each frame would shape them all again.
+const KEPT: usize = 24_000;
 /// A name seen from far, in px at 100 % of the interface: never smaller.
 const FAR_TEXT: f32 = 9.;
 
@@ -494,7 +495,10 @@ impl Picture {
             window,
             cx,
         );
-        let several = self.graph.several_schemas();
+        // From where the columns are hard to read, its name is what is looked
+        // for: as big as from farther, and its box says its schema.
+        let small = !reaches(s, EASY, self.unit);
+        let several = self.graph.several_schemas() && !small;
         let room = px((rect.w - 32. - FOLD - 4.) * s);
         let put = |row: usize,
                    part: Part,
@@ -524,7 +528,14 @@ impl Picture {
             let _ = line.paint(at, px(size * 1.3 * s), TextAlign::Left, None, window, cx);
             line.width()
         };
-        let (name_y, name_size) = if several { (5., 12.5) } else { (10., 13.) };
+        let (name_y, name_size) = match (several, small) {
+            (true, _) => (5., 12.5),
+            (_, false) => (10., 13.),
+            (_, true) => {
+                let size = (FAR_TEXT * self.unit / s).max(13.);
+                ((HEADER - size * 1.3) / 2., size)
+            }
+        };
         put(
             HEAD,
             Part::Name,

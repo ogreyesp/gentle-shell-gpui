@@ -328,6 +328,113 @@ fn a_password_in_any_field_is_said_and_never_saved(cx: &mut TestAppContext) {
     assert!(s.fake.connects.lock().unwrap().is_empty());
 }
 
+/// The user of a MongoDB may live in another database than the one asked: it
+/// has a field of its own, and only there.
+#[gpui_kit::test]
+fn mongo_asks_which_database_knows_the_user(cx: &mut TestAppContext) {
+    let mut s = screen(cx);
+    s.click("database-new");
+    for (engine, shows) in [
+        ("postgres", false),
+        ("mysql", false),
+        ("sqlite", false),
+        ("mongo", true),
+    ] {
+        s.click(&format!("database-engine-{engine}"));
+        assert_eq!(s.shows("database-field-auth"), shows, "{engine}");
+    }
+    let tree = s.tree().to_string();
+    assert!(
+        tree.contains("Base de datos de autenticación (opcional)"),
+        "{tree}"
+    );
+    assert!(tree.contains("admin si está vacío"), "{tree}");
+    s.fill("host", "casa.example");
+    // Guarded as the others.
+    let before = s.files();
+    s.fill("auth", &format!("admin&password={PASSWORD}"));
+    let said = s.says("database-form-said");
+    assert!(
+        said.contains("Base de datos de autenticación") && said.contains("contraseña"),
+        "{said}"
+    );
+    assert!(!s.tree().to_string().contains(PASSWORD));
+    s.fill("auth", "admin?tls=true");
+    s.click("database-save");
+    let said = s.says("database-form-said");
+    assert!(said.contains("Base de datos de autenticación"), "{said}");
+    assert_eq!(s.files(), before);
+    // Kept, shown again, and what goes to the driver.
+    s.fill("auth", " usuarios ");
+    s.click("database-save");
+    s.until("saved", |s| store::connections(&s.dir.0).len() == 2);
+    let own = store::connections(&s.dir.0).pop().unwrap();
+    assert_eq!((&*own.auth, &*own.database), ("usuarios", ""));
+    s.click("database-list");
+    s.click(&format!("database-edit-{}", own.id));
+    assert!(s.tree().to_string().contains("usuarios"));
+    s.click("database-try");
+    s.until("tried", |s| !s.fake.connects.lock().unwrap().is_empty());
+    assert_eq!(s.fake.connects.lock().unwrap()[0].0.auth, "usuarios");
+    // An address that doesn't say it leaves it, and one that does puts it.
+    for (address, auth) in [
+        ("mongodb://eva@otra.example", "usuarios"),
+        ("mongodb://eva@otra.example/?authSource=gente", "gente"),
+    ] {
+        let item = gpui_kit::ClipboardItem::new_string(address.into());
+        s.cx.write_to_clipboard(item);
+        s.click("database-paste");
+        assert!(s.tree().to_string().contains(auth), "{address}");
+    }
+    // What another engine doesn't ask for isn't kept.
+    s.click("database-engine-mysql");
+    s.click("database-save");
+    s.until("saved", |s| {
+        store::connections(&s.dir.0)[1].engine == Some(Engine::MySql)
+    });
+    assert_eq!(store::connections(&s.dir.0)[1].auth, "");
+}
+
+#[gpui_kit::test]
+fn a_user_mongo_doesnt_know_may_live_in_another_database(cx: &mut TestAppContext) {
+    let hint = "puede estar en otra base de datos";
+    let mut s = screen(cx);
+    *s.fake.password.lock().unwrap() = Some(PASSWORD.into());
+    s.click("database-new");
+    s.fill("host", "casa.example");
+    s.fill("user", "ana");
+    let tries = |s: &mut Screen| {
+        s.click("database-try");
+        s.until("it fails", |s| s.shows("database-problem"));
+        s.says("database-problem")
+    };
+    let said = tries(&mut s);
+    assert!(!said.contains(hint), "PostgreSQL: {said}");
+    s.click("database-engine-mongo");
+    let said = tries(&mut s);
+    assert!(
+        said.starts_with("El usuario o la contraseña no valen.") && said.contains(hint),
+        "{said}"
+    );
+    assert!(said.contains("password authentication failed"), "{said}");
+    s.fill("auth", "usuarios");
+    let said = tries(&mut s);
+    assert!(!said.contains(hint), "it was said which: {said}");
+    // Another problem isn't of the user.
+    s.fill("auth", "");
+    s.keys("backspace");
+    *s.fake.shut.lock().unwrap() = Some(DbProblem::Unreachable("nobody".into()));
+    let said = tries(&mut s);
+    assert!(!said.contains(hint), "{said}");
+    // Connecting says it too.
+    s.click("database-save");
+    s.until("saved", |s| s.shows("database-connect"));
+    s.click("database-connect");
+    s.until("it fails", |s| s.shows("database-problem"));
+    let said = s.says("database-problem");
+    assert!(said.contains(hint), "{said}");
+}
+
 /// Whose password can't be told apart: nothing of it is taken.
 #[gpui_kit::test]
 fn an_ambiguous_address_is_said(cx: &mut TestAppContext) {

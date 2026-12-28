@@ -98,6 +98,14 @@ pub fn problem_said(problem: &DbProblem, cx: &App) -> (String, Option<String>) {
     (language::text(cx, key), below)
 }
 
+/// What else may be wrong when `to` says that the user isn't good: MongoDB
+/// looks for him in one database, and says no more than that.
+pub fn refused_said(problem: &DbProblem, to: &Connection, cx: &App) -> Option<String> {
+    let refused = matches!(problem, DbProblem::Refused(_)) && to.engine == Some(Engine::Mongo);
+    let unsaid = to.auth.trim().is_empty() && !to.user.trim().is_empty();
+    (refused && unsaid).then(|| language::text(cx, "database.problem.refused.auth"))
+}
+
 /// Both in a line.
 pub fn said_whole(problem: &DbProblem, cx: &App) -> String {
     let (own, below) = problem_said(problem, cx);
@@ -108,11 +116,11 @@ pub fn said_whole(problem: &DbProblem, cx: &App) -> String {
         .join(" ")
 }
 
-/// A problem as it is drawn: the app's words, the server's below, and `at`,
-/// where in the text it is.
-pub fn problem_card(problem: &DbProblem, at: Option<String>, cx: &App) -> Stateful<Div> {
+/// A problem as it is drawn: the app's words, the server's below, and `more`
+/// between them, such as where in the text it is.
+pub fn problem_card(problem: &DbProblem, more: Option<String>, cx: &App) -> Stateful<Div> {
     let (own, below) = problem_said(problem, cx);
-    let whole = [Some(own.clone()), at.clone(), below.clone()];
+    let whole = [Some(own.clone()), more.clone(), below.clone()];
     let whole: Vec<String> = whole.into_iter().flatten().collect();
     v_flex()
         .id("database-problem")
@@ -144,7 +152,7 @@ pub fn problem_card(problem: &DbProblem, at: Option<String>, cx: &App) -> Statef
                         .flex_1()
                         .min_w_0()
                         .child(own)
-                        .children(at.map(|at| div().text_color(ui::muted()).child(at))),
+                        .children(more.map(|more| div().text_color(ui::muted()).child(more))),
                 ),
         )
         .children(below.map(|below| {

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use gentle_core::db::complete;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, EditorState, Input};
+use gpui_kit::component::input::{Editor, EditorState, IndentInline, Input};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, spinner::Spinner, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -622,6 +622,15 @@ impl DatabaseView {
                     }
                 }
             }))
+            // The kit's menu only knows Enter.
+            .capture_action({
+                let state = state.clone();
+                move |_: &IndentInline, window, cx| {
+                    if editor::accept(&state, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }
+            })
             .child(
                 Editor::new(&state)
                     .appearance(false)

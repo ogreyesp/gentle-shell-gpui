@@ -35,8 +35,14 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-/// From this zoom on a card shows its columns; before, only its name.
-const DETAIL: f32 = 0.6;
+/// From this zoom on a card shows its columns; before, only its name. Under
+/// it their letters, of less than 5 px, aren't read even on a Retina screen.
+const DETAIL: f32 = 0.4;
+/// From this one on they are read at ease: going to a table comes nearer
+/// until then, and a card's name isn't made bigger than its columns.
+const EASY: f32 = 0.6;
+/// How near it comes to what has to be read.
+const NEARER: f32 = 0.85;
 /// How near (px) the pointer must be to a relation.
 const NEAR: f32 = 6.;
 /// The part of a card's header that folds it, from its right side.
@@ -90,6 +96,9 @@ enum Then {
     /// The table stays where it was on screen.
     Hold(usize),
     Fit,
+    /// What the cards show is seen: all of them, or else this one, where it
+    /// was or nearer.
+    Read(Option<Pick>),
     Go(Pick),
 }
 
@@ -334,18 +343,60 @@ impl DiagramView {
             Then::Stay => {}
             Then::Fit => self.fit = true,
             Then::Go(pick) => self.go = Some((pick, true)),
-            Then::Hold(table) => {
-                let rect = |laid: &Layout| Some(laid.rects[laid.slot(table)?]);
-                let old = before.as_deref().and_then(rect);
-                let new = self.laid.as_deref().and_then(rect);
-                if let Some((old, new)) = old.zip(new) {
-                    let s = self.canvas.scale(self.rem);
-                    self.canvas.pan.x += (old.x - new.x) * s;
-                    self.canvas.pan.y += (old.y - new.y) * s;
+            Then::Hold(table) => self.hold(table, before.as_deref()),
+            Then::Read(pick) => {
+                let table = pick.and_then(Pick::table);
+                let (Some(pick), Some(table)) = (pick, table) else {
+                    self.fit = true;
+                    return cx.notify();
+                };
+                let unit = f32::from(self.rem) / 16.;
+                let whole = self.canvas.zoom_for(self.content().inflate(24.), self.rem);
+                if reaches(whole.min(1.) * unit, DETAIL, unit) {
+                    self.fit = true;
+                    return cx.notify();
+                }
+                self.hold(table, before.as_deref());
+                self.canvas.keep();
+                let seen = self.canvas.visible(self.rem);
+                let there = self.rect(table).is_some_and(|rect| rect.intersects(&seen));
+                if !there || !self.detailed(self.rem) {
+                    self.go = Some((pick, true));
                 }
             }
         }
         cx.notify();
+    }
+
+    /// Where a table is, if it is laid out.
+    fn rect(&self, table: usize) -> Option<Rect> {
+        let laid = self.laid.as_ref()?;
+        Some(laid.rects[laid.slot(table)?])
+    }
+
+    /// Leave a table where it was on screen in the layout of `before`.
+    fn hold(&mut self, table: usize, before: Option<&Layout>) {
+        let old = before.and_then(|laid| Some(laid.rects[laid.slot(table)?]));
+        if let Some((old, new)) = old.zip(self.rect(table)) {
+            let s = self.canvas.scale(self.rem);
+            self.canvas.pan.x += (old.x - new.x) * s;
+            self.canvas.pan.y += (old.y - new.y) * s;
+        }
+    }
+
+    /// The table in the middle of the view, or the nearest to it.
+    fn middle(&self) -> Option<usize> {
+        let laid = self.laid.as_ref()?;
+        let at = self.canvas.visible(self.rem).center();
+        let far = |rect: &Rect| {
+            let x = (rect.x - at.x).max(at.x - rect.right()).max(0.);
+            let y = (rect.y - at.y).max(at.y - rect.bottom()).max(0.);
+            x.hypot(y)
+        };
+        let tables = laid.tables.iter().zip(&laid.rects);
+        let tables = tables.filter(|(table, _)| !self.is_hidden(**table));
+        let nearest = tables.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
+        nearest.map(|(&table, _)| table)
     }
 
     /// Around everything drawn.
@@ -370,9 +421,7 @@ impl DiagramView {
 
     /// Whether the cards show their columns.
     fn detailed(&self, rem: Pixels) -> bool {
-        // At a small interface size, once its text can be read.
-        let unit = f32::from(rem) / 16.;
-        self.canvas.scale(rem) >= DETAIL * unit.max(1.)
+        reaches(self.canvas.scale(rem), DETAIL, f32::from(rem) / 16.)
     }
 
     // ── What is chosen ─────────────────────────────────────────────────────
@@ -459,7 +508,8 @@ impl DiagramView {
         let Some(part) = part else { return };
         let seen = self.canvas.visible(rem).inflate(-8.);
         let whole = seen.union(&part) == seen;
-        if whole && (!near || self.detailed(rem)) {
+        let easy = reaches(self.canvas.scale(rem), EASY, f32::from(rem) / 16.);
+        if whole && (!near || easy) {
             return;
         }
         let now = self.canvas.zoom;
@@ -468,8 +518,7 @@ impl DiagramView {
             (_, false) => now,
             // Both of its tables, however far.
             (Pick::Relation(_), _) => self.canvas.zoom_for(part, rem).min(1.),
-            // Big enough to be read.
-            _ => now.max(0.85),
+            _ => now.max(NEARER),
         };
         self.canvas.show(part, zoom, rem, cx);
     }
@@ -538,11 +587,18 @@ impl DiagramView {
         self.lay_out(Then::Hold(table), cx);
     }
 
+    /// Every table shows its keys, or all its columns, and they are seen:
+    /// around what is chosen, or what is in the middle.
     fn fold_all(&mut self, whole: bool, cx: &mut Context<Self>) {
         self.state.whole = Some(whole);
         self.state.turned.clear();
         self.changed(cx);
-        self.lay_out(Then::Fit, cx);
+        let chosen = self.picked.map(|pick| match pick {
+            Pick::Relation(r) => Pick::Table(self.graph.relations[r].from),
+            pick => pick,
+        });
+        let around = chosen.or_else(|| self.middle().map(Pick::Table));
+        self.lay_out(Then::Read(around), cx);
     }
 
     fn show_schema(&mut self, schema: usize, shown: bool, cx: &mut Context<Self>) {
@@ -1002,6 +1058,12 @@ impl DiagramView {
         };
         self.go_to(Pick::Table(order[next]), cx);
     }
+}
+
+/// Whether `scale` is as near as the zoom `from`, for an interface of `unit`:
+/// a small one has to come nearer, until its text can be read.
+fn reaches(scale: f32, from: f32, unit: f32) -> bool {
+    scale >= from * unit.max(1.)
 }
 
 /// The text of `key` with `values` in it.

@@ -7,7 +7,7 @@ use std::ops::Range;
 use gentle_core::db::complete::{self, What};
 use gentle_core::db::model::{Catalog, Engine};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
-use gpui_kit::component::input::{EditorState, RopeExt as _};
+use gpui_kit::component::input::{EditorState, Enter, RopeExt as _};
 use gpui_kit::*;
 use serde_json::json;
 
@@ -75,6 +75,18 @@ pub fn offer(state: &Entity<EditorState>, catalog: &Catalog, asked: bool, cx: &m
             state.present_completion_items(found.range.start, typed, items, cx);
         }
     });
+}
+
+/// Take what is chosen in the menu, as Enter does: whether there was one.
+pub fn accept(state: &Entity<EditorState>, window: &mut Window, cx: &mut App) -> bool {
+    state.update(cx, |state, cx| {
+        let enter = Enter {
+            secondary: false,
+            shift: false,
+        };
+        state.completion_menu_state().open
+            && state.route_overlay_action(Box::new(enter), window, cx)
+    })
 }
 
 /// Underline `range`, saying `why` over it.

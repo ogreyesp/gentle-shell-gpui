@@ -16,7 +16,7 @@ pub enum Part {
     User,
     Database,
     Authority,
-    /// The database that knows the user, which only an address says.
+    /// The database that knows the user.
     Auth,
 }
 

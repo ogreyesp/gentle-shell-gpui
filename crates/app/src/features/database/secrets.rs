@@ -170,8 +170,9 @@ fn take_apart(text: &str) -> Result<Parsed, NoAddress> {
             _ => {}
         }
     }
-    if engine == Engine::Mongo && to.auth.is_empty() {
-        // Where an address says that the user is known.
+    if engine == Engine::Mongo && to.auth.is_empty() && !to.srv {
+        // Where an address says that the user is known; behind `+srv` (Atlas)
+        // it is `admin`, whatever the database.
         to.auth.clone_from(&to.database);
     }
     // What an address doesn't say is taken for the safe one, but on this same
@@ -345,7 +346,8 @@ mod tests {
             (&*to.host, to.port, to.tls),
             ("cluster0.abc.mongodb.net", None, Tls::Verify)
         );
-        assert_eq!((&*to.auth, secret.as_deref()), ("shop", Some("x")));
+        assert_eq!((&*to.auth, secret.as_deref()), ("", Some("x")));
+        assert_eq!(parsed("mongodb://ana:x@db.example.com/shop").0.auth, "shop");
         let (to, _) =
             parsed("mongodb://a:b@h1:27017,h2:27018/s?authSource=admin&tls=true&replicaSet=r");
         assert_eq!((&*to.host, to.port), ("h1:27017,h2:27018", None));
