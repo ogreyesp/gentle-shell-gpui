@@ -249,7 +249,9 @@ mod tests {
         let named = row(Owner::Known(0)).expect("its child");
         assert!(own.memory > 1 << 20, "{own:?}");
         assert!(named.memory > 0 && named.memory < own.memory, "{named:?}");
-        assert!(second.reading.memory < second.computer.memory);
+        // All of them can add up to more than there is, with some of it kept
+        // on the disk.
+        assert!(second.reading.memory >= own.memory + named.memory);
     }
 
     /// What the meter itself takes, for the report:
