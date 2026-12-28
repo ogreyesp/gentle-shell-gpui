@@ -84,7 +84,13 @@ impl Whole {
 pub(super) fn filter_of_bar(column: usize, kind: Kind, bar: &Bar, last: bool) -> Filter {
     let whole = last || bar.from == bar.to;
     if kind == Kind::Date {
-        let to = if whole { bar.to } else { bar.to - 1. };
+        // Its end is a day no value has, the last one's too, and it may be
+        // past the calendar's.
+        let to = if bar.from == bar.to {
+            bar.to
+        } else {
+            bar.to - 1.
+        };
         return Filter::Dates {
             column,
             from: Some(day_of(bar.from)),

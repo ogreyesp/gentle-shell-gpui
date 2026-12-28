@@ -4,7 +4,7 @@
 //! are read at once.
 
 use super::{
-    Unread, Why,
+    Kind, Unread, Why,
     kinds::{Guess, settle},
 };
 use std::{borrow::Cow, collections::HashSet, ops::Range};
@@ -12,6 +12,7 @@ use std::{borrow::Cow, collections::HashSet, ops::Range};
 /// How a file is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Format {
+    /// What separates the cells, or [`NONE`].
     pub delimiter: u8,
     /// What ends a line: a line feed, or a return in files of old.
     pub end: u8,
@@ -30,11 +31,15 @@ pub const OPEN_QUOTE: &str = "open quote";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotText;
 
+/// The delimiter of a file of one column: each line is a cell, whatever it
+/// has. No text has this byte.
+pub const NONE: u8 = 0;
+
 const QUOTE: u8 = b'"';
 const MARK: &[u8] = b"\xef\xbb\xbf";
-/// A cell between quotes is no longer than this: past it, its first quote is
-/// one that was never closed.
-const LONGEST: usize = 4 << 20;
+/// How far the quote that closes another is looked for: past it, that one was
+/// never closed.
+pub const LONGEST: usize = 64 << 20;
 /// The unread rows that are kept, and how much of each.
 pub const KEPT: usize = 100;
 const SHOWN: usize = 400;
@@ -54,7 +59,7 @@ pub fn look(sample: &[u8], whole: bool) -> Result<Format, NotText> {
         b'\n'
     };
     let mut format = Format {
-        delimiter: b',',
+        delimiter: NONE,
         end,
         header: true,
         mark: false,
@@ -67,16 +72,33 @@ pub fn look(sample: &[u8], whole: bool) -> Result<Format, NotText> {
             delimiter,
             ..format.clone()
         };
-        let counts: Vec<usize> = records(text, &tried, whole).map(|row| row.len()).collect();
+        let (counts, strays): (Vec<usize>, Vec<bool>) = records(text, &tried, whole)
+            .map(|(row, stray)| (row.len(), stray))
+            .unzip();
         let (width, alike) = usual(&counts);
-        let share = alike as f64 / counts.len().max(1) as f64;
-        if width > 1 && (share > best.0 * 1.1 || share > best.0 * 0.9 && width > best.1) {
+        if !separates(delimiter, width, &counts) {
+            continue;
+        }
+        // A quote closed before something else says that it isn't this one.
+        let strays = counts.iter().zip(strays);
+        let strays = strays.filter(|&(count, stray)| stray && *count == width);
+        let alike = alike as f64 - strays.count() as f64 / 2.;
+        let share = alike / counts.len().max(1) as f64;
+        if share > best.0 * 1.1 || share > best.0 * 0.9 && width > best.1 {
             best = (share, width);
             format.delimiter = delimiter;
         }
     }
 
-    let rows: Vec<Vec<String>> = records(text, &format, whole).collect();
+    let rows = |format: &Format| -> Vec<Vec<String>> {
+        records(text, format, whole).map(|(row, _)| row).collect()
+    };
+    let mut found = rows(&format);
+    if format.delimiter == b',' && are_decimals(&found) {
+        format.delimiter = NONE;
+        found = rows(&format);
+    }
+    let rows = found;
     let Some((first, rest)) = rows.split_first() else {
         return Ok(Format { mark, ..format });
     };
@@ -100,12 +122,39 @@ pub fn look(sample: &[u8], whole: bool) -> Result<Format, NotText> {
     Ok(Format { mark, ..format })
 }
 
-/// The first records of a sample, as text and whatever their cells.
+/// Whether what makes `width` cells of most records separates them, and isn't
+/// a sign of what a column of sentences says: its first record, the header if
+/// there is one, has more than one cell too, or nearly all the others do.
+fn separates(delimiter: u8, width: usize, counts: &[usize]) -> bool {
+    let Some((first, rest)) = counts.split_first().filter(|_| width > 1) else {
+        return false;
+    };
+    let alike = rest.iter().filter(|count| **count == width).count();
+    let most = match delimiter {
+        // The only one that sentences are full of.
+        b',' if *first == 1 => 10 * alike >= 9 * rest.len(),
+        _ => 2 * alike > rest.len(),
+    };
+    *first == width || most
+}
+
+/// Whether a header of one name is over numbers with a decimal comma.
+fn are_decimals(rows: &[Vec<String>]) -> bool {
+    let Some((first, rest)) = rows.split_first() else {
+        return false;
+    };
+    let mut guess = Guess::default();
+    rest.iter().for_each(|row| guess.see(&row.join(",")));
+    first.len() == 1 && settle(&[guess], b';')[0].kind() == Kind::Number
+}
+
+/// The first records of a sample, as text and whatever their cells, and
+/// whether they have a stray quote.
 fn records<'a>(
     text: &'a [u8],
     format: &'a Format,
     whole: bool,
-) -> impl Iterator<Item = Vec<String>> + 'a {
+) -> impl Iterator<Item = (Vec<String>, bool)> + 'a {
     // A record longer than the sample is read as far as it goes.
     let end = match cut(text, format, false) {
         _ if whole => text.len(),
@@ -114,9 +163,9 @@ fn records<'a>(
     };
     let mut scan = Scan::new(&text[..end], format);
     std::iter::from_fn(move || {
-        scan.next()?;
+        let stray = scan.next()?.open_quote;
         let cell = |cell: &Found| decoded(&cell.written(scan.text)).into_owned();
-        Some(scan.cells.iter().map(cell).collect())
+        Some((scan.cells.iter().map(cell).collect(), stray))
     })
     .take(LOOKED)
 }
@@ -205,16 +254,36 @@ fn letters(at: usize) -> String {
     }
 }
 
-/// Where the quote at `from` is closed, if it is.
-fn closing(text: &[u8], from: usize) -> Option<usize> {
-    let end = text.len().min(from + LONGEST);
+/// Why a quote that opens a cell isn't closed.
+enum Open {
+    /// Nothing closes it: it is one more letter.
+    Stray,
+    /// What comes after the text would say.
+    Unknown,
+}
+
+/// Where the quote at `from` is closed. What closes it ends its cell: another
+/// quote with anything else after it says that this one opened none, and the
+/// rows between them aren't its. `more` when the text goes on.
+fn closing(text: &[u8], from: usize, ends: (u8, u8), more: bool) -> Result<usize, Open> {
+    let (delimiter, end) = ends;
+    let furthest = from + LONGEST;
     let mut at = from + 1;
     loop {
-        at += text.get(at..end)?.iter().position(|&byte| byte == QUOTE)?;
-        if text.get(at + 1) != Some(&QUOTE) {
-            return Some(at);
+        let rest = text.get(at..furthest.min(text.len())).unwrap_or_default();
+        let Some(next) = rest.iter().position(|&byte| byte == QUOTE) else {
+            let unknown = more && text.len() < furthest;
+            return Err(if unknown { Open::Unknown } else { Open::Stray });
+        };
+        at += next;
+        match &text[at + 1..] {
+            [QUOTE, ..] => at += 2,
+            [byte, ..] if *byte == delimiter || *byte == end => return Ok(at),
+            [b'\r', byte, ..] if *byte == end => return Ok(at),
+            [] | [b'\r'] if more => return Err(Open::Unknown),
+            [] | [b'\r'] => return Ok(at),
+            _ => return Err(Open::Stray),
         }
-        at += 2;
     }
 }
 
@@ -236,13 +305,14 @@ pub fn cut(text: &[u8], format: &Format, first: bool) -> usize {
         // Only at the beginning of a cell does it open one.
         let before = (quote > begin).then(|| text[quote - 1]);
         let opens = before.is_none_or(|byte| byte == format.delimiter || byte == format.end);
-        at = match closing(text, quote) {
-            _ if !opens => quote + 1,
-            // Its other half, or what closes it, may come next.
-            Some(close) if close + 1 == text.len() => return whole,
-            Some(close) => close + 1,
-            None if text.len() < quote + LONGEST => return whole,
-            None => quote + 1,
+        if !opens {
+            at = quote + 1;
+            continue;
+        }
+        at = match closing(text, quote, (format.delimiter, format.end), true) {
+            Ok(close) => close + 1,
+            Err(Open::Unknown) => return whole,
+            Err(Open::Stray) => quote + 1,
         };
     }
 }
@@ -331,9 +401,13 @@ impl<'a> Scan<'a> {
         self.cells.clear();
         loop {
             let begin = self.at;
-            let quoted = (text.get(begin) == Some(&QUOTE)).then(|| closing(text, begin));
-            open_quote |= quoted == Some(None);
-            let (at, tail) = match quoted.flatten() {
+            let ends = (self.delimiter, self.end);
+            let quoted = text.get(begin) == Some(&QUOTE);
+            let close = quoted
+                .then(|| closing(text, begin, ends, false).ok())
+                .flatten();
+            open_quote |= quoted && close.is_none();
+            let (at, tail) = match close {
                 Some(close) => (begin + 1..close, close + 1..self.until(close + 1)),
                 None => {
                     let end = self.until(begin);
@@ -346,7 +420,7 @@ impl<'a> Scan<'a> {
             let shorter = last && self.end == b'\n' && text[begin..end].ends_with(b"\r");
             let trim =
                 |range: Range<usize>| range.start..(range.end - shorter as usize).max(range.start);
-            let cell = match quoted.flatten() {
+            let cell = match close {
                 Some(_) => {
                     let own = &text[at.clone()];
                     self.lines += own.iter().filter(|&&byte| byte == self.end).count() as u64;
@@ -445,7 +519,9 @@ pub fn read(mut text: Vec<u8>, format: &Format, first: bool) -> Rows {
         }
         let place = rows.records as u32;
         rows.records += 1;
-        let why = if record.open_quote {
+        // With one column a quote is a sign as any other: there is no doubt of
+        // where its cell ends.
+        let why = if record.open_quote && format.delimiter != NONE {
             Some(Why::Other(OPEN_QUOTE.into()))
         } else if scan.cells.len() != format.names.len() {
             Some(Why::Cells(scan.cells.len()))
@@ -552,6 +628,31 @@ mod tests {
         assert_eq!(format(spain).delimiter, b';');
         assert_eq!(format(b"a,b\n1,\"x;y;z\"\n2,\"x;y;z\"\n").delimiter, b',');
         assert_eq!(format(b"only\none\ncolumn\n").names, ["only"]);
+        // Nor do the ones between quotes, as many as they are in every row.
+        let quoted = String::from("name;x\n") + &"\"a, b, c\";1\n".repeat(30);
+        let quoted = format(quoted.as_bytes());
+        assert_eq!(quoted.names, ["name", "x"]);
+        // With all its quotes wrong it still isn't one column.
+        assert_eq!(format(b"a;b\n\"1\" ;x\n\"2\" ;y\n").names, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_column_of_sentences_is_one() {
+        let one = |text: &str| {
+            let format = format(text.as_bytes());
+            let (rows, read) = cells(text.as_bytes(), &format);
+            assert_eq!(read.unread_total, 0, "{text:?}");
+            assert_eq!((format.names.len(), rows.len() as u64), (1, read.records));
+        };
+        one("note\nhello, world\nyes\nno\n");
+        one("note\nhello, world\ngood, bye\na, b, c\nyes; no\nwell\n");
+        one("note\n\"Hi,\" she said, and left\nyes\nno\n");
+        // Its decimals.
+        one("price\n1,5\n2,5\n1.200,75\n");
+        // A title over a table, or a header without a name, are no column.
+        let titled = format(b"Report\nid;name\n1;Ana\n2;Eva\n3;Leo\n");
+        assert_eq!(titled.delimiter, b';');
+        assert_eq!(format(b"x\n1,a\n2,b\n").names, ["x", "B"]);
     }
 
     #[test]
@@ -617,14 +718,15 @@ mod tests {
 
     #[test]
     fn cells_with_quotes_and_line_breaks() {
-        let text = b"id,note\r\n1,\"two\r\nlines, and \"\"more\"\"\"\r\n2,5\" wide\r\n3,\"\"\r\n4,\"a\"b\r\n";
+        let text =
+            b"id,note\r\n1,\"two\r\nlines, and \"\"more\"\"\"\r\n2,5\" wide\r\n3,\"\"\r\n4,\"a\"";
         assert_eq!(
             all(text),
             [
                 ["1", "two\r\nlines, and \"more\""],
                 ["2", "5\" wide"],
                 ["3", ""],
-                ["4", "ab"]
+                ["4", "a"]
             ]
         );
         let broken = b"id,note\n1,\"a\nb\"\n\n2\n3,x\n";
@@ -645,6 +747,112 @@ mod tests {
             (read.unread[0].line, &*read.unread[0].text),
             (2, "2,\"open")
         );
+    }
+
+    /// Each of these rows is told, alone, and the ones after it are all there.
+    #[test]
+    fn a_stray_quote_never_takes_the_rows_after_it() {
+        let read = |text: &str| {
+            let format = Format {
+                delimiter: b',',
+                end: b'\n',
+                header: true,
+                mark: false,
+                names: vec!["id".into(), "note".into()],
+            };
+            let (rows, read) = cells(text.as_bytes(), &format);
+            let told: Vec<_> = read
+                .unread
+                .iter()
+                .map(|row| (row.line, &*row.text))
+                .collect();
+            assert!(
+                read.unread
+                    .iter()
+                    .all(|row| row.why == Why::Other(OPEN_QUOTE.into()))
+            );
+            let ids: Vec<_> = rows.iter().map(|row| row[0].clone()).collect();
+            (format!("{told:?}"), ids.join(" "), read.records)
+        };
+        let told = |row: &str| format!("{:?}", [(1, row)]);
+        for (row, after) in [
+            ("1,\"open", "2,y\n3,\"z\"\n"),
+            ("1,\"open", "2,y\r\n3,\"z\"\r\n"),
+            ("1,\"open", "2,\"\"\n3,\"z\""),
+            ("1,\"open", "2,\"y\"\"y\"\n3,z"),
+            ("\"open,1", "2,y\n3,z"),
+            ("\"1\" ,b", "2,y\n3,\"z\"\n"),
+            ("\"5\" pipe\",x", "2,y\n3,\"z\"\n"),
+            ("1,\"a\"b", "2,y\n3,\"z\"\n"),
+            ("1,\"a\" ", "2,y\n3,\"z\"\n"),
+            ("1,\"a\"\rb", "2,y\n3,\"z\"\n"),
+        ] {
+            let text = format!("id,note\n{row}\n{after}");
+            assert_eq!(read(&text), (told(row), "2 3".into(), 3), "{text:?}");
+        }
+        // Good ones, with their line breaks.
+        let good = "id,note\n1,\"a\n,\"\"b\"\"\n\"\r\n\"2\",\"\"\n3,\"c\"";
+        assert_eq!(read(good), ("[]".into(), "1 2 3".into(), 3));
+    }
+
+    #[test]
+    fn a_part_is_cut_by_the_quotes_as_they_are_read() {
+        let format = format(b"a,b\n1,2\n");
+        // The stray one is known by the next, however little there is.
+        assert_eq!(cut(b"1,\"x\n2,y\n3,\"z", &format, false), 9);
+        assert_eq!(cut(b"1,\"x\" \n2,y\n", &format, false), 11);
+        // Not yet if that return ends the line.
+        assert_eq!(cut(b"0,0\n1,\"x\n2,\"\r", &format, false), 4);
+        assert_eq!(cut(b"0,0\n1,\"x\n2,\"\r\n", &format, false), 14);
+    }
+
+    /// Any bytes, by parts of any size, are the rows of the whole.
+    #[test]
+    fn whatever_is_written_the_parts_are_the_whole() {
+        let (mut seed, format) = (7u64, format(b"a,b\n1,2\n"));
+        let mut next = |most: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % most
+        };
+        for _ in 0..3000 {
+            let length = 1 + next(60);
+            let text: Vec<u8> = (0..length)
+                .map(|_| b"\"\"\"\n\n,,ab\r "[next(11) as usize])
+                .collect();
+            let whole = read(text.clone(), &format, false);
+            let say = |rows: &Rows| -> Vec<String> {
+                let cells = rows.cells.iter();
+                cells
+                    .map(|&(from, to)| rows.text[from as usize..to as usize].into())
+                    .collect()
+            };
+            let (mut from, mut cells, mut unread, mut lines) = (0, vec![], 0, 0);
+            while from < text.len() {
+                let mut to = from;
+                let end = loop {
+                    to += 1 + next(12) as usize;
+                    if to >= text.len() {
+                        break text.len();
+                    }
+                    match cut(&text[from..to], &format, false) {
+                        0 => {}
+                        end => break from + end,
+                    }
+                };
+                let part = read(text[from..end].to_vec(), &format, false);
+                cells.extend(say(&part));
+                unread += part.unread_total;
+                lines += part.lines;
+                from = end;
+            }
+            let all = (say(&whole), whole.unread_total, whole.lines);
+            assert_eq!(
+                (cells, unread, lines),
+                all,
+                "{:?}",
+                String::from_utf8_lossy(&text)
+            );
+        }
     }
 
     #[test]

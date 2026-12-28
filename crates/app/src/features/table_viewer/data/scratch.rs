@@ -6,16 +6,25 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 const LOCK: &str = "lock";
 const NAME: &str = "table-";
+/// How long the lock of a folder of folders is waited for: it is taken only
+/// while one is made or the ones of a crash go away.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// The folders of folders that are tried.
+const ROOTS: usize = 50;
 
-/// The folder of the folders: the app's own, or the system's temporary one.
+/// The folder of the folders: in the app's own, or the system's temporary one.
+/// Not the one of the conversations' tables, that others may read.
 pub(super) fn root() -> PathBuf {
     crate::shared::data_dir::app().map_or_else(
         || std::env::temp_dir().join("gentle-shell-gpui-tables"),
-        |app| app.join("tables"),
+        |app| app.join("table-copies"),
     )
 }
 
@@ -26,23 +35,53 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
+    /// In `root`, or in another beside it when it isn't only ours or somebody
+    /// holds its lock.
     pub(super) fn new(root: &Path) -> io::Result<Self> {
-        make(root)?;
-        let gate = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(root.join(LOCK))?;
-        // One at a time: a folder isn't seen before its lock is taken.
-        if gate.lock().is_ok() {
-            sweep(root);
+        if let Some(parent) = root.parent() {
+            fs::create_dir_all(parent)?;
         }
-        let mut next = 0;
+        let mut roots = roots(root);
+        let mut own = None;
+        for root in roots.by_ref() {
+            match make(&root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if !is_ours(&root) {
+                        continue;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            // Held until the new one has its lock: nobody sees it without.
+            let gate = take(&root, PATIENCE)?;
+            if !matches!(gate, Gate::Taken) {
+                own = Some((root, gate));
+                break;
+            }
+        }
+        let (root, gate) = own.ok_or_else(|| io::Error::other("no folder for the copy"))?;
+        if matches!(gate, Gate::Held(_)) {
+            sweep_one(&root);
+        }
+        let scratch = Self::within(&root)?;
+        drop(gate);
+        // Those used while this one was held.
+        sweep_all(roots);
+        Ok(scratch)
+    }
+
+    fn within(root: &Path) -> io::Result<Self> {
+        /// Never twice the same name: who closes a table removes its folder by
+        /// it, when another may be open already.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = loop {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = root.join(format!("{NAME}{}-{next}", std::process::id()));
-            match fs::create_dir(&path) {
+            match make(&path) {
                 Ok(()) => break path,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => next += 1,
+                // Of another process that had this number, and is in use.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         };
@@ -66,23 +105,96 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // Windows removes no file that is open.
-        drop(self.lock.take());
+        // Windows may not remove a file that is open.
+        if cfg!(windows) {
+            self.lock = None;
+        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }
 
+/// `root`, and the ones beside it for when it can't be used.
+fn roots(root: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let root = root.to_path_buf();
+    (0..ROOTS).map(move |at| {
+        if at == 0 {
+            return root.clone();
+        }
+        let mut name = root.file_name().unwrap_or_default().to_os_string();
+        name.push(format!("-{at}"));
+        root.with_file_name(name)
+    })
+}
+
 /// What the tables hold is the user's: nobody else enters.
-fn make(root: &Path) -> io::Result<()> {
-    let mut folder = fs::DirBuilder::new();
-    folder.recursive(true);
+fn make(folder: &Path) -> io::Result<()> {
+    #[allow(unused_mut)]
+    let mut new = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-    folder.create(root)
+    std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+    new.create(folder)
+}
+
+/// Whether a folder that was there is one, not a link, and only this user's.
+fn is_ours(folder: &Path) -> bool {
+    let Ok(found) = fs::symlink_metadata(folder) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: it only gives a number.
+        if found.uid() != unsafe { libc::geteuid() } || found.mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    found.is_dir()
+}
+
+/// The lock of a folder of folders.
+enum Gate {
+    /// Ours while the file is open.
+    Held(#[allow(dead_code)] File),
+    /// There are no locks on that disk.
+    None,
+    Taken,
+}
+
+fn take(root: &Path, patience: Duration) -> io::Result<Gate> {
+    let gate = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(LOCK))?;
+    let start = Instant::now();
+    loop {
+        match gate.try_lock() {
+            Ok(()) => return Ok(Gate::Held(gate)),
+            Err(fs::TryLockError::Error(_)) => return Ok(Gate::None),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() >= patience => {
+                return Ok(Gate::Taken);
+            }
+            Err(fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Removes what a crash left in `root` and the ones beside it, those that are
+/// there and free; it makes none.
+pub(super) fn sweep(root: &Path) {
+    sweep_all(roots(root));
+}
+
+fn sweep_all(roots: impl Iterator<Item = PathBuf>) {
+    for root in roots.take_while(|root| fs::symlink_metadata(root).is_ok()) {
+        if is_ours(&root) && matches!(take(&root, Duration::ZERO), Ok(Gate::Held(_))) {
+            sweep_one(&root);
+        }
+    }
 }
 
 /// Removes the folders nobody uses: only the ones with a name of ours.
-fn sweep(root: &Path) {
+fn sweep_one(root: &Path) {
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let own = name.to_str().and_then(|name| name.strip_prefix(NAME));
@@ -103,10 +215,9 @@ fn sweep(root: &Path) {
     }
 }
 
-/// The bytes that this user can still write there, if the system says.
-pub(super) fn free(root: &Path) -> Option<u64> {
-    make(root).ok()?;
-    free_of(root)
+/// The bytes that this user can still write in a folder, or where it will be.
+pub(super) fn free(folder: &Path) -> Option<u64> {
+    free_of(folder.ancestors().find(|folder| folder.is_dir())?)
 }
 
 #[cfg(unix)]

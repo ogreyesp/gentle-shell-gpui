@@ -5245,6 +5245,7 @@
   "tables.cancel": "Cancelar",
   "tables.stopped": "Paraste la lectura. Solo están las primeras {rows}.",
   "tables.resume": "Seguir leyendo",
+  "tables.changed_reading": "El archivo cambió mientras se leía. Solo están las primeras {rows}.",
   "tables.changed": "El archivo cambió después de leerlo.",
   "tables.again": "Reintentar",
   "tables.read_again": "Volver a leer",

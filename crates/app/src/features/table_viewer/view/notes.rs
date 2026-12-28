@@ -67,7 +67,7 @@ impl TableView {
         let warns = ui::warning().opacity(0.35);
         match &self.stage {
             Stage::Reading => notes.push(self.render_reading(quiet, cx)),
-            Stage::Stopped => {
+            Stage::Stopped if !self.changed => {
                 let rows = self.meta.as_ref().map_or(0, |meta| meta.rows);
                 let stopped = said(cx, "tables.stopped", &[("rows", &rows_said(rows, cx))]);
                 notes.push(
@@ -83,7 +83,14 @@ impl TableView {
             _ => {}
         }
         if self.changed {
-            let changed = language::text(cx, "tables.changed");
+            // Read to its end, or only what there was before it changed.
+            let changed = match (&self.stage, &self.meta) {
+                (Stage::Stopped, Some(meta)) => {
+                    let rows = rows_said(meta.rows, cx);
+                    said(cx, "tables.changed_reading", &[("rows", &rows)])
+                }
+                _ => language::text(cx, "tables.changed"),
+            };
             notes.push(
                 line("table-changed", Role::Status, changed, warns)
                     .child(div().flex_1())
@@ -158,8 +165,12 @@ impl TableView {
             })
             .child(bar)
             .child(
-                button("table-cancel", language::text(cx, "tables.cancel"))
-                    .on_click(cx.listener(|this, _, _, _| this.data.cancel())),
+                button("table-cancel", language::text(cx, "tables.cancel")).on_click(cx.listener(
+                    |this, _, _, _| {
+                        this.halted = true;
+                        this.data.cancel();
+                    },
+                )),
             )
             .child(div().w_full().text_xs().text_color(ui::muted()).child(note))
             .into_any_element()

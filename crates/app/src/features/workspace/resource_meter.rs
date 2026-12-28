@@ -132,7 +132,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::time::Duration;
 
     use gentle_core::resource_meter::Fit;
@@ -301,6 +303,63 @@ mod tests {
         }
         use Fit::{Full, Hidden, Icons};
         assert_eq!(seen, [Full, Icons, Hidden, Icons, Full]);
+    }
+
+    /// S8, S10: whatever the width, one draw after it changes settles what
+    /// fits: at none does the meter come and go for ever, each time drawing
+    /// the whole window again and starting to measure anew.
+    #[gpui_kit::test]
+    fn what_fits_settles_at_every_width(cx: &mut TestAppContext) {
+        for (scale, widths) in [(1., 300..640), (1.1, 330..700), (1.5, 460..960)] {
+            let told = Told::default();
+            told.say(app_alone(9., GB));
+            let (workspace, mut cx) = window(&told, None, 1000., scale, cx);
+            turn(on(), &mut cx);
+            let asked = Rc::new(Cell::new((0, 0)));
+            let _asked = cx.update(|_, cx| {
+                let asked = asked.clone();
+                cx.observe(&workspace, move |_, _| {
+                    let (width, times) = asked.get();
+                    // Going round, it would never come to rest.
+                    assert!(times < 20, "at {scale}, {width} px it never settles");
+                    asked.set((width, times + 1));
+                })
+            });
+            for width in widths {
+                asked.set((width, 0));
+                cx.simulate_resize(size(px(width as f32), px(600.)));
+                draw(&mut cx);
+            }
+            close(&mut cx);
+        }
+    }
+
+    /// S8, S10: a reading with the same figures draws nothing; another one
+    /// asks for one draw, of the meter and not of the workspace.
+    #[gpui_kit::test]
+    fn a_reading_draws_the_meter_only_when_its_figures_change(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (workspace, mut cx) = window(&told, None, 1400., 1.1, cx);
+        turn(on(), &mut cx);
+        wait(2, &mut cx);
+        let (meter, whole) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let _asked = cx.update(|_, cx| {
+            let (meter, whole) = (meter.clone(), whole.clone());
+            [
+                resource_meter::tests::notified(move || meter.set(meter.get() + 1), cx),
+                cx.observe(&workspace, move |_, _| whole.set(whole.get() + 1)),
+            ]
+        });
+        let reads = told.reads();
+        // Within what the figures round to.
+        told.say(app_alone(9.2, GB + MB));
+        wait(20, &mut cx);
+        assert!(told.reads() >= reads + 3);
+        assert_eq!((meter.get(), whole.get()), (0, 0));
+        told.say(app_alone(20., 2 * GB));
+        wait(20, &mut cx);
+        assert_eq!((meter.get(), whole.get()), (1, 0));
     }
 
     /// S6, S8: off, nothing runs; with the bar every 5 s; with the detail
@@ -514,8 +573,6 @@ mod tests {
 
     #[cfg(unix)]
     mod served {
-        use std::rc::Rc;
-
         use gpui_kit::{AppContext as _, Focusable as _};
         use pi_rpc::remote::relay::{Activity, SessionInfo};
 

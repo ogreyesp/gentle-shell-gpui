@@ -23,7 +23,9 @@ impl Workspace {
         let preview = tree.leaves().into_iter().find(|id| {
             *id != new
                 && self.panes.get(id).is_some_and(|p| {
-                    Some(p.item.kind) == kind && !p.item.unsaved.as_ref().is_some_and(|u| u(cx))
+                    Some(p.item.kind) == kind
+                        && !p.item.unsaved.as_ref().is_some_and(|u| u(cx))
+                        && !self.is_conversations_table(p)
                 })
         });
         if let Some(old) = preview

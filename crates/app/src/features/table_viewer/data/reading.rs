@@ -5,7 +5,7 @@
 
 use super::{
     Limits, locked,
-    scratch::{self, Scratch},
+    scratch::Scratch,
     store::{Put, Store, engine, problem},
 };
 use duckdb::{Appender, Connection, appender_params_from_iter};
@@ -20,7 +20,7 @@ use std::{
     path::Path,
     sync::{
         Condvar, Mutex, PoisonError,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::SystemTime,
@@ -31,7 +31,7 @@ const SAMPLE: u64 = 1 << 20;
 /// The rows told before it is read whole.
 const FIRST: usize = 200;
 /// A record longer than this isn't one of a table.
-const LONGEST: usize = 64 << 20;
+const LONGEST: usize = 2 * csv::LONGEST;
 
 /// How a reading is told to stop.
 #[derive(Default)]
@@ -60,31 +60,72 @@ impl Stop {
     }
 }
 
-/// What tells a file from another, or from itself once changed.
+/// What tells a file from itself once it is changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Stamp {
+struct Stamp {
     size: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
-    #[cfg(unix)]
-    place: (u64, u64),
 }
 
 impl Stamp {
-    pub(super) fn of(path: &Path) -> io::Result<Self> {
-        fs::metadata(path).map(|file| Self::new(&file))
-    }
-
-    fn new(file: &Metadata) -> Self {
+    fn of(file: &Metadata) -> Self {
         Self {
             size: file.len(),
             modified: file.modified().ok(),
             created: file.created().ok(),
-            #[cfg(unix)]
-            place: {
-                use std::os::unix::fs::MetadataExt;
-                (file.dev(), file.ino())
-            },
+        }
+    }
+}
+
+/// Its disk and its place there, the same by whatever name.
+type Place = (u64, u64);
+
+#[cfg(unix)]
+pub(super) fn place_at(path: &Path) -> Option<Place> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|file| (file.dev(), file.ino()))
+}
+
+#[cfg(windows)]
+pub(super) fn place_at(path: &Path) -> Option<Place> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+    };
+    let file = File::open(path).ok()?;
+    let mut found = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file is open and `found` lives until it returns.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut found) }.ok()?;
+    let index = u64::from(found.nFileIndexHigh) << 32 | u64::from(found.nFileIndexLow);
+    Some((found.dwVolumeSerialNumber.into(), index))
+}
+
+/// The file that was read, as it was.
+#[derive(Clone, Debug)]
+pub(super) struct Origin {
+    stamp: Stamp,
+    place: Option<Place>,
+}
+
+impl Origin {
+    /// Whether what is at `path` isn't it, or not as it was.
+    pub(super) fn changed(&self, path: &Path) -> bool {
+        let now = fs::metadata(path).map(|file| Stamp::of(&file)).ok();
+        // Windows would have to open it each time: its dates are enough.
+        now.as_ref() != Some(&self.stamp) || cfg!(unix) && place_at(path) != self.place
+    }
+
+    /// Whether it is what is at `path` now, though it was changed or moved.
+    pub(super) fn is_at(&self, path: &Path) -> bool {
+        match (self.place, place_at(path)) {
+            (Some(own), Some(there)) => own == there,
+            // Where files have no place that is known: one that looks the same.
+            _ => fs::metadata(path).is_ok_and(|file| {
+                let there = Stamp::of(&file);
+                (there.size, there.modified) == (self.stamp.size, self.stamp.modified)
+            }),
         }
     }
 }
@@ -94,8 +135,8 @@ pub(super) struct Reading<'a> {
     pub(super) limits: Limits,
     pub(super) stop: &'a Stop,
     pub(super) tell: &'a (dyn Fn(Progress) + Sync),
-    /// Called once it is known that it can be read.
-    pub(super) begun: &'a (dyn Fn(Option<Stamp>) + Sync),
+    /// Called once it is known that it can be read, before its copy.
+    pub(super) begun: &'a (dyn Fn(Option<Origin>) + Sync),
 }
 
 fn unreadable(error: io::Error) -> Problem {
@@ -106,7 +147,8 @@ fn unreadable(error: io::Error) -> Problem {
 }
 
 impl Reading<'_> {
-    /// The table, and whether it is whole.
+    /// The table, and whether it is whole: neither cancelled, nor of a file that
+    /// changed while it was read.
     pub(super) fn read(&self, source: &Source) -> Result<(Store, bool), Problem> {
         match source {
             Source::File(path) => self.file(path),
@@ -124,19 +166,23 @@ impl Reading<'_> {
             return Err(Problem::Unreadable("it isn't a file".into()));
         }
         let mut file = File::open(path).map_err(unreadable)?;
-        let stamp = Stamp::new(&file.metadata().map_err(unreadable)?);
+        let stamp = Stamp::of(&file.metadata().map_err(unreadable)?);
         let size = stamp.size;
         let mut sample = Vec::new();
         let taken = file.by_ref().take(SAMPLE).read_to_end(&mut sample);
         let whole = (taken.map_err(unreadable)? as u64) < SAMPLE;
         let format = csv::look(&sample, whole).map_err(|_| Problem::NotUtf8)?;
+        // Before the disk is measured: it lets go of the copy there was.
+        (self.begun)(Some(Origin {
+            stamp: stamp.clone(),
+            place: place_at(path),
+        }));
         let large = size > self.limits.memory;
-        let free = self.limits.spare.or_else(|| scratch::free(self.root));
+        let free = (self.limits.free)(self.root);
         if let Some(free) = free.filter(|free| large && *free < size) {
             return Err(Problem::NoRoom { needs: size, free });
         }
-        (self.begun)(Some(stamp));
-        if large {
+        if size > self.limits.first {
             if !whole {
                 sample.truncate(csv::cut(&sample, &format, true));
             }
@@ -159,10 +205,11 @@ impl Reading<'_> {
             parts,
             tally: Mutex::default(),
             turn: Condvar::new(),
+            broken: AtomicBool::new(false),
         };
         copy.run(&db).map_err(|failed| {
             // The disk may fill up while it is written.
-            let free = scratch::free(self.root).filter(|_| large);
+            let free = (self.limits.free)(self.root).filter(|_| large);
             match (failed, free) {
                 (Problem::Other(text), Some(free)) if is_full(&text) => {
                     Problem::NoRoom { needs: size, free }
@@ -170,11 +217,17 @@ impl Reading<'_> {
                 (other, _) => other,
             }
         })?;
-        let ended = locked(&copy.parts).ended;
+        let parts = locked(&copy.parts);
+        // Written while it was read, what there is may be of two files.
+        let now = parts.file.get_ref().metadata();
+        let same = now.is_ok_and(|now| Stamp::of(&now) == stamp);
+        let ended = parts.ended && same;
+        drop(parts);
         let mut tally = std::mem::take(&mut *locked(&copy.tally));
         tally
             .guesses
             .resize_with(format.names.len(), Guess::default);
+        let whole = ended && tally.bytes == size;
         let how = settle(&tally.guesses, format.delimiter);
         let meta = Meta {
             title: path
@@ -189,7 +242,7 @@ impl Reading<'_> {
             unread_total: tally.unread_total,
         };
         let store = Store::new(db, scratch, meta, how, Some(format)).map_err(problem)?;
-        Ok((store, ended))
+        Ok((store, whole))
     }
 
     /// A table that is already in memory.
@@ -203,7 +256,8 @@ impl Reading<'_> {
         let widest = rows.iter().map(Vec::len).max().unwrap_or(0);
         let names = csv::names(written, written.len().max(widest));
         let scratch = Scratch::new(self.root).map_err(unreadable)?;
-        let db = engine(&scratch, false, scratch::free(self.root), names.len()).map_err(problem)?;
+        let db =
+            engine(&scratch, false, (self.limits.free)(self.root), names.len()).map_err(problem)?;
         let mut guesses = vec![Guess::default(); names.len()];
         let mut fill = || -> duckdb::Result<()> {
             let mut into = db.appender("t")?;
@@ -331,8 +385,6 @@ struct Tally {
     unread_total: u64,
     guesses: Vec<Guess>,
     cent: Option<u8>,
-    /// One of the threads failed: nobody's turn will come.
-    broken: bool,
 }
 
 struct Copying<'a> {
@@ -342,6 +394,9 @@ struct Copying<'a> {
     parts: Mutex<Parts>,
     tally: Mutex<Tally>,
     turn: Condvar,
+    /// One of the threads failed: nobody's turn will come. It changes only
+    /// with `tally` in hand, so that who waits for a turn sees it.
+    broken: AtomicBool,
 }
 
 impl Copying<'_> {
@@ -405,7 +460,8 @@ impl Copying<'_> {
     /// The next whole records of the file, and their turn.
     fn next(&self) -> Result<Option<(usize, Vec<u8>)>, Problem> {
         let mut parts = locked(&self.parts);
-        if parts.ended || self.reading.stop.is_asked() {
+        let broken = self.broken.load(Ordering::Relaxed);
+        if parts.ended || broken || self.reading.stop.is_asked() {
             return Ok(None);
         }
         let mut text = std::mem::take(&mut parts.rest);
@@ -435,7 +491,7 @@ impl Copying<'_> {
     fn count(&self, turn: usize, bytes: u64, part: &mut Part) -> Option<(u64, u64)> {
         let mut tally = locked(&self.tally);
         while tally.turn != turn {
-            if tally.broken {
+            if self.broken.load(Ordering::Relaxed) {
                 return None;
             }
             let waited = self.turn.wait(tally);
@@ -465,7 +521,7 @@ impl Copying<'_> {
         tally.bytes += bytes;
         let cent = (tally.bytes * 100).checked_div(self.size);
         let cent = cent.map(|cent| cent.min(100) as u8);
-        if self.size > self.reading.limits.memory && cent != tally.cent {
+        if self.size > self.reading.limits.first && cent != tally.cent {
             tally.cent = cent;
             (self.reading.tell)(Progress::Reading(cent));
         }
@@ -475,7 +531,9 @@ impl Copying<'_> {
     }
 
     fn break_off(&self) {
-        locked(&self.tally).broken = true;
+        let tally = locked(&self.tally);
+        self.broken.store(true, Ordering::Relaxed);
+        drop(tally);
         self.turn.notify_all();
     }
 }
@@ -488,5 +546,47 @@ impl Drop for Break<'_> {
         if thread::panicking() {
             self.0.break_off();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn once_a_thread_fails_no_other_takes_a_part() {
+        let name = format!("gsg-table-parts-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::write(&path, "1,2\n".repeat(100)).unwrap();
+        let limits = Limits {
+            part: 40,
+            ..super::super::LIMITS
+        };
+        let reading = Reading {
+            root: Path::new(""),
+            limits,
+            stop: &Stop::default(),
+            tell: &|_| {},
+            begun: &|_| {},
+        };
+        let file = File::open(&path).unwrap().take(400);
+        let _ = fs::remove_file(&path);
+        let copy = Copying {
+            reading: &reading,
+            format: &csv::look(b"1,2\n", true).unwrap(),
+            size: 400,
+            parts: Mutex::new(Parts {
+                file,
+                rest: Vec::new(),
+                next: 0,
+                ended: false,
+            }),
+            tally: Mutex::default(),
+            turn: Condvar::new(),
+            broken: AtomicBool::new(false),
+        };
+        assert!(matches!(copy.next(), Ok(Some((0, _)))));
+        copy.break_off();
+        assert_eq!(copy.next(), Ok(None));
     }
 }

@@ -72,6 +72,12 @@ pub(crate) fn watch(store: Option<PathBuf>, told: &Told, cx: &mut App) {
     meter.update(cx, |meter, _| meter.told = Some(told.clone()));
 }
 
+/// Runs `each` whenever the meter asks to be drawn again.
+pub(crate) fn notified(mut each: impl FnMut() + 'static, cx: &mut App) -> gpui_kit::Subscription {
+    let meter = get(cx).unwrap();
+    cx.observe(&meter, move |_, _| each())
+}
+
 /// How often it measures now, if it does.
 pub(crate) fn measuring(cx: &App) -> Option<Duration> {
     let meter = get(cx)?;

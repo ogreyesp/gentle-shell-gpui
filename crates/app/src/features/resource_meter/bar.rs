@@ -22,6 +22,8 @@ const ICON: f32 = 15.;
 const ICON_GAP: f32 = 5.;
 const BETWEEN: f32 = 12.;
 const BAR_GAP: f32 = 4.;
+/// The most the layout's rounding can change what is measured (px at 100 %).
+const ROUNDING: f32 = 2.;
 /// The detail's width, less in a narrower window (px at 100 %).
 const DETAIL_WIDTH: f32 = 400.;
 const DETAIL_MARGIN: f32 = 24.;
@@ -70,7 +72,15 @@ impl Room {
         };
         let bar = last.bar + window.viewport_size().width - last.window;
         let others = f32::from(last.others) / (f32::from(last.rem) / 16.);
-        fit(f32::from(bar) / scale(window), others, need)
+        let within = |slack: f32| fit(f32::from(bar) / scale(window) + slack, others, need);
+        // The layout rounds to whole pixels, not the same with the meter as
+        // without: what is drawn stays while it is right but for that.
+        let drawn = self.drawn();
+        if [-ROUNDING, ROUNDING].map(within).contains(&drawn) {
+            drawn
+        } else {
+            within(0.)
+        }
     }
 }
 
@@ -149,7 +159,13 @@ pub(crate) fn probe(
                     Part::Meter => room.meter.set(width),
                     Part::Actions => room.actions.set(width),
                     Part::Bar => {
-                        let meter = room.meter.get();
+                        // Without the meter its gap to the next button goes
+                        // too: counted as another button's, the meter would
+                        // fit only while it isn't there, for ever.
+                        let meter = match room.drawn() {
+                            Fit::Hidden => px(0.),
+                            _ => room.meter.get() + window.rem_size() * (BAR_GAP / 16.),
+                        };
                         room.laid_out.set(Some(LaidOut {
                             bar: width,
                             others: room.actions.get() - meter,
