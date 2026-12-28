@@ -317,6 +317,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A dialog over it all keeps the keyboard.
+        let dialog = window.has_active_dialog(cx);
+        let held = dialog.then(|| window.focused(cx)).flatten();
         let from = self.table_origin(view).cloned();
         let own = from.and_then(|from| self.origin_pane(&from, window, cx));
         let left = match own.and_then(|pane| Some((pane, self.pane_agent(pane, cx)?))) {
@@ -336,6 +339,9 @@ impl Workspace {
         if !left {
             let none = language::text(cx, "workspace.table.no_agent");
             window.push_notification(Notification::info(none), cx);
+        }
+        if let Some(held) = held {
+            window.focus(&held, cx);
         }
     }
 
