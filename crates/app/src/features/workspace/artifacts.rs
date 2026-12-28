@@ -468,7 +468,6 @@ impl Workspace {
                     pane.kind == PaneKind::Surface
                         && pane.surface.as_ref() == Some(&which.id)
                         && file == which.file
-                        && same_folder(&pane.cwd, &which.folder)
                 })
             };
             let mut spaces = self.spaces.iter().enumerate();
@@ -490,10 +489,16 @@ impl Workspace {
 
     /// Give `view` the live surface of its conversation, while a tab has it.
     pub(super) fn fill_surface(&self, view: &Entity<SurfacePane>, cx: &mut App) {
-        let agent = view.read(cx).file().cloned();
-        let agent = agent
-            .and_then(|file| self.conversation_pane(&file, cx))
-            .and_then(|pane| self.pane_agent(pane, cx));
+        let agent = {
+            let view = view.read(cx);
+            match view.elsewhere() {
+                Some((file, machine)) => self.conversation_pane_there(file, machine, cx),
+                None => view
+                    .file()
+                    .and_then(|file| self.conversation_pane(file, cx)),
+            }
+        };
+        let agent = agent.and_then(|pane| self.pane_agent(pane, cx));
         if let Some(agent) = agent {
             agent.update(cx, |agent, cx| agent.fill_surface_pane(view, cx));
         } else {

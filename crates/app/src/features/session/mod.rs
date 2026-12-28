@@ -510,6 +510,7 @@ impl SessionView {
         cx.on_release(|this, cx| {
             this.genui.close_windows(cx);
             this.genui.save_edits(cx);
+            this.close_library(cx);
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
@@ -520,6 +521,7 @@ impl SessionView {
         cx.on_app_quit(|this, cx| {
             this.genui.save_edits(cx);
             this.finish_library(cx);
+            crate::features::artifacts::store::desk::flush(cx);
             async {}
         })
         .detach();
@@ -633,6 +635,10 @@ impl SessionView {
             // Something went in the project's library or was taken out.
             cx.observe_global::<crate::features::artifacts::store::Changed>(|this, cx| {
                 this.library_changed(cx)
+            }),
+            // What it keeps was changed there.
+            cx.observe_global::<crate::features::artifacts::store::desk::Desk>(|this, cx| {
+                this.take_left(cx)
             }),
             // A language chosen later: the composer and the pickers keep
             // the prompt they were made with until they are given the new one,
@@ -1441,6 +1447,14 @@ impl SessionView {
         }
         let served = remote.map(|at| at.session.as_str());
         (self.conversation_file(), self.served().or(served))
+    }
+
+    /// The conversation shown as its surfaces' panes know it: its file and,
+    /// for another machine's, the key of the one that has it.
+    pub(crate) fn conversation_there(&self) -> (Option<PathBuf>, Option<&str>) {
+        let machine = self.remote.as_ref().map(|at| at.machine.as_str());
+        let machine = machine.filter(|key| *key != gentle_core::remote_machines::THIS_MACHINE);
+        (self.conversation_file(), machine)
     }
 
     /// The tab's conversation file, also while a start is on its way to it,

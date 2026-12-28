@@ -51,11 +51,36 @@ pub fn title(artifact: &Artifact, cx: &App) -> String {
     }
 }
 
-/// The conversation's file `session`, of the project `folder`, while it can
-/// be opened.
-pub fn conversation(session: Option<&Path>, folder: &Path) -> Option<PathBuf> {
-    let file = session.filter(|file| workspace::may_resume(file, folder))?;
-    Some(file.to_path_buf())
+/// What is known here of a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Conversation {
+    /// It can be opened.
+    Here,
+    /// It isn't there any more.
+    Gone,
+    /// It is in the machine of this name, which isn't asked.
+    Elsewhere(String),
+    /// Its file is out of this computer's sight.
+    Unseen,
+}
+
+/// What is known of the conversation of `artifact`.
+pub fn conversation(artifact: &Artifact) -> Conversation {
+    if let Some(machine) = &artifact.machine {
+        return Conversation::Elsewhere(machine.name.clone());
+    }
+    match artifact.session.as_deref() {
+        None => Conversation::Gone,
+        Some(file) if workspace::may_resume(file, &artifact.folder) => Conversation::Here,
+        Some(file) if is_deleted(file) => Conversation::Gone,
+        Some(_) => Conversation::Unseen,
+    }
+}
+
+/// Whether the conversation's file isn't there any more. One whose folder
+/// isn't either is out of this computer's sight (WSL, a container).
+pub fn is_deleted(file: &Path) -> bool {
+    !file.exists() && file.parent().is_some_and(Path::is_dir)
 }
 
 /// `secs` since 1970 as the day and the time here: "28 dic 2026, 0:12".

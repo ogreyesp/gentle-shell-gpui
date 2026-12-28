@@ -15,7 +15,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
-use super::store;
+use super::{Conversation, store};
 use crate::shared::{language, ui};
 
 pub(super) mod list;
@@ -60,8 +60,8 @@ pub trait Library: Send + Sync {
     /// Those of `folder`, the last updated first.
     fn list(&self, folder: &Path) -> Vec<Artifact>;
     fn remove(&self, which: &Key) -> io::Result<()>;
-    /// Whether the conversation of `artifact` can still be opened.
-    fn has_conversation(&self, artifact: &Artifact) -> bool;
+    /// What is known of the conversation of `artifact`.
+    fn conversation(&self, artifact: &Artifact) -> Conversation;
 }
 
 /// The one in the app's folder.
@@ -78,8 +78,8 @@ impl Library for OnDisk {
         store::remove(data.ok_or(io::ErrorKind::NotFound)?, which)
     }
 
-    fn has_conversation(&self, artifact: &Artifact) -> bool {
-        super::conversation(artifact.session.as_deref(), &artifact.folder).is_some()
+    fn conversation(&self, artifact: &Artifact) -> Conversation {
+        super::conversation(artifact)
     }
 }
 
@@ -88,8 +88,7 @@ pub(super) struct Listed {
     /// Without what it holds, which isn't drawn here.
     pub artifact: Artifact,
     pub preview: Option<list::Preview>,
-    /// Its conversation can be opened.
-    pub there: bool,
+    pub conversation: Conversation,
 }
 
 /// The search field, made in the window it is drawn in: it hears the keyboard
@@ -220,7 +219,7 @@ impl ArtifactsView {
                 let preview = preview(&artifact);
                 artifact.spec = serde_json::Value::Null;
                 Arc::new(Listed {
-                    there: library.has_conversation(&artifact),
+                    conversation: library.conversation(&artifact),
                     artifact,
                     preview,
                 })
@@ -258,9 +257,19 @@ impl ArtifactsView {
         let (which, view) = (listed.artifact.key(), cx.weak_entity());
         let name = super::title(&listed.artifact, cx);
         let title = language::text(cx, "artifacts.remove.title").replace("{name}", &name);
-        let note = language::text(cx, "artifacts.remove.note");
-        let last = (!listed.there).then(|| language::text(cx, "artifacts.remove.last"));
-        let note = last.unwrap_or(note);
+        let mut note = match &listed.conversation {
+            Conversation::Here | Conversation::Unseen => {
+                language::text(cx, "artifacts.remove.note")
+            }
+            Conversation::Gone => language::text(cx, "artifacts.remove.last"),
+            Conversation::Elsewhere(machine) => {
+                language::text(cx, "artifacts.remove.elsewhere").replace("{machine}", machine)
+            }
+        };
+        if listed.artifact.edits.is_some() {
+            let edits = language::text(cx, "artifacts.remove.edits");
+            note = format!("{note} {edits}");
+        }
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let (which, view) = (which.clone(), view.clone());
             alert
@@ -282,11 +291,15 @@ impl ArtifactsView {
         // The row that had the keyboard goes.
         window.focus(&self.focus, cx);
         let library = self.library.clone();
+        let name = store::record_name(&which.file, &which.id);
         cx.spawn_in(window, async move |_, cx| {
             let work = async move { library.remove(&which) };
             let removed = cx.background_executor().spawn(work).await;
             let _ = cx.update(|window, cx| match removed {
-                Ok(()) => store::changed(cx),
+                Ok(()) => {
+                    store::desk::forget(&name, cx);
+                    store::changed(cx);
+                }
                 Err(error) => {
                     let failed = language::text(cx, "artifacts.remove.failed");
                     let note = Notification::warning(format!("{failed}: {error}"));

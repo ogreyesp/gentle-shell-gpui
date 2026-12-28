@@ -344,7 +344,7 @@ impl Body {
 
     /// Whether its unsent edits outlive the app. A form's don't: its answers
     /// may be private, and its fields hold their own text.
-    fn keeps_edits(&self) -> bool {
+    pub(super) fn keeps_edits(&self) -> bool {
         self.live().is_none() && !matches!(self, Body::Form(_) | Body::Chart(_) | Body::Mermaid(_))
     }
 
@@ -384,6 +384,41 @@ impl Body {
             Body::State(s) => put(&mut s.edits, states::Machine::parse, entry),
             Body::Timeline(s) => put(&mut s.edits, timeline::Timeline::parse, entry),
             Body::Form(_) | Body::Chart(_) | Body::Mermaid(_) => kept.clone(),
+        }
+    }
+
+    /// Do here, over the edits there are, what turned `from` into `to`: how
+    /// much of it can't be, for what the agent did since.
+    fn redo(&mut self, from: &Value, to: &Value) -> usize {
+        fn go<S: Editable>(
+            edits: &mut Edits<S>,
+            parse: fn(&Value) -> Result<S, Vec<String>>,
+            (from, to): (&Value, &Value),
+        ) -> usize {
+            let (Ok(mut from), Ok(to)) = (parse(from), parse(to)) else {
+                return 1;
+            };
+            let mut lost = 0;
+            for step in S::steps(&from, &to) {
+                let refused = edits.edit(&S::onto(&step, &from, edits.working()));
+                let _ = from.apply(&step);
+                // One that is already here is refused as where it was made.
+                let again = from.clone().apply(&step);
+                lost += usize::from(refused.is_err() && refused != again);
+            }
+            lost
+        }
+        let both = (from, to);
+        match self {
+            Body::Table(s) => go(&mut s.edits, Table::parse, both),
+            Body::Checklist(s) => go(&mut s.edits, Checklist::parse, both),
+            Body::Kanban(s) => go(&mut s.edits, Board::parse, both),
+            Body::Review(s) => go(&mut s.edits, Review::parse, both),
+            Body::Sequence(s) => go(&mut s.edits, sequence::Sequence::parse, both),
+            Body::Erd(s) => go(&mut s.edits, erd::Erd::parse, both),
+            Body::State(s) => go(&mut s.edits, states::Machine::parse, both),
+            Body::Timeline(s) => go(&mut s.edits, timeline::Timeline::parse, both),
+            Body::Form(_) | Body::Chart(_) | Body::Mermaid(_) => 0,
         }
     }
 
@@ -484,7 +519,7 @@ impl Body {
     }
 
     /// The spec as the user sees it (unsent edits included), as JSON.
-    fn spec(&self) -> Value {
+    pub(super) fn spec(&self) -> Value {
         match self {
             Body::Table(s) => s.edits.working().to_value(),
             Body::Form(s) => s.edits.working().to_value(),
@@ -933,6 +968,16 @@ impl PanelView {
         };
         cx.notify();
         body.restore(kept, &versions(items, &self.id), under)
+    }
+
+    /// See [`Body::redo`].
+    pub(super) fn redo_steps(&mut self, from: &Value, to: &Value, cx: &mut Context<Self>) -> usize {
+        self.refused = None;
+        if matches!(self.send, SendState::Failed(_) | SendState::Sent) {
+            self.send = SendState::Idle;
+        }
+        cx.notify();
+        self.body.as_mut().map_or(0, |body| body.redo(from, to))
     }
 
     /// Another conversation takes this one's place: the edits kept for this

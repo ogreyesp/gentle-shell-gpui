@@ -5,6 +5,8 @@
 //! called leaves the folder. A record is written whole; one that can't be
 //! read, or is from a newer app, is left as it is. Who changes one holds
 //! `<data>/artifacts/lock` meanwhile: two copies of the app lose nothing.
+//! There is one record for each surface of a conversation, whatever folder it
+//! goes on in: it moves to the one it is saved or followed from.
 //!
 //! These block: they are for a thread that isn't the interface's.
 //! [`Kept`] is what the library has of one conversation, and [`bring_pins`]
@@ -12,12 +14,12 @@
 
 use std::collections::HashSet;
 use std::fs::{File, TryLockError};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gentle_core::artifacts::{Artifact, Key, MAX_BYTES, SCHEMA};
+use gentle_core::artifacts::{Artifact, Key, MAX_BYTES, Machine, SCHEMA};
 use gentle_core::genui::Snapshot;
 use gpui_kit::{App, Global};
 use serde_json::Value;
@@ -25,12 +27,13 @@ use sha2::{Digest as _, Sha256};
 
 use crate::features::{genui, workspaces};
 
+pub mod desk;
 mod kept;
 mod pins;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use kept::{Done, Kept, Outcome};
+pub use kept::{Done, Kept, Outcome, write_out};
 pub use pins::adopt;
 #[cfg(test)]
 use pins::bring as bring_pins;
@@ -61,8 +64,8 @@ pub struct Changed(pub u64);
 
 impl Global for Changed {}
 
-/// This app changed the library: whoever calls [`save`], [`remove`] or
-/// [`keep_edits`] says so.
+/// This app changed the library: whoever calls [`save`] or [`remove`] says
+/// so.
 pub fn changed(cx: &mut App) {
     cx.default_global::<Changed>().0 += 1;
 }
@@ -103,7 +106,7 @@ fn is_digits(name: &str) -> bool {
 
 /// The name of the record of `id` of the conversation saved in a file called
 /// `file`.
-fn record_name(file: &str, id: &str) -> String {
+pub fn record_name(file: &str, id: &str) -> String {
     digits([file, id])
 }
 
@@ -143,20 +146,25 @@ fn read(path: &Path) -> Found {
     }
 }
 
-/// Where the record of `key` is, or goes, and what is there.
-fn find(data: &Path, key: &Key) -> (PathBuf, Found) {
-    let name = format!("{}.json", record_name(&key.file, &key.id));
-    let mut paths = shelves(data, &key.folder)
-        .into_iter()
-        .map(|shelf| shelf.join(&name));
-    let first = paths.next().expect("a folder has a name");
-    for path in std::iter::once(first.clone()).chain(paths) {
+/// Where the records called `name` are, in any project, the last updated
+/// first. There is one, but for a move that was cut short halfway. One that
+/// can't be read is an error: nothing is written beside it.
+fn copies(data: &Path, name: &str) -> io::Result<Vec<(PathBuf, Artifact)>> {
+    let mut found = Vec::new();
+    for shelf in names_in(&root(data), "") {
+        let path = root(data).join(shelf).join(format!("{name}.json"));
         match read(&path) {
+            Found::Record(artifact) => found.push((path, *artifact)),
+            Found::Shut => return Err(shut()),
             Found::Nothing => {}
-            found => return (path, found),
         }
     }
-    (first, Found::Nothing)
+    found.sort_by_key(|(_, artifact)| std::cmp::Reverse(artifact.updated));
+    Ok(found)
+}
+
+fn name_of(key: &Key) -> String {
+    record_name(&key.file, &key.id)
 }
 
 fn shut() -> io::Error {
@@ -188,10 +196,12 @@ fn turn(data: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
-/// Write `artifact` in `path`, whole or not at all.
+/// Write `artifact` in `path`, whole or not at all. The user's changes don't
+/// count for the most one takes: they are the last thing to refuse.
 fn write(path: &Path, artifact: &Artifact) -> Result<(), Refusal> {
     let text = serde_json::to_string(artifact).map_err(io::Error::from)?;
-    let size = text.len() as u64;
+    let edits = artifact.edits.as_ref().map_or(0, |it| it.to_string().len());
+    let size = (text.len() - edits) as u64;
     if size > MAX_BYTES {
         return Err(Refusal::TooBig { size });
     }
@@ -206,7 +216,12 @@ fn write_text(path: &Path, text: &str) -> io::Result<()> {
     }
     let nth = LAST.fetch_add(1, Ordering::Relaxed);
     let half = path.with_extension(format!("{}-{nth}.tmp", std::process::id()));
-    let written = std::fs::write(&half, text).and_then(|()| std::fs::rename(&half, path));
+    // On the disk before it has its name: a power cut can't leave it empty.
+    let written = File::create(&half).and_then(|mut file| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    });
+    let written = written.and_then(|()| std::fs::rename(&half, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&half);
     }
@@ -243,61 +258,121 @@ pub fn list(data: &Path, folder: &Path) -> Vec<Artifact> {
 }
 
 pub fn get(data: &Path, key: &Key) -> Option<Artifact> {
-    match find(data, key).1 {
-        Found::Record(artifact) => Some(*artifact),
-        Found::Nothing | Found::Shut => None,
-    }
+    let mut copies = copies(data, &name_of(key)).ok()?.into_iter();
+    copies.next().map(|(_, artifact)| artifact)
 }
 
-/// Keep `artifact`, in the place of the one there was, whose `created`,
-/// folder and, with none in `artifact`, edits it has.
+/// How saving one went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Put {
+    /// It is there now, new or as it is now.
+    Written,
+    /// It was there, in that folder.
+    There,
+}
+
+/// Keep `artifact`, in the place of the one there was, whose `created` and,
+/// with none in `artifact`, edits it has.
 pub fn save(data: &Path, artifact: &Artifact) -> Result<(), Refusal> {
     let _turn = turn(data)?;
-    put(data, artifact, true).map(|_| ())
+    let there = copies(data, &name_of(&artifact.key()))?;
+    place(data, artifact, there)
 }
 
-/// Keep `artifact` unless there is one: whether it was.
+/// Keep `artifact` unless there is one in any folder: whether it was.
 fn add(data: &Path, artifact: &Artifact) -> Result<bool, Refusal> {
     let _turn = turn(data)?;
-    put(data, artifact, false)
+    let there = copies(data, &name_of(&artifact.key()))?;
+    if !there.is_empty() {
+        return Ok(false);
+    }
+    place(data, artifact, there).map(|()| true)
 }
 
-fn put(data: &Path, artifact: &Artifact, over: bool) -> Result<bool, Refusal> {
+/// Keep `artifact` unless there is one in its folder.
+fn save_here(data: &Path, artifact: &Artifact) -> Result<Put, Refusal> {
+    let _turn = turn(data)?;
+    let there = copies(data, &name_of(&artifact.key()))?;
+    match there.first() {
+        Some((path, _)) if is_on(path, &shelves(data, &artifact.folder)) => Ok(Put::There),
+        _ => place(data, artifact, there).map(|()| Put::Written),
+    }
+}
+
+fn is_on(path: &Path, shelves: &[PathBuf]) -> bool {
+    path.parent()
+        .is_some_and(|own| shelves.iter().any(|shelf| shelf == own))
+}
+
+/// Write `artifact` in its folder in the place of `there`, its [`copies`].
+/// Those in others go once it is written: it is never in none.
+fn place(data: &Path, artifact: &Artifact, there: Vec<(PathBuf, Artifact)>) -> Result<(), Refusal> {
     let mut new = artifact.clone();
     new.schema = SCHEMA;
-    let (path, there) = find(data, &artifact.key());
-    match there {
-        Found::Shut => return Err(shut().into()),
-        Found::Record(_) if !over => return Ok(false),
-        Found::Record(was) => {
-            new.created = was.created;
-            new.folder = was.folder;
-            new.edits = new.edits.or(was.edits);
+    let shelves = shelves(data, &artifact.folder);
+    let own = there.iter().find(|(path, _)| is_on(path, &shelves));
+    let path = match own {
+        Some((path, was)) => {
+            new.folder = was.folder.clone();
+            path.clone()
         }
-        Found::Nothing => new.folder = workspaces::root_key(new.folder),
+        None => {
+            new.folder = workspaces::root_key(new.folder);
+            let name = name_of(&artifact.key());
+            shelves[0].join(format!("{name}.json"))
+        }
+    };
+    if let Some((_, was)) = there.first() {
+        new.created = was.created;
+        new.edits = new.edits.or_else(|| was.edits.clone());
     }
     write(&path, &new)?;
-    Ok(true)
+    Ok(leave_only(&path, &there)?)
+}
+
+/// The one in `path` is written: the other copies go.
+fn leave_only(path: &Path, there: &[(PathBuf, Artifact)]) -> io::Result<()> {
+    for (other, _) in there.iter().filter(|(other, _)| other != path) {
+        std::fs::remove_file(other)?;
+    }
+    Ok(())
 }
 
 /// Take `key` out; one that isn't there is out.
 pub fn remove(data: &Path, key: &Key) -> io::Result<()> {
     let _turn = turn(data)?;
-    match find(data, key) {
-        (_, Found::Nothing) => Ok(()),
-        (_, Found::Shut) => Err(shut()),
-        (path, Found::Record(_)) => std::fs::remove_file(path),
+    for (path, _) in copies(data, &name_of(key))? {
+        std::fs::remove_file(path)?;
     }
+    Ok(())
 }
 
-/// Keep `edits` as the user's ones of `key` (none: they are gone).
-pub fn keep_edits(data: &Path, key: &Key, edits: Option<Value>) -> io::Result<()> {
+/// Keep `edits` as the user's ones of the record called `name` (none: they
+/// are gone).
+pub fn keep_edits(data: &Path, name: &str, edits: Option<Value>) -> io::Result<()> {
+    change_edits(data, name, |_| Some(edits))
+}
+
+/// Take away those of the record called `name` if they are `mark`'s.
+fn settle_edits(data: &Path, name: &str, mark: &desk::Mark) -> io::Result<()> {
+    change_edits(data, name, |edits| {
+        let its = edits.as_ref().and_then(desk::Mark::of);
+        its.is_some_and(|its| its.is_in(mark)).then_some(None)
+    })
+}
+
+/// `change` says what the user's changes of a record are from now on, or that
+/// they stay.
+fn change_edits(
+    data: &Path,
+    name: &str,
+    change: impl FnOnce(&Option<Value>) -> Option<Option<Value>>,
+) -> io::Result<()> {
     let _turn = turn(data)?;
-    let (path, there) = find(data, key);
-    let mut artifact = match there {
-        Found::Nothing => return Err(io::ErrorKind::NotFound.into()),
-        Found::Shut => return Err(shut()),
-        Found::Record(artifact) => artifact,
+    let there = copies(data, name)?;
+    let (path, mut artifact) = there.first().cloned().ok_or(io::ErrorKind::NotFound)?;
+    let Some(edits) = change(&artifact.edits) else {
+        return Ok(());
     };
     if artifact.edits == edits {
         return Ok(());
@@ -306,7 +381,8 @@ pub fn keep_edits(data: &Path, key: &Key, edits: Option<Value>) -> io::Result<()
     write(&path, &artifact).map_err(|refusal| match refusal {
         Refusal::Io(error) => error,
         Refusal::TooBig { .. } => io::ErrorKind::FileTooLarge.into(),
-    })
+    })?;
+    leave_only(&path, &there)
 }
 
 /// The names of every record there is, of any project.
@@ -315,18 +391,6 @@ fn names(data: &Path) -> HashSet<String> {
     shelves
         .flat_map(|shelf| names_in(&root(data).join(shelf), ".json"))
         .collect()
-}
-
-/// Where the record called `name` is, whatever its project: a conversation
-/// can go on in another folder.
-fn locate(data: &Path, name: &str) -> Option<(PathBuf, Artifact)> {
-    names_in(&root(data), "").into_iter().find_map(|shelf| {
-        let path = root(data).join(shelf).join(format!("{name}.json"));
-        match read(&path) {
-            Found::Record(artifact) => Some((path, *artifact)),
-            Found::Nothing | Found::Shut => None,
-        }
-    })
 }
 
 /// What became of a record with its conversation.
@@ -341,9 +405,14 @@ pub enum Followed {
 
 /// Its conversation, as it is now.
 #[derive(Clone)]
-struct Origin {
-    session: PathBuf,
-    title: String,
+pub struct Origin {
+    /// Its file.
+    pub session: PathBuf,
+    /// The one that has it, when it isn't this one.
+    pub machine: Option<Machine>,
+    /// Its project's.
+    pub folder: PathBuf,
+    pub title: String,
 }
 
 /// The record called `name` has what `seen` says from now on, when it is
@@ -356,22 +425,27 @@ fn follow(
     when: u64,
 ) -> Result<Followed, Refusal> {
     let _turn = turn(data)?;
-    let Some((path, mut artifact)) = locate(data, name) else {
+    let there = copies(data, name)?;
+    let Some((path, artifact)) = there.first() else {
         return Ok(Followed::Gone);
     };
-    if shows(&artifact, seen) {
+    let here = is_on(path, &shelves(data, &from.folder));
+    if shows(artifact, seen) && here {
         return Ok(Followed::Same);
     }
+    let mut artifact = artifact.clone();
+    artifact.folder = from.folder.clone();
     artifact.version = seen.version;
     artifact.kind = seen.kind.clone();
     artifact.title = seen.title.clone();
     artifact.spec = seen.spec.clone();
     artifact.session = Some(from.session.clone());
+    artifact.machine = from.machine.clone();
     if !from.title.is_empty() {
         artifact.conversation = from.title.clone();
     }
     artifact.updated = when;
-    write(&path, &artifact)?;
+    place(data, &artifact, there)?;
     Ok(Followed::Written)
 }
 
@@ -383,20 +457,38 @@ fn shows(artifact: &Artifact, seen: &Snapshot) -> bool {
         && artifact.spec == seen.spec
 }
 
-/// The conversation of the record called `name` is in `session` now, unless
-/// the file it says is still there (one can be spelled in two ways).
-fn moved_to(data: &Path, name: &str, session: &Path) -> io::Result<()> {
-    let _turn = turn(data)?;
-    let Some((path, mut artifact)) = locate(data, name) else {
-        return Ok(());
+/// The conversation of the record called `name` is where `from` says now,
+/// unless the file the record says is still there (one can be spelled in two
+/// ways); and so is its project, if the one it says was renamed or is gone.
+/// The record as it is now.
+fn moved_to(data: &Path, name: &str, from: &Origin) -> Result<Option<Artifact>, Refusal> {
+    let is_due = |artifact: &Artifact| {
+        let there = |file: &PathBuf| *file == from.session || file.exists();
+        let file = match &from.machine {
+            Some(_) => artifact.machine != from.machine,
+            None => !artifact.session.as_ref().is_some_and(there) && from.session.exists(),
+        };
+        (file, !artifact.folder.is_dir() && from.folder.is_dir())
     };
-    let there = |file: &PathBuf| file == session || file.exists();
-    if artifact.session.as_ref().is_some_and(there) || !session.exists() {
-        return Ok(());
+    // Only looking doesn't take anybody's turn.
+    let first = |there: &[(PathBuf, Artifact)]| there.first().map(|(_, it)| it.clone());
+    let now = first(&copies(data, name)?);
+    if now.as_ref().is_none_or(|it| is_due(it) == (false, false)) {
+        return Ok(now);
     }
-    artifact.session = Some(session.to_path_buf());
-    match write(&path, &artifact) {
-        Err(Refusal::Io(error)) => Err(error),
-        _ => Ok(()),
+    let _turn = turn(data)?;
+    let there = copies(data, name)?;
+    let Some(mut artifact) = first(&there) else {
+        return Ok(None);
+    };
+    let (file, project) = is_due(&artifact);
+    if file {
+        artifact.session = Some(from.session.clone());
+        artifact.machine = from.machine.clone();
     }
+    if project {
+        artifact.folder = from.folder.clone();
+    }
+    place(data, &artifact, there)?;
+    Ok(Some(artifact))
 }

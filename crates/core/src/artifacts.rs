@@ -63,12 +63,22 @@ pub struct Artifact {
     /// Its conversation's file, while it had one here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<PathBuf>,
+    /// The machine that has that file, when it isn't this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Machine>,
     /// The conversation's title, for when it isn't there any more.
     #[serde(default)]
     pub conversation: String,
     /// Seconds since 1970.
     pub created: u64,
     pub updated: u64,
+}
+
+/// Another machine, by its key, and what the user called it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub key: String,
+    pub name: String,
 }
 
 /// Which one it is: a conversation keeps its file's name when it moves.
@@ -129,6 +139,7 @@ mod tests {
             edits: None,
             folder: "/w".into(),
             session: session.map(Into::into),
+            machine: None,
             conversation: String::new(),
             created: 0,
             updated: 0,

@@ -626,7 +626,7 @@ What a folder's library keeps (`features/artifacts/view/render.rs`; `PaneKind::A
 - By its own width at 100 %: the conversation goes under the title below 860 px, the kind too below 680 px, where the header and the filters wrap; below 300 px the filters are a menu and there are no looks.
 - Keyboard: Down goes from the search to the rows; the arrows, Home and End through them; Enter opens and Delete asks to take one out.
 
-One open without its conversation (`genui/saved.rs`) is the surface as always, under a 24 px line in `text_xs muted`: `Library` in `info`, the day of its version, that its live data isn't kept, that its conversation isn't there, and whose it is, cut at the end with the whole of it in a tooltip; at its right, Go to the conversation (`secondary().xsmall()`), its icon under 420 px, and not there when there is nowhere to go.
+One open without its conversation (`genui/saved.rs`) is the surface as always, under a 24 px line in `text_xs muted`: `Library` in `info`, the day of its version, that its live data isn't kept, that its conversation isn't there or in which machine it is, and whose it is, cut at the end with the whole of it in a tooltip; at its right, Go to the conversation (`secondary().xsmall()`), its icon under 420 px, and not there when there is nowhere to go.
 
 ### Table viewer
 

@@ -233,7 +233,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
         let which = artifact.key();
+        let day = artifacts::written_on(artifact.updated, cx);
+        let title = format!("{} · {day}", artifacts::title(artifact, cx));
         let known = self.libraries.tables.get(&which).cloned();
+        let known = known.or_else(|| self.kept_table_open(artifact, &title, cx));
         if let Some(path) = known.filter(|path| path.is_file()) {
             let mut windows = self.tables.windows.iter();
             let apart = windows.find(|it| same_file(&it.path, &path));
@@ -244,7 +247,9 @@ impl Workspace {
                 return None;
             }
             if self.show_table(&path, window, cx) {
-                return self.table_pane(&path);
+                let pane = self.table_pane(&path);
+                self.libraries.tables.insert(which, path);
+                return pane;
             }
         }
         let text = artifact.spec.as_str();
@@ -253,8 +258,6 @@ impl Workspace {
             window.push_notification(Notification::warning(failed), cx);
             return None;
         };
-        let day = artifacts::written_on(artifact.updated, cx);
-        let title = format!("{} · {day}", artifacts::title(artifact, cx));
         let from = Origin {
             session: WeakEntity::new_invalid(),
             file: artifact.session.clone(),
@@ -278,6 +281,39 @@ impl Workspace {
         }
         self.put_beside(pane, list, window, cx);
         Some(pane)
+    }
+
+    /// The file of the viewer that has the table `artifact`, called `title`,
+    /// open since before the app started: nothing says which of the library it
+    /// is but its conversation, its name and its rows.
+    fn kept_table_open(&self, artifact: &Artifact, title: &str, cx: &App) -> Option<PathBuf> {
+        let file = artifact.session.as_ref();
+        let of_it = |own: Option<&PathBuf>| match (own, file) {
+            (Some(own), Some(file)) => same_file(own, file),
+            (own, file) => own == file,
+        };
+        let built = self.panes.values().filter_map(|pane| {
+            let view = pane.table_view()?;
+            let own = self.table_origin(&view)?.file.as_ref();
+            let its = of_it(own) && view.read(cx).title() == title;
+            pane.path.clone().filter(|_| its)
+        });
+        let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        let saved = tabs.filter_map(|tab| tab.state.unbuilt());
+        let saved = saved.flat_map(|tab| {
+            let panes = tab.layout.leaves().into_iter();
+            let panes = panes.filter(|pane| {
+                let its = pane.kind == PaneKind::Table && of_it(pane.session.as_ref());
+                its && pane.title.as_deref() == Some(title)
+            });
+            panes.filter_map(|pane| pane.path.clone())
+        });
+        let rows = Plain::from_csv(artifact.spec.as_str()?)?;
+        let has_them = |path: &PathBuf| {
+            let text = std::fs::read_to_string(path).ok();
+            text.and_then(|text| Plain::from_csv(&text)).as_ref() == Some(&rows)
+        };
+        built.chain(saved).find(has_them)
     }
 
     /// Open `rows`, of the library's surface `view`, beside the pane `beside`.

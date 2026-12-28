@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use gentle_core::artifacts::{Artifact, MAX_BYTES, SCHEMA};
+use gentle_core::artifacts::{Artifact, Key, MAX_BYTES, SCHEMA};
 use serde_json::{Value, json};
 
-use super::{Refusal, bring_pins, get, keep_edits, list, remove, save};
+use super::{Refusal, bring_pins, get, list, record_name, remove, save};
 use crate::TestDir;
 
 /// `id` of the conversation `file`, in the project `/w`.
@@ -18,10 +18,15 @@ fn artifact(file: &str, id: &str, updated: u64) -> Artifact {
         edits: None,
         folder: "/w".into(),
         session: Some(Path::new("/s").join(file)),
+        machine: None,
         conversation: "Plan it".into(),
         created: updated,
         updated,
     }
+}
+
+fn keep_edits(data: &Path, which: &Key, edits: Option<Value>) -> std::io::Result<()> {
+    super::keep_edits(data, &record_name(&which.file, &which.id), edits)
 }
 
 fn ids(data: &Path) -> Vec<String> {
@@ -59,7 +64,7 @@ fn each_is_found_by_its_conversation_and_its_id() {
         artifact("a.jsonl", "plan", 10),
         artifact("b.jsonl", "plan", 30),
     );
-    let mut other = artifact("a.jsonl", "plan", 20);
+    let mut other = artifact("c.jsonl", "plan", 20);
     other.folder = "/elsewhere".into();
     for one in [&a, &b, &other] {
         save(data, one).unwrap();
@@ -175,6 +180,20 @@ fn one_that_is_too_big_changes_nothing() {
     }
     assert_eq!(list(&dir.0, Path::new("/w")), [one]);
     assert_eq!(records(&dir.0).len(), 1, "nothing half written");
+}
+
+/// The user's changes hold the whole of it twice: they are never what makes
+/// a record too big, nor what keeps it from following the agent.
+#[test]
+fn the_users_edits_always_fit() {
+    let dir = TestDir::new();
+    let mut one = artifact("a.jsonl", "plan", 1);
+    one.spec = Value::String("x".repeat(MAX_BYTES as usize / 2));
+    save(&dir.0, &one).unwrap();
+    let edits = Some(json!({"base": one.spec, "working": one.spec, "from": one.spec}));
+    keep_edits(&dir.0, &one.key(), edits.clone()).unwrap();
+    save(&dir.0, &one).unwrap();
+    assert_eq!(get(&dir.0, &one.key()).unwrap().edits, edits);
 }
 
 /// The folder is the same one through a link to it, and after it is gone.
@@ -302,6 +321,114 @@ fn the_pins_there_were_go_in_once() {
         remove(&dir.0, &one.key()).unwrap();
     }
     assert_eq!((bring_pins(&dir.0), ids(&dir.0).len()), (0, 0), "only once");
+}
+
+/// One whose record can't be read doesn't keep the rest from going in, nor
+/// from being done: what is taken out later doesn't come back at each start.
+#[test]
+fn a_broken_record_among_the_pins_is_passed_over() {
+    let dir = TestDir::new();
+    let a = dir.0.join("a.jsonl");
+    let ids = ["plan", "map", "two", "last"];
+    conversation(&a, "/w", &ids.map(|id| checklist(id, 1)));
+    save(&dir.0, &artifact("a.jsonl", "plan", 1)).unwrap();
+    let broken = records(&dir.0).pop().expect("its record");
+    std::fs::write(&broken, "{").unwrap();
+    let pins = json!({"sessions": {a.to_str().unwrap(): ids}});
+    std::fs::write(dir.0.join("genui-pins.json"), pins.to_string()).unwrap();
+    assert_eq!(bring_pins(&dir.0), 3);
+    for one in list(&dir.0, Path::new("/w")) {
+        remove(&dir.0, &one.key()).unwrap();
+    }
+    for _ in 0..3 {
+        assert_eq!((bring_pins(&dir.0), records(&dir.0).len()), (0, 1));
+    }
+    assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{");
+}
+
+/// One that can't be written now waits for its conversation.
+#[cfg(unix)]
+#[test]
+fn a_pin_that_cannot_be_written_waits() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TestDir::new();
+    let a = dir.0.join("a.jsonl");
+    conversation(&a, "/w", &[checklist("plan", 1)]);
+    let mut other = artifact("b.jsonl", "plan", 1);
+    save(&dir.0, &other).unwrap();
+    other.id = "x".into();
+    let shelf = records(&dir.0).pop().unwrap();
+    let shelf = shelf.parent().unwrap();
+    let allow =
+        |mode| std::fs::set_permissions(shelf, std::fs::Permissions::from_mode(mode)).unwrap();
+    let pins = json!({"sessions": {a.to_str().unwrap(): ["plan"]}});
+    std::fs::write(dir.0.join("genui-pins.json"), pins.to_string()).unwrap();
+    allow(0o500);
+    let writable = save(&dir.0, &other).is_ok();
+    assert_eq!(bring_pins(&dir.0), usize::from(writable));
+    allow(0o700);
+    if !writable {
+        assert_eq!(super::pins::waiting(&dir.0, "a.jsonl"), ["plan"]);
+        assert_eq!(bring_pins(&dir.0), 0, "done");
+    }
+}
+
+/// The conversation goes on in another folder: its record goes along, with
+/// what it had, and is one all the time.
+#[test]
+fn it_goes_to_the_folder_it_is_saved_in() {
+    let dir = TestDir::new();
+    let data = &dir.0;
+    let mut one = artifact("a.jsonl", "plan", 10);
+    one.edits = Some(json!({"base": 1}));
+    save(data, &one).unwrap();
+    let there = |folder: &str| list(data, Path::new(folder));
+    let mut other = artifact("a.jsonl", "plan", 20);
+    other.folder = "/elsewhere".into();
+    save(data, &other).unwrap();
+    let kept = there("/elsewhere");
+    assert_eq!(
+        (there("/w").len(), kept.len(), records(data).len()),
+        (0, 1, 1)
+    );
+    assert_eq!((kept[0].created, &kept[0].edits), (10, &one.edits));
+    // Known by its old folder too: a pane open since before.
+    assert_eq!(get(data, &one.key()).as_ref(), Some(&kept[0]));
+    // Halfway there was a copy in each: the last one is it.
+    let old = data.join("artifacts/0123456789abcdef");
+    std::fs::create_dir(&old).unwrap();
+    let path = records(data).pop().unwrap();
+    std::fs::copy(&path, old.join(path.file_name().unwrap())).unwrap();
+    other.updated = 30;
+    save(data, &other).unwrap();
+    assert_eq!(
+        (records(data).len(), there("/elsewhere")[0].updated),
+        (1, 30)
+    );
+    remove(data, &one.key()).unwrap();
+    assert_eq!(records(data).len(), 0);
+}
+
+/// A move that was cut short leaves a copy in the old folder: what is crossed
+/// out of one doesn't come back from the other.
+#[test]
+fn what_is_crossed_out_does_not_come_back_from_a_copy() {
+    let dir = TestDir::new();
+    let data = &dir.0;
+    let mut one = artifact("a.jsonl", "plan", 10);
+    one.edits = Some(json!({"base": 1}));
+    save(data, &one).unwrap();
+    let path = records(data).pop().unwrap();
+    for copy in ["0000000000000000", "ffffffffffffffff"] {
+        let old = data.join("artifacts").join(copy);
+        std::fs::create_dir(&old).unwrap();
+        std::fs::copy(&path, old.join(path.file_name().unwrap())).unwrap();
+    }
+    keep_edits(data, &one.key(), None).unwrap();
+    assert_eq!(records(data).len(), 1);
+    one.edits = None;
+    save(data, &one).unwrap();
+    assert_eq!(get(data, &one.key()).unwrap().edits, None);
 }
 
 /// One saved meanwhile isn't written over, and a list that can't be read now

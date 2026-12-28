@@ -2,13 +2,14 @@
 //! session file and surface (`store.rs`) for when the app opens again. They
 //! come back as edits still to be sent: nothing here sends them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gentle_core::transcript::Item;
 use gpui_kit::{App, Entity};
 use serde_json::{Map, Value};
 
+use super::lent::Took;
 use super::{GenUi, PanelView, Surface, store};
 
 /// What is kept for one conversation, and what the file lacks of it.
@@ -28,6 +29,12 @@ pub(super) struct Unsent {
     unwritten: bool,
     /// A write is on its way.
     scheduled: bool,
+    /// What was taken from the project's library (`lent.rs`), by surface.
+    pub took: HashMap<String, Took>,
+    /// The diagrams changed since, with their records'.
+    pub drawn: HashMap<String, String>,
+    /// What was left there up to here was looked at.
+    pub seen: u64,
 }
 
 impl Unsent {
@@ -37,10 +44,12 @@ impl Unsent {
         self.owed.insert(id.to_string());
     }
 
-    /// The agent closed `id`.
-    pub fn forget(&mut self, id: &str) {
+    /// The agent closed `id`; what was kept of it.
+    pub fn forget(&mut self, id: &str) -> Option<Value> {
         self.edited.remove(id);
-        self.unwritten |= self.kept.remove(id).is_some();
+        let kept = self.kept.remove(id);
+        self.unwritten |= kept.is_some();
+        kept
     }
 }
 
@@ -48,6 +57,14 @@ impl GenUi {
     /// The user edited, undid or discarded in the surface `id`, or the
     /// agent answered what was sent.
     pub fn edited(&mut self, id: String) {
+        if let Some(Surface::Diagram(_)) = self.surfaces.get(&id)
+            && self.kept.follows(&id)
+        {
+            let name = self.kept.name_of(&id);
+            self.unsent
+                .drawn
+                .extend(name.map(|name| (id.clone(), name)));
+        }
         self.unsent.edited.insert(id);
     }
 
@@ -59,7 +76,8 @@ impl GenUi {
             };
             let now = match surface {
                 Surface::Panel(view) => view.read(cx).kept(),
-                _ => None,
+                // A diagram's aren't kept here (`lent.rs`).
+                _ => continue,
             };
             if self.unsent.kept.get(&id) != now.as_ref() {
                 match now {
@@ -90,6 +108,7 @@ impl GenUi {
             for view in self.edit_panels() {
                 view.update(cx, |view, cx| view.drop_edits(cx));
             }
+            self.drop_diagrams(cx);
             self.unsent = Unsent {
                 scheduled: self.unsent.scheduled,
                 ..Unsent::default()
@@ -164,18 +183,27 @@ impl GenUi {
     }
 
     /// Write the edits that changed since the last write that went well.
-    pub fn save_edits(&mut self, cx: &App) {
+    pub fn save_edits(&mut self, cx: &mut App) {
         self.unsent.scheduled = false;
         self.note_edits(cx);
+        self.leave_diagrams(cx);
         let (Some(dir), Some(session)) = (store::dir(cx), &self.unsent.session) else {
             return;
         };
-        if !self.unsent.unwritten {
+        if self.unsent.unwritten {
+            match store::set_edits(&dir, session, &self.unsent.kept) {
+                Ok(()) => self.unsent.unwritten = false,
+                Err(error) => {
+                    return eprintln!("gentle-shell-gpui: could not save unsent edits: {error}");
+                }
+            }
+        }
+        if !self.has_taken() {
             return;
         }
-        match store::set_edits(&dir, session, &self.unsent.kept) {
-            Ok(()) => self.unsent.unwritten = false,
-            Err(error) => eprintln!("gentle-shell-gpui: could not save unsent edits: {error}"),
+        match store::sync_edits(&dir) {
+            Ok(()) => self.settle_taken(cx),
+            Err(error) => eprintln!("gentle-shell-gpui: could not keep unsent edits: {error}"),
         }
     }
 }

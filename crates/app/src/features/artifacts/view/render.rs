@@ -88,7 +88,7 @@ fn row_menu(
                 ArtifactsEvent::Open(which.clone(), Some(Where::Window)),
                 cx,
             ));
-        let menu = match listed.there {
+        let menu = match listed.conversation == Conversation::Here {
             true => menu.item(asks(
                 "artifacts.menu.conversation",
                 IconName::MessageSquare,

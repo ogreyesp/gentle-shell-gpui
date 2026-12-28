@@ -325,7 +325,7 @@ impl SessionView {
         self.genui.keep_edits_for(session.as_deref(), items, cx);
         self.place_library(session.as_deref());
         self.genui.leave_others(cx);
-        let (file, _) = self.conversation_here();
+        let (file, _) = self.conversation_there();
         self.genui.name_panes(file.as_deref(), cx);
         let dirty = self.transcript.take_dirty();
         self.sync_last_said(dirty);
