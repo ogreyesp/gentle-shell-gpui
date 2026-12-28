@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(start(), (true, true));
         std::fs::remove_dir(&list).unwrap();
         // One it couldn't read was put aside: it may be mended by hand.
-        let named = |path: &Path| path.display().to_string();
+        let named = |path: &Path| serde_json::json!([path]).to_string();
         std::fs::write(&list, named(&two)).unwrap();
         std::fs::write(dir.0.join("workspaces.json.unreadable"), named(&one)).unwrap();
         assert_eq!(start(), (true, true));
@@ -320,5 +320,27 @@ mod tests {
         assert_eq!(start(), (true, true));
         aged(&one);
         assert_eq!(start(), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_list_cut_short_takes_nothing_away(cx: &mut gpui_kit::TestAppContext) {
+        let dir = crate::TestDir::new();
+        let file = write(&folder(&dir.0), &table("1")).unwrap();
+        let handle = std::fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(SystemTime::now() - HOUR * 30).unwrap();
+        cx.update(|cx| cx.set_global(DataDir(dir.0.clone())));
+        let start = |list: Option<&str>| {
+            if let Some(list) = list {
+                std::fs::write(dir.0.join("workspaces.json"), list).unwrap();
+            }
+            cx.update(super::super::init);
+            cx.run_until_parked();
+            file.exists()
+        };
+        assert!(start(None), "there is no list");
+        for list in ["", r#"{"version":1,"workspaces":[{"name":"a","ta"#] {
+            assert!(start(Some(list)), "{list:?}");
+        }
+        assert!(!start(Some(r#"{"version":1,"workspaces":[]}"#)));
     }
 }

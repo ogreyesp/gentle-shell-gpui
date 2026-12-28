@@ -1582,7 +1582,12 @@ impl Workspace {
                 " "
             };
             state.insert(format!("{lead}{text}{tail}"), window, cx);
-            state.focus(window, cx);
+            // A dialog over it keeps the keyboard.
+            if !window.has_active_dialog(cx) {
+                state.focus(window, cx);
+            }
         });
+        // It may come from another window, with a page here that has it.
+        crate::features::browser::reclaim_keyboard(window);
     }
 }

@@ -340,6 +340,7 @@ impl Workspace {
     ) {
         self.reveal_right_tool(LayoutTool::Files, window, cx);
         cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
+        crate::features::browser::reclaim_keyboard(window);
     }
 
     pub(super) fn on_focus_changes(
@@ -350,6 +351,7 @@ impl Workspace {
     ) {
         self.reveal_right_tool(LayoutTool::Git, window, cx);
         cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Changes));
+        crate::features::browser::reclaim_keyboard(window);
     }
 
     pub(super) fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {

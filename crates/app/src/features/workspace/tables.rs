@@ -255,6 +255,13 @@ impl Workspace {
         heard.find(|it| it.view == *view)?.from.as_ref()
     }
 
+    /// Whether `pane` has a table asked for from a conversation: opening a
+    /// file doesn't take its place.
+    pub(super) fn is_conversations_table(&self, pane: &Pane) -> bool {
+        pane.table_view()
+            .is_some_and(|view| self.table_origin(&view).is_some())
+    }
+
     /// What a pane saves of the conversation its table is from: how it is
     /// called, and its file.
     pub(super) fn saved_table_origin(
