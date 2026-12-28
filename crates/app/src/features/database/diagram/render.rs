@@ -109,6 +109,11 @@ impl DiagramView {
                 false => panel.h_full().w(rems(PANEL / 16.)).border_l_1(),
             }
         });
+        // First of all: it says from how far the tables are seen.
+        let canvas = match empty {
+            true => self.render_empty(cx).into_any_element(),
+            false => self.render_canvas(fit, window, cx).into_any_element(),
+        };
         v_flex()
             .size_full()
             .text_color(ui::fg())
@@ -123,10 +128,7 @@ impl DiagramView {
                     .min_h_0()
                     .border_t_1()
                     .border_color(ui::border())
-                    .child(match empty {
-                        true => self.render_empty(cx).into_any_element(),
-                        false => self.render_canvas(fit, window, cx).into_any_element(),
-                    })
+                    .child(canvas)
                     .children(panel),
             )
             .when(!empty, |d| d.child(self.render_foot(fit, cx)))
@@ -158,8 +160,10 @@ impl DiagramView {
             language::text(cx, "database.diagram.fold.keys"),
             language::text(cx, "database.diagram.fold.whole"),
         ];
-        // One of them for all, or none when some goes its own way.
-        let now = self.state.turned.is_empty().then_some(usize::from(whole));
+        // One of them for all, or none when some goes its own way, or when
+        // from so far neither is seen.
+        let seen = self.state.turned.is_empty() && self.detailed(window.rem_size());
+        let now = seen.then_some(usize::from(whole));
         let folds = ui::segmented(
             "db-diagram-folds",
             language::text(cx, "database.diagram.fold"),

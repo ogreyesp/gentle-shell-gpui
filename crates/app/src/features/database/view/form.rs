@@ -10,7 +10,7 @@ use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::render::{Fit, action};
-use super::words::{engine_name, problem_card};
+use super::words::{engine_name, problem_card, refused_said};
 use super::*;
 use crate::features::database::secrets::NoAddress;
 use crate::shared::ui::ScrollArea as _;
@@ -24,17 +24,19 @@ enum What {
     User,
     Password,
     Database,
+    Auth,
     Authority,
 }
 
 impl What {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Name,
         Self::Host,
         Self::Port,
         Self::User,
         Self::Password,
         Self::Database,
+        Self::Auth,
         Self::Authority,
     ];
 
@@ -46,6 +48,7 @@ impl What {
             Self::User => "user",
             Self::Password => "password",
             Self::Database => "database",
+            Self::Auth => "auth",
             Self::Authority => "authority",
         }
     }
@@ -60,6 +63,7 @@ impl What {
             Self::Password => language::text(cx, "database.form.password"),
             Self::Database if is_file => language::text(cx, "database.form.file"),
             Self::Database => language::text(cx, "database.form.database"),
+            Self::Auth => language::text(cx, "database.form.auth"),
             Self::Authority => language::text(cx, "database.form.authority"),
         }
     }
@@ -126,6 +130,7 @@ impl Form {
             What::Port => &self.port,
             What::User => &self.to.user,
             What::Database => &self.to.database,
+            What::Auth => &self.to.auth,
             What::Authority => self.to.authority.as_deref().unwrap_or_default(),
             // Nobody has it but its field.
             What::Password => "",
@@ -139,6 +144,7 @@ impl Form {
             What::Port => self.port = value,
             What::User => self.to.user = value,
             What::Database => self.to.database = value,
+            What::Auth => self.to.auth = value,
             What::Authority => self.to.authority = Some(value).filter(|it| !it.is_empty()),
             What::Password => {}
         }
@@ -195,7 +201,17 @@ impl Form {
     fn whole(&self, cx: &App) -> Result<Connection, Refused> {
         let mut to = self.to.clone();
         let mut port_said = self.port.clone();
-        for text in [&mut to.name, &mut to.host, &mut to.user, &mut to.database] {
+        if to.engine != Some(Engine::Mongo) {
+            // No other one asks for it.
+            to.auth.clear();
+        }
+        for text in [
+            &mut to.name,
+            &mut to.host,
+            &mut to.user,
+            &mut to.database,
+            &mut to.auth,
+        ] {
             *text = text.trim().to_string();
         }
         if self.is_file() {
@@ -227,7 +243,8 @@ impl Form {
                 Part::Name => What::Name,
                 Part::Host => What::Host,
                 Part::User => What::User,
-                Part::Database | Part::Auth => What::Database,
+                Part::Database => What::Database,
+                Part::Auth => What::Auth,
                 Part::Authority => What::Authority,
             };
             return Err(self.refused(what, wrong, cx));
@@ -315,6 +332,7 @@ impl DatabaseView {
             },
             user: or(to.user, &mut old.user),
             database: or(to.database, &mut old.database),
+            auth: or(to.auth, &mut old.auth),
             authority: to.authority.or(old.authority.take()),
             ..to
         };
@@ -399,6 +417,9 @@ impl DatabaseView {
         }
         if what == What::Password && self.form().is_some_and(|form| form.known) {
             hint = language::text(cx, "database.form.password.kept");
+        }
+        if what == What::Auth {
+            hint = language::text(cx, "database.form.auth.hint");
         }
         let typed =
             move |this: &mut Self, value: String, event: &InputEvent, cx: &mut Context<Self>| {
@@ -727,6 +748,8 @@ impl DatabaseView {
         let (is_file, tls) = (form.is_file(), form.to.tls);
         let busy = form.busy.as_ref().map(|(trying, _)| *trying);
         let (told, problem) = (form.said.clone(), form.problem.clone());
+        let more = problem.as_ref();
+        let more = more.and_then(|problem| refused_said(problem, &form.to, cx));
         let text = |key: &'static str, cx: &App| language::text(cx, key);
 
         let engines = ENGINES.map(|(one, id)| {
@@ -791,7 +814,14 @@ impl DatabaseView {
             let password = self.render_field(What::Password, label, window, cx);
             rows.push(pair(user, password));
             let label = text("database.form.database", cx);
-            rows.push(self.render_field(What::Database, label, window, cx));
+            let database = self.render_field(What::Database, label, window, cx);
+            rows.push(match engine {
+                Engine::Mongo => {
+                    let label = text("database.form.auth", cx);
+                    pair(database, self.render_field(What::Auth, label, window, cx))
+                }
+                _ => database,
+            });
             rows.push(self.render_tls(tls, cx));
             if tls == Tls::Verify {
                 let label = text("database.form.authority", cx);
@@ -829,7 +859,7 @@ impl DatabaseView {
                 .text_size(rems(13. / 16.))
                 .child(told)
         });
-        let problem = problem.map(|problem| problem_card(&problem, None, cx));
+        let problem = problem.map(|problem| problem_card(&problem, more, cx));
         let body = div().flex_1().min_h_0().child(
             div().size_full().scroll_y().child(
                 v_flex()

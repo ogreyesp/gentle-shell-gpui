@@ -7,7 +7,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, spinner::Spinner, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
-use super::words::{engine_name, place_of, problem_card};
+use super::words::{engine_name, place_of, problem_card, refused_said};
 use super::*;
 use crate::shared::button::ActionButton;
 
@@ -314,7 +314,9 @@ impl DatabaseView {
             );
         }
         if let State::Failed(problem) | State::Lost(problem) = &open.state {
-            notes.push(problem_card(problem, None, cx).into_any_element());
+            let more = self.connection();
+            let more = more.and_then(|to| refused_said(problem, to, cx));
+            notes.push(problem_card(problem, more, cx).into_any_element());
         }
         if self.could_write() && !open.advised && open.state == State::On {
             let text = language::text(cx, "database.could_write");

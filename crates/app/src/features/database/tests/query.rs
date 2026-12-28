@@ -439,8 +439,54 @@ fn the_editor_offers_tables_and_columns_as_one_writes(cx: &mut TestAppContext) {
     assert!(s.offers().contains(&"DISTINCT".to_string()));
 }
 
+/// Tab takes what is offered, as Enter does, and only then.
 #[gpui_kit::test]
-fn a_query_of_mongo_begins_with_an_example(cx: &mut TestAppContext) {
+fn tab_takes_what_the_editor_offers(cx: &mut TestAppContext) {
+    let mut s = connected(cx);
+    s.click("database-query-new");
+    s.click("database-editor");
+    s.write("SELECT * FROM cli");
+    // The keyboard stays in the text, and so does what it has.
+    s.keys("shift-tab");
+    assert_eq!(s.text(), "SELECT * FROM cli");
+    s.write("e");
+    assert_eq!(s.offers()[0], "clientes");
+    s.keys("tab");
+    assert_eq!(s.text(), "SELECT * FROM clientes");
+    assert!(s.offers().is_empty());
+    s.write(" c WHERE c.");
+    s.keys("down tab");
+    let whole = "SELECT * FROM clientes c WHERE c.nombre";
+    assert_eq!(s.text(), whole);
+    // With nothing on offer it goes on writing its spaces.
+    s.keys("tab");
+    s.write("x");
+    let text = s.text();
+    let spaces = text.strip_prefix(whole).and_then(|it| it.strip_suffix('x'));
+    assert!(
+        spaces.is_some_and(|it| !it.is_empty() && it.trim().is_empty()),
+        "{text:?}"
+    );
+    // Told to go away, what was on offer isn't taken.
+    s.query("SELECT * FROM cli");
+    s.keys("tab");
+    assert!(s.text().starts_with("SELECT * FROM cli "), "{}", s.text());
+}
+
+#[gpui_kit::test]
+fn tab_takes_what_is_offered_for_mongo_too(cx: &mut TestAppContext) {
+    let mut s = mongo(cx);
+    s.click("database-query-new");
+    s.click("database-editor");
+    s.keys("secondary-a backspace");
+    s.write("{\"coll");
+    assert_eq!(s.offers(), ["collection"]);
+    s.keys("tab");
+    assert!(s.text().starts_with("{\"collection\""), "{}", s.text());
+}
+
+/// Connected to one of MongoDB.
+fn mongo(cx: &mut TestAppContext) -> Screen {
     let s = screen(cx);
     let mut catalog = s.fake.catalog.lock().unwrap();
     catalog.engine = Engine::Mongo;
@@ -458,6 +504,12 @@ fn a_query_of_mongo_begins_with_an_example(cx: &mut TestAppContext) {
     let mut s = s.again(cx);
     s.click("database-connect-c-1");
     s.until("its collections", |s| s.shows("database-row-0"));
+    s
+}
+
+#[gpui_kit::test]
+fn a_query_of_mongo_begins_with_an_example(cx: &mut TestAppContext) {
+    let mut s = mongo(cx);
     s.click("database-query-new");
     let text = s.text();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
