@@ -33,7 +33,7 @@ mod pins;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use kept::{Done, Kept, Outcome, write_out};
+pub use kept::{Done, Kept, Outcome, Writer, write_out};
 pub use pins::adopt;
 #[cfg(test)]
 use pins::bring as bring_pins;
@@ -347,7 +347,12 @@ fn leave_only(path: &Path, there: &[(PathBuf, Artifact)]) -> io::Result<()> {
 /// Take `key` out; one that isn't there is out.
 pub fn remove(data: &Path, key: &Key) -> io::Result<()> {
     let _turn = turn(data)?;
-    for (path, _) in copies(data, &name_of(key))? {
+    let there = copies(data, &name_of(key))?;
+    // First: a tab that looks now would bring one that is pinned back.
+    if let Err(error) = pins::note(data, &key.file, &key.id) {
+        eprintln!("gentle-shell-gpui: could not note a pinned surface: {error}");
+    }
+    for (path, _) in there {
         std::fs::remove_file(path)?;
     }
     Ok(())

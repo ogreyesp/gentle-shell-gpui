@@ -307,14 +307,17 @@ impl SessionView {
         .detach();
     }
 
-    /// Write what still waits: the app quits. The changes not sent were
+    /// The app quits: what writes what still waits. The changes not sent were
     /// settled before.
-    pub(super) fn finish_library(&mut self, cx: &App) {
+    pub(super) fn finish_library(&mut self, cx: &App) -> impl FnOnce() + use<> {
         self.tell_library(true, cx);
         self.write_told(cx);
         let writer = self.genui.kept.writer();
-        if let Some(data) = store::data_dir(cx).filter(|_| !writer.is_idle()) {
-            writer.run(&data);
+        let data = store::data_dir(cx).filter(|_| !writer.is_idle());
+        move || {
+            if let Some(data) = data {
+                writer.run(&data);
+            }
         }
     }
 

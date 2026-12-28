@@ -761,7 +761,7 @@ fn quitting_writes_what_waits(cx: &mut TestAppContext) {
         let surface = view.genui.surface("plan").cloned().unwrap();
         view.keep_surface(&surface, false, cx);
         view.show_surface(plan(2), window, cx);
-        view.finish_library(cx);
+        view.finish_library(cx)();
         let kept = store::list(&t.dir.0, &t.dir.0);
         assert_eq!((kept.len(), kept[0].version), (1, 2));
     });

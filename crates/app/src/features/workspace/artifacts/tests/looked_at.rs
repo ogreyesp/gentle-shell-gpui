@@ -413,3 +413,22 @@ fn a_page_works_by_itself(cx: &mut TestAppContext) {
     });
     assert_eq!((t.panes(PaneKind::Surface), t.agents()), (vec![], before));
 }
+
+/// Its conversation is deleted, and comes back, while it is open: the line
+/// says so by itself.
+#[gpui_kit::test]
+fn it_says_when_its_conversation_goes(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let which = t.board();
+    t.open(&which, None);
+    assert!(t.drawn(GO));
+    let text = std::fs::read(t.file("pagos")).unwrap();
+    std::fs::remove_file(t.file("pagos")).unwrap();
+    t.cx.executor().advance_clock(Duration::from_secs(3));
+    assert!(t.said().contains("su conversación ya no está"));
+    assert!(!t.drawn(GO) && t.drawn(CARD));
+    std::fs::write(t.file("pagos"), text).unwrap();
+    t.cx.executor().advance_clock(Duration::from_secs(3));
+    assert!(!t.said().contains("ya no está"));
+    assert!(t.drawn(GO));
+}

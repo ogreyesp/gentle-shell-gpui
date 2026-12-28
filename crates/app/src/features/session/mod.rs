@@ -520,8 +520,10 @@ impl SessionView {
         // Quitting exits before any tab is released.
         cx.on_app_quit(|this, cx| {
             this.genui.save_edits(cx);
-            this.finish_library(cx);
-            async {}
+            // Another copy can hold the library for a while: it is written
+            // once every tab has saved its changes.
+            let write = this.finish_library(cx);
+            async move { write() }
         })
         .detach();
         let weak = cx.entity().downgrade();

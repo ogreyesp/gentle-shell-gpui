@@ -2,8 +2,11 @@
 //! once. One reading of their conversations, in the background, brings them
 //! (`genui-pins.json` says which); those it can't read here (a path of WSL or
 //! of another machine, a file too long) wait for their conversation to be
-//! opened. `<data>/artifacts/pins.json` says that it was done, and which wait:
-//! `{"schema": 1, "waiting": {"<session file's name>": ["id", …]}}`.
+//! opened. `<data>/artifacts/pins.json` says that it was done, which wait and
+//! which were seen: `{"schema": 1, "waiting": {"<session file's name>": ["id",
+//! …]}, "seen": {…}}`. One that has no record and wasn't seen was pinned since
+//! by a version from before the library: it goes in as those that wait. One
+//! that is taken out is seen.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead as _};
@@ -20,10 +23,16 @@ use super::{Origin, Refusal, add, changed, data_dir, now, root, seconds, turn, w
 use crate::features::genui::{self, Told};
 use crate::features::sessions;
 
-#[derive(Serialize, Deserialize)]
+/// Surfaces by the name of their session file.
+type ByName = BTreeMap<String, Vec<String>>;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Pins {
     schema: u32,
-    waiting: BTreeMap<String, Vec<String>>,
+    waiting: ByName,
+    /// None in a file from before it was noted.
+    #[serde(default)]
+    seen: Option<ByName>,
 }
 
 fn file(data: &Path) -> PathBuf {
@@ -56,15 +65,15 @@ pub fn adopt(cx: &mut App) {
 /// the next time the app starts.
 pub(super) fn bring(data: &Path) -> usize {
     if !matches!(file(data).try_exists(), Ok(false)) {
+        if let Err(error) = turn(data).and_then(|_turn| note_seen(data)) {
+            eprintln!("gentle-shell-gpui: could not note the pinned surfaces: {error}");
+        }
         return 0;
     }
-    let pinned = match std::fs::read_to_string(data.join("genui-pins.json")) {
-        Ok(text) => pinned(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => HashMap::new(),
-        Err(_) => return 0,
-    };
+    let Ok(pinned) = pinned(data) else { return 0 };
+    let seen = Some(by_name(&pinned));
     let mut brought = 0;
-    let mut waiting: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut waiting = ByName::new();
     for (session, ids) in pinned {
         let Some(name) = session.file_name() else {
             continue;
@@ -99,6 +108,7 @@ pub(super) fn bring(data: &Path) -> usize {
     let pins = Pins {
         schema: SCHEMA,
         waiting,
+        seen,
     };
     if let Err(error) = turn(data).and_then(|_turn| write_pins(data, &pins)) {
         eprintln!("gentle-shell-gpui: could not note the pinned surfaces: {error}");
@@ -112,8 +122,12 @@ fn write_pins(data: &Path, pins: &Pins) -> io::Result<()> {
 
 /// The surfaces `genui-pins.json` lists, by session file, without the app's
 /// own.
-fn pinned(text: &str) -> HashMap<PathBuf, Vec<String>> {
-    let kept: Value = serde_json::from_str(text).unwrap_or_default();
+fn pinned(data: &Path) -> io::Result<HashMap<PathBuf, Vec<String>>> {
+    let text = match std::fs::read_to_string(data.join("genui-pins.json")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        text => text?,
+    };
+    let kept: Value = serde_json::from_str(&text).unwrap_or_default();
     let sessions = kept["sessions"].as_object().into_iter().flatten();
     let own = |id: &&str| !id.contains(':');
     let ids = |ids: &Value| -> Vec<String> {
@@ -121,10 +135,21 @@ fn pinned(text: &str) -> HashMap<PathBuf, Vec<String>> {
         let ids = ids.filter_map(Value::as_str).filter(own);
         ids.map(str::to_string).collect()
     };
-    sessions
+    let sessions = sessions
         .map(|(session, listed)| (PathBuf::from(session), ids(listed)))
-        .filter(|(_, ids)| !ids.is_empty())
-        .collect()
+        .filter(|(_, ids)| !ids.is_empty());
+    Ok(sessions.collect())
+}
+
+fn by_name(pinned: &HashMap<PathBuf, Vec<String>>) -> ByName {
+    let mut all = ByName::new();
+    for (session, ids) in pinned {
+        if let Some(name) = session.file_name() {
+            let name = name.to_string_lossy().into_owned();
+            all.entry(name).or_default().extend(ids.iter().cloned());
+        }
+    }
+    all
 }
 
 /// The surfaces `ids` as the conversation in `session` shows them, with the
@@ -179,18 +204,69 @@ pub(super) fn waiting(data: &Path, name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Those pinned in it that nobody saw: with no record, they are to go in.
+pub(super) fn unseen(data: &Path, name: &str) -> Vec<String> {
+    let Some(seen) = read_pins(data).and_then(|pins| pins.seen) else {
+        return Vec::new();
+    };
+    let all = pinned(data).map(|pinned| by_name(&pinned));
+    let mut ids = all.unwrap_or_default().remove(name).unwrap_or_default();
+    ids.retain(|id| !lists(&seen, name, id));
+    ids
+}
+
+fn lists(all: &ByName, name: &str, id: &str) -> bool {
+    all.get(name)
+        .is_some_and(|ids| ids.iter().any(|it| it == id))
+}
+
+fn take(all: &mut ByName, name: &str, id: &str) {
+    if let Some(ids) = all.get_mut(name) {
+        ids.retain(|it| it != id);
+        if ids.is_empty() {
+            all.remove(name);
+        }
+    }
+}
+
+/// A file from before the seen ones were noted: those there are were. One
+/// that is out can't be told from one pinned since.
+fn note_seen(data: &Path) -> io::Result<()> {
+    match read_pins(data) {
+        Some(mut pins) if pins.seen.is_none() => {
+            pins.seen = Some(by_name(&pinned(data)?));
+            write_pins(data, &pins)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `id` of that conversation went in: it doesn't wait any more.
 pub(super) fn settle(data: &Path, name: &str, id: &str) -> io::Result<()> {
     let _turn = turn(data)?;
+    note(data, name, id)
+}
+
+/// `id` of that conversation went in, or is taken out: it isn't brought
+/// (again) while it is pinned. The library is the caller's to change.
+pub(super) fn note(data: &Path, name: &str, id: &str) -> io::Result<()> {
     let Some(mut pins) = read_pins(data) else {
         return Ok(());
     };
-    let Some(ids) = pins.waiting.get_mut(name) else {
-        return Ok(());
-    };
-    ids.retain(|waiting| waiting != id);
-    if ids.is_empty() {
-        pins.waiting.remove(name);
+    let was = pins.clone();
+    take(&mut pins.waiting, name, id);
+    let now = pinned(data).map(|pinned| by_name(&pinned)).ok();
+    // While that can't be read, it may be.
+    let is_pinned = now.as_ref().is_none_or(|now| lists(now, name, id));
+    pins.seen = pins.seen.or(now);
+    if let Some(seen) = &mut pins.seen {
+        take(seen, name, id);
+        if is_pinned {
+            seen.entry(name.into()).or_default().push(id.into());
+        }
     }
-    write_pins(data, &pins)
+    match pins == was {
+        true => Ok(()),
+        false => write_pins(data, &pins),
+    }
 }

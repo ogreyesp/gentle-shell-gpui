@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use gentle_core::artifacts::{Artifact, Unsent};
 use gpui_kit::{App, Global};
@@ -180,6 +180,12 @@ impl Writer {
         jobs.iter().any(|(_, job)| !matches!(job.why, Why::Follow))
     }
 
+    /// Whether all it was given is written, or couldn't be.
+    pub fn is_done(&self) -> bool {
+        let writing = self.0.writing.try_lock();
+        !matches!(writing, Err(TryLockError::WouldBlock)) && self.is_idle()
+    }
+
     fn push(&self, turn: u64, job: Job) {
         let mut jobs = hold(&self.0.jobs);
         // One that waits to be written goes as it is now; one that may be
@@ -239,9 +245,13 @@ impl Look {
             // It is there even when it can't be moved.
             super::moved_to(data, &name, &self.from).is_ok() || super::copies(data, &name).is_ok()
         });
+        // Read after the names: one taken out meanwhile isn't new.
+        let mut waiting = pins::waiting(data, &self.file);
+        let unseen = pins::unseen(data, &self.file).into_iter();
+        waiting.extend(unseen.filter(|id| !names.contains(&super::record_name(&self.file, id))));
         Seen {
             turn: self.turn,
-            waiting: pins::waiting(data, &self.file),
+            waiting,
             names,
             there,
             shut,
@@ -305,12 +315,15 @@ pub fn write_out(writer: Writer, cx: &mut App) {
     if !cx.has_global::<Leaving>() {
         cx.set_global(Leaving::default());
         cx.on_app_quit(|cx| {
-            if let Some(data) = super::data_dir(cx) {
-                for writer in &cx.global::<Leaving>().0 {
-                    writer.run(&data);
+            let (data, left) = (super::data_dir(cx), cx.global::<Leaving>().0.clone());
+            // Once the tabs there are have saved their changes.
+            async move {
+                for writer in left {
+                    if let Some(data) = &data {
+                        writer.run(data);
+                    }
                 }
             }
-            async {}
         })
         .detach();
     }
@@ -543,7 +556,9 @@ impl Kept {
         // The conversation may have gone on since they were written.
         self.synced = true;
         self.shut.extend(seen.shut);
+        // One that was pinned here is on its way.
         self.waiting = seen.waiting;
+        self.waiting.retain(|id| !self.noted.contains_key(id));
         true
     }
 

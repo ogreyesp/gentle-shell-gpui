@@ -16,7 +16,7 @@ use gpui_kit::*;
 
 use super::saved::Saved;
 use super::{HtmlView, MERMAID, Surface, TODO_BOARD, TODO_SURFACE};
-use crate::features::artifacts::store::Changed;
+use crate::features::artifacts::store::{Changed, Writer};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -76,8 +76,9 @@ pub struct SurfacePane {
     /// It is in a window of its own.
     pub(super) in_window: bool,
     pub(super) shown: Shown,
-    /// The library is to have it, and is being read: nothing is said yet.
-    pub(super) expected: bool,
+    /// The library is to have it, once this has written it: nothing is said
+    /// until it is read.
+    pub(super) expected: Option<Writer>,
     focus: FocusHandle,
     _changes: Subscription,
 }
@@ -96,7 +97,7 @@ impl SurfacePane {
             title,
             in_window: false,
             shown: Shown::Waiting,
-            expected: false,
+            expected: None,
             focus: cx.focus_handle(),
             _changes: cx.observe_global::<Changed>(Self::read_again),
         }
@@ -156,7 +157,7 @@ impl SurfacePane {
 
     /// Whether there is only a note to read in it.
     pub fn is_empty(&self) -> bool {
-        self.surface().is_none() && !self.expected
+        self.surface().is_none() && self.expected.is_none()
     }
 
     /// The pane is being closed: the surface goes back to its conversation.
@@ -234,15 +235,15 @@ impl SurfacePane {
     }
 
     /// The surface's conversation left its tab: the pane shows what the
-    /// library keeps of it, when it is `in_library`, or waits for it, unless
-    /// it can't be opened again.
-    pub(super) fn wait(&mut self, in_library: bool, cx: &mut Context<Self>) {
-        if self.file.is_none() || (self.machine.is_some() && !in_library) {
+    /// `library` keeps of it, when it is there or this writes it, or waits
+    /// for it, unless it can't be opened again.
+    pub(super) fn wait(&mut self, library: Option<Writer>, cx: &mut Context<Self>) {
+        if self.file.is_none() || (self.machine.is_some() && library.is_none()) {
             return self.gone(cx);
         }
         self.change(Shown::Waiting, cx);
-        if in_library {
-            self.expected = true;
+        if library.is_some() {
+            self.expected = library;
             self.read_again(cx);
         }
     }
@@ -309,7 +310,7 @@ impl Render for SurfacePane {
         let shown = match &self.shown {
             Shown::Live(surface, _) => surface.view().into_any_element(),
             Shown::Saved(saved) => self.render_saved(saved, cx),
-            Shown::Waiting if self.expected => div().into_any_element(),
+            Shown::Waiting if self.expected.is_some() => div().into_any_element(),
             Shown::Waiting | Shown::Missing => self.render_note(cx),
         };
         div()

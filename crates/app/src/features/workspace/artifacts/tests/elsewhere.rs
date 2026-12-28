@@ -126,3 +126,24 @@ fn a_pane_follows_its_record_to_another_folder(cx: &mut TestAppContext) {
     t.restart();
     assert!(t.drawn(SAVED) && t.drawn(CARD));
 }
+
+/// Pinned a moment before its tab closes, with its board in a pane: the pane
+/// stays, whatever comes first of its record and of what reads it. With these
+/// seeds the reading does.
+#[gpui_kit::test(seeds(46, 51, 63, 75, 97, 154, 158, 169))]
+fn one_pinned_just_before_its_tab_closes_keeps_its_pane(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let (tab, session) = t.follow_remote();
+    let live = session.read_with(&t.cx, |view, _| view.surface_of("plan"));
+    let live = live.unwrap();
+    t.cx.update(|_, cx| live.emit(DiagramEvent::Pane, cx));
+    t.wait();
+    t.surface();
+    drop(session);
+    t.cx.update(|_, cx| live.emit(DiagramEvent::Pin(true), cx));
+    drop(live);
+    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.close_pane(tab, window, cx));
+    t.wait();
+    t.surface();
+    assert!(t.drawn(SAVED) && t.drawn(CARD));
+}

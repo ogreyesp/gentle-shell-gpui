@@ -7,12 +7,12 @@
 //!
 //! A walk is a list of steps drawn from a seed, and so is the order in which
 //! what waits runs. One that fails is cut down to the fewest steps that still
-//! do, and printed. Without GENUI_WALKS it takes as many as fit in a few
-//! seconds; GENUI_STEPS and GENUI_SEED say how long they are and from which
-//! seed; GENUI_KIND, only of that kind.
+//! do, and printed. Without GENUI_WALKS it takes those of [`SEEDS`]; with it,
+//! that many from GENUI_SEED on. GENUI_STEPS says how long they are;
+//! GENUI_KIND, only of that kind.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Instant;
+use std::sync::Mutex;
 
 use gentle_core::artifacts::Unsent;
 use gpui::TestDispatcher;
@@ -22,6 +22,13 @@ use crate::features::genui::Surface;
 use crate::features::genui::probe::{self, Act, State};
 
 const ID: &str = "plan";
+/// Chosen among 128 by the faults put in on purpose that they catch: of 26,
+/// the 23 that all of them did, and in the shortest walks.
+const SEEDS: [u64; 10] = [
+    20_298_228, 20_309_228, 20_367_228, 20_377_228, 20_285_228, 20_276_228, 20_273_228, 20_271_228,
+    20_344_228, 20_365_228,
+];
+
 const KINDS: [&str; 4] = ["kanban", "checklist", "table", "diagram"];
 
 struct Dice(u64);
@@ -296,6 +303,8 @@ struct Walk {
     text: Vec<u8>,
     exists: bool,
     in_library: bool,
+    /// Pinned as the app died: it goes in once its conversation is read.
+    owed: bool,
     session: Option<Entity<SessionView>>,
     loaded: bool,
     older: bool,
@@ -373,6 +382,7 @@ impl Walk {
             text: Vec::new(),
             exists: true,
             in_library,
+            owed: false,
             session: None,
             loaded: false,
             older: false,
@@ -493,6 +503,9 @@ impl Walk {
             keeps: own["sessions"][file.to_string_lossy().as_ref()].clone(),
         });
         let record = self.record();
+        if self.owed && record.is_some() {
+            (self.in_library, self.owed) = (true, false);
+        }
         assert_eq!(record.is_some(), self.in_library, "{why}: in the library");
         let drawn = self.pane().map(|(pane, _)| pane);
         let drawn = drawn.and_then(|pane| pane.read_with(&self.t().cx, |it, _| probe::of_pane(it)));
@@ -941,7 +954,9 @@ impl Walk {
                 copy_all(&dir.0.join("data"), &old.join("data"));
                 self.born_again(own, None);
                 self.behind |= step.op == Op::CrashNow;
+                let was = std::mem::replace(&mut self.in_library, false);
                 self.in_library = self.record().is_some();
+                self.owed |= was && !self.in_library;
             }
             Op::Fail if !self.failing => {
                 self.say("the records can't be written");
@@ -1088,30 +1103,39 @@ fn number(name: &str, or: u64) -> u64 {
 
 #[test]
 fn a_library_changes_nothing_and_is_a_right_copy() {
-    let (walks, long) = (number("GENUI_WALKS", 0), number("GENUI_STEPS", 25) as usize);
-    let (began, short) = (Instant::now(), Duration::from_secs(5));
-    let from = number("GENUI_SEED", 20_261_228);
+    let (walks, long) = (number("GENUI_WALKS", 0), number("GENUI_STEPS", 45) as usize);
+    let from = number("GENUI_SEED", SEEDS[0]);
     let most = number("GENUI_FAILURES", 1) as usize;
-    let mut failures = Vec::new();
-    for nth in 0.. {
-        let enough = match walks {
-            0 => began.elapsed() > short,
-            walks => nth >= walks,
-        };
-        if enough {
-            break;
-        }
-        let seed = from.wrapping_add(nth.wrapping_mul(1_000));
-        let all = steps(seed, long);
-        if let Err(failed) = take(seed, &all) {
-            let fewest = cut(seed, all);
-            let (why, log) = take(seed, &fewest).err().unwrap_or(failed);
-            failures.push(format!("seed {seed}: {why}\n    {}", log.join("\n    ")));
-            if failures.len() >= most {
-                break;
+    let seeds: Vec<u64> = match walks {
+        0 => SEEDS.to_vec(),
+        walks => (0..walks)
+            .map(|nth| from.wrapping_add(nth.wrapping_mul(1_000)))
+            .collect(),
+    };
+    let next = Mutex::new(seeds.into_iter());
+    let failures = Mutex::new(Vec::new());
+    let walk = || {
+        loop {
+            let seed = next.lock().unwrap().next();
+            let Some(seed) = seed.filter(|_| failures.lock().unwrap().len() < most) else {
+                return;
+            };
+            let all = steps(seed, long);
+            if let Err(failed) = take(seed, &all) {
+                let fewest = cut(seed, all);
+                let (why, log) = take(seed, &fewest).err().unwrap_or(failed);
+                let told = format!("seed {seed}: {why}\n    {}", log.join("\n    "));
+                failures.lock().unwrap().push(told);
             }
         }
-    }
+    };
+    // They mostly wait: each window asks how the music player is.
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(walk);
+        }
+    });
+    let failures = failures.into_inner().unwrap();
     let told = failures.join("\n");
     assert!(failures.is_empty(), "{} failed:\n{told}", failures.len());
 }

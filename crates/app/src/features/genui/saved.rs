@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::Duration;
 
 use gentle_core::artifacts::{self as records, Artifact, Key, Unsent};
 use gentle_core::genui::{self, Snapshot};
@@ -29,6 +30,12 @@ use crate::shared::{language, ui};
 
 /// Under this width (px at 100 %) the button is its icon.
 const NARROW: f32 = 420.;
+
+/// How often a pane looks whether what the library has of it is written.
+const WRITTEN: Duration = Duration::from_millis(50);
+
+/// How often one that is open looks whether its conversation is still there.
+const THERE: Duration = Duration::from_secs(2);
 
 // ── From the conversation ───────────────────────────────────────────────────
 
@@ -183,6 +190,7 @@ pub(super) struct Saved {
     pub surface: Surface,
     conversation: Conversation,
     _heard: Subscription,
+    _looks: Task<()>,
 }
 
 impl Surface {
@@ -263,10 +271,41 @@ impl SurfacePane {
                 Surface::Html(view) => hear(view, cx),
             },
             conversation: artifacts::conversation(&artifact),
+            _looks: Self::look_for_conversation(&artifact, cx),
             surface,
             artifact,
         };
         self.change(Shown::Saved(Box::new(saved)), cx);
+    }
+
+    /// Say when the conversation of `artifact` goes, or comes back, off the
+    /// UI thread: nothing else tells.
+    fn look_for_conversation(artifact: &Artifact, cx: &mut Context<Self>) -> Task<()> {
+        // Another machine's isn't seen from here.
+        if artifact.machine.is_some() {
+            return Task::ready(());
+        }
+        let mut artifact = artifact.clone();
+        artifact.spec = Value::Null;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(THERE).await;
+                let artifact = artifact.clone();
+                let look = async move { artifacts::conversation(&artifact) };
+                let now = cx.background_executor().spawn(look).await;
+                let told = this.update(cx, |this, cx| {
+                    if let Shown::Saved(saved) = &mut this.shown
+                        && saved.conversation != now
+                    {
+                        saved.conversation = now;
+                        cx.notify();
+                    }
+                });
+                if told.is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     /// The library may have another version of what is shown, or have it now.
@@ -277,7 +316,12 @@ impl SurfacePane {
         let (Some(data), Some(which)) = (library::data_dir(cx), self.which()) else {
             return self.read(None, cx);
         };
+        // Another machine's goes without its record, which can be on its way.
+        let writer = self.expected.clone().filter(|_| self.machine.is_some());
         cx.spawn(async move |this, cx| {
+            while writer.as_ref().is_some_and(|writer| !writer.is_done()) {
+                cx.background_executor().timer(WRITTEN).await;
+            }
             let read = cx
                 .background_executor()
                 .spawn(async move { library::get(&data, &which) });
@@ -299,7 +343,7 @@ impl SurfacePane {
         match artifact {
             Some(artifact) if !same(&artifact) => self.draw(artifact, cx),
             // Another machine's isn't opened from here.
-            None if expected && self.machine.is_some() => self.gone(cx),
+            None if expected.is_some() && self.machine.is_some() => self.gone(cx),
             _ => cx.notify(),
         }
     }

@@ -1,10 +1,12 @@
 //! The changes that weren't sent are the conversation's: the library shows them
 //! as they are there, and closing whatever closes loses none.
 
+use std::time::Instant;
+
 use gentle_core::genui::Outcome;
 
 use super::*;
-use crate::features::genui::probe;
+use crate::features::genui::probe::{self, Act};
 
 impl Test {
     /// What the record of `which` has: the column of its first card, and
@@ -58,6 +60,59 @@ fn a_change_just_made_outlives_quitting(cx: &mut TestAppContext) {
     let (which, _session) = t.changed();
     t.cx.quit();
     assert_eq!((t.kept(&which), t.keeps(&which)), (moved(), true));
+}
+
+/// Another copy of the app is stopped with the library in its hands: the
+/// changes of every tab are on the disk before anybody waits for it, after
+/// those of a tab that is gone too.
+#[gpui_kit::test]
+fn quitting_saves_every_change_before_the_library(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let change = |t: &mut Test, session: &Entity<SessionView>| {
+        let live = session.read_with(&t.cx, |view, _| view.surface_of("plan"));
+        let act = Act::Put("one".into(), "doing".into());
+        assert!(t.cx.update(|_, cx| probe::act(&live.unwrap(), &act, cx)));
+    };
+    let open = |t: &mut Test, whose: &str| {
+        let which = t.keep("plan", "kanban", whose, whose);
+        let session = t.conv(whose);
+        t.wait();
+        (which, session)
+    };
+    // One that closed before the others opened, as another does now.
+    let (_, first) = open(&mut t, "first");
+    change(&mut t, &first);
+    t.close_conv(first);
+    let (closed, closing) = open(&mut t, "closing");
+    let all = ["a", "b", "c"].map(|whose| open(&mut t, whose));
+    for session in all.iter().map(|(_, session)| session).chain([&closing]) {
+        change(&mut t, session);
+    }
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(t.data().join("artifacts/lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let pane = t.pane_of(&closing);
+    drop(closing);
+    t.ws.update_in(&mut t.cx, |ws, window, cx| ws.close_pane(pane, window, cx));
+    // What there would be if the app was killed while it waits.
+    let file = t.data().join("genui-edits.json");
+    let look = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(900));
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        kept["sessions"].as_object().unwrap().len()
+    });
+    let from = Instant::now();
+    t.cx.quit();
+    let took = from.elapsed();
+    assert_eq!(look.join().unwrap(), 5);
+    assert!(took >= Duration::from_secs(1), "it waited: {took:?}");
+    assert!(took < Duration::from_secs(4), "not for each: {took:?}");
+    drop(lock);
+    for which in all.iter().map(|(which, _)| which).chain([&closed]) {
+        assert_eq!(t.kept(which), moved(), "{which:?}");
+    }
 }
 
 /// What was discarded or sent isn't in the library either, at once.
@@ -332,4 +387,66 @@ fn one_taken_out_stays_out(cx: &mut TestAppContext) {
     t.wait();
     assert_eq!(store::get(&t.data(), &which), None);
     assert_eq!(std::fs::read(t.file("pagos")).unwrap(), before);
+}
+
+impl Test {
+    /// The version before this one pinned the board of the conversation
+    /// `whose`.
+    fn pinned_before(&self, whose: &str) -> Key {
+        let shown = json!({"id": "plan", "version": 1, "kind": "kanban", "title": "Plan",
+            "spec": spec("kanban")});
+        conversation(&self.file(whose), &shown);
+        let file = self.data().join("genui-pins.json");
+        let pins = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut pins: Value = serde_json::from_str(&pins).unwrap_or(json!({"sessions": {}}));
+        pins["sessions"][self.file(whose).to_string_lossy().as_ref()] = json!(["plan"]);
+        std::fs::write(file, pins.to_string()).unwrap();
+        Key {
+            folder: self.folder(),
+            file: format!("{whose}.jsonl"),
+            id: "plan".into(),
+        }
+    }
+}
+
+/// Pinned with a version from before the library, after this one ran: it goes
+/// in when its conversation is read. Taken out, it stays out, pinned or not.
+#[gpui_kit::test]
+fn what_an_older_version_pinned_goes_in(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.keep("other", "kanban", "Otro", "otra");
+    let _other = t.conv("otra");
+    t.wait();
+    assert!(t.data().join("artifacts/pins.json").exists(), "it looked");
+    let which = t.pinned_before("pagos");
+    let session = t.conv("pagos");
+    t.wait();
+    assert!(t.drawn("genui-pinned"));
+    assert_eq!(t.kept(&which), as_it_was());
+    let pin = |t: &mut Test, session: &Entity<SessionView>, on: bool| {
+        let live = session.read_with(&t.cx, |view, _| view.surface_of("plan"));
+        let live = live.unwrap();
+        t.cx.update(|_, cx| live.emit(DiagramEvent::Pin(on), cx));
+        t.wait();
+    };
+    let take_out = |t: &mut Test| {
+        store::remove(&t.data(), &which).unwrap();
+        t.cx.update(|_, cx| store::changed(cx));
+        t.wait();
+        assert_eq!(store::get(&t.data(), &which), None);
+    };
+    take_out(&mut t);
+    t.close_conv(session);
+    let session = t.conv("pagos");
+    t.wait();
+    assert_eq!(store::get(&t.data(), &which), None, "still pinned, and out");
+    // The same with one that was pinned here.
+    pin(&mut t, &session, false);
+    pin(&mut t, &session, true);
+    assert_eq!(t.kept(&which), as_it_was());
+    take_out(&mut t);
+    t.close_conv(session);
+    t.conv("pagos");
+    t.wait();
+    assert_eq!(store::get(&t.data(), &which), None);
 }

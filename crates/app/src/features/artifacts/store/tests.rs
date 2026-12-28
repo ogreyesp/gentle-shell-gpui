@@ -502,3 +502,35 @@ fn the_pins_there_were_write_over_nothing() {
     assert_eq!(get(&dir.0, &newer.key()), Some(newer));
     assert_eq!(ids(&dir.0).len(), 2);
 }
+
+/// A file from before the pins that were seen were noted: those there are
+/// were, since nobody can tell them from those taken out; the next aren't.
+#[test]
+fn an_older_note_of_the_pins_brings_none_back() {
+    let dir = TestDir::new();
+    let data = &dir.0;
+    std::fs::create_dir(data.join("artifacts")).unwrap();
+    let note = data.join("artifacts/pins.json");
+    std::fs::write(
+        &note,
+        r#"{"schema": 1, "waiting": {"far.jsonl": ["plan"]}}"#,
+    )
+    .unwrap();
+    let pinned = |ids: &[&str]| {
+        let pins = json!({"sessions": {"/s/a.jsonl": ids, "/far/far.jsonl": ["plan"]}});
+        std::fs::write(data.join("genui-pins.json"), pins.to_string()).unwrap();
+    };
+    let new = |file: &str| super::pins::unseen(data, file);
+    pinned(&["plan"]);
+    assert!(new("a.jsonl").is_empty(), "not until it is noted");
+    assert_eq!(bring_pins(data), 0);
+    pinned(&["plan", "map", "app:todo"]);
+    assert_eq!(bring_pins(data), 0, "only once");
+    assert_eq!(new("a.jsonl"), ["map"]);
+    assert_eq!(super::pins::waiting(data, "far.jsonl"), ["plan"]);
+    // Kept and taken out: not any more, until it is pinned anew.
+    let map = artifact("a.jsonl", "map", 1);
+    save(data, &map).unwrap();
+    remove(data, &map.key()).unwrap();
+    assert!(new("a.jsonl").is_empty());
+}

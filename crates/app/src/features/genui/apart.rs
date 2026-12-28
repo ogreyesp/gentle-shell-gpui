@@ -459,9 +459,10 @@ impl GenUi {
     /// pane waits for it.
     fn leave(&mut self, id: &str, cx: &mut App) {
         let in_library = self.kept.has(id) || self.kept.is_looking();
+        let library = in_library.then(|| self.kept.writer());
         match self.apart.remove(id).map(|apart| apart.host) {
             Some(Host::Pane(pane)) => {
-                let _ = pane.update(cx, |pane, cx| pane.wait(in_library, cx));
+                let _ = pane.update(cx, |pane, cx| pane.wait(library, cx));
             }
             Some(host) => host.dismiss(cx),
             None => {}
