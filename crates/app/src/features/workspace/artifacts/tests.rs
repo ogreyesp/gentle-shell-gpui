@@ -460,8 +460,8 @@ fn the_menus_have_it_too(cx: &mut TestAppContext) {
         ws.open_workspace_add_menu(0, at, window, cx)
     });
     t.settle();
-    // Before what the project loads, the last one.
-    t.cx.simulate_keystrokes("up up enter");
+    // Before what the project loads and the databases, the last one.
+    t.cx.simulate_keystrokes("up up up enter");
     assert_eq!(t.panes(PaneKind::Artifacts).len(), 1, "the sidebar's +");
     let list = t.panes(PaneKind::Artifacts)[0];
     t.close(list);

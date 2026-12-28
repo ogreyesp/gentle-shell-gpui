@@ -369,7 +369,8 @@ impl TableView {
             Progress::Ready(meta) => self.was_read(meta, Stage::Ready, cx),
             Progress::Stopped(meta) => {
                 self.was_read(meta, Stage::Stopped, cx);
-                self.changed = !self.halted;
+                // Only a file changes by itself.
+                self.changed = !self.halted && self.path.is_some();
             }
             Progress::Failed(problem) => {
                 self.stage = Stage::Failed(problem);

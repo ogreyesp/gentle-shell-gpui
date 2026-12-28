@@ -118,7 +118,10 @@ fn mongo_tells_all_it_holds() {
         mail.nullable && (0.3..0.7).contains(&mail.presence.unwrap()),
         "{mail:?}"
     );
-    assert_eq!(field(&customers, "address.geo.lat").written, "double");
+    // The sample is another one each time: some latitudes are whole.
+    let latitude = field(&customers, "address.geo.lat");
+    assert_eq!(latitude.kind, Kind::Number);
+    assert!(latitude.written.contains("double"), "{latitude:?}");
     let by_mail = customers
         .indexes
         .iter()
