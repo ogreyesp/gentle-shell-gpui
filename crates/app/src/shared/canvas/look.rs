@@ -14,19 +14,19 @@ use gpui_kit::*;
 use crate::shared::ui;
 
 /// A card's corner radius (px at 100 %).
-pub(super) const CARD_RADIUS: f32 = 12.;
+pub const CARD_RADIUS: f32 = 12.;
 /// A group container's corner radius.
-pub(super) const GROUP_RADIUS: f32 = 16.;
+pub const GROUP_RADIUS: f32 = 16.;
 /// The icon badge's side.
-pub(super) const BADGE: f32 = 26.;
+pub const BADGE: f32 = 26.;
 /// An open arrowhead's length and half-width (px at 100 %).
-pub(super) const ARROW_LEN: f32 = 8.;
-pub(super) const ARROW_HALF: f32 = 4.5;
+pub const ARROW_LEN: f32 = 8.;
+pub const ARROW_HALF: f32 = 4.5;
 /// An edge's stroke width at 100 %.
-pub(super) const EDGE_WIDTH: f32 = 1.5;
+pub const EDGE_WIDTH: f32 = 1.5;
 
 /// The bundled icon a diagram element names (`gentle_core::genui::style::ICONS`).
-pub(super) fn icon(name: &str) -> Option<IconName> {
+pub fn icon(name: &str) -> Option<IconName> {
     let path = format!("icons/{name}.svg");
     IconName::ALL
         .iter()
@@ -35,34 +35,34 @@ pub(super) fn icon(name: &str) -> Option<IconName> {
 }
 
 /// An element's tone: its `color`, else `fallback` (its kind's).
-pub(super) fn tone(color: Option<Tint>, fallback: Hsla) -> Hsla {
+pub fn tone(color: Option<Tint>, fallback: Hsla) -> Hsla {
     color.map_or(fallback, ui::tint)
 }
 
 /// A card's fill: the surface washed with its tone.
-pub(super) fn fill(tone: Hsla) -> Hsla {
+pub fn fill(tone: Hsla) -> Hsla {
     ui::surface().blend(tone.opacity(0.14))
 }
 
 /// A card's fill under the pointer: the hover surface washed like [`fill`],
 /// so the card lifts a step and keeps its tint.
-pub(super) fn hover_fill(tone: Hsla) -> Hsla {
+pub fn hover_fill(tone: Hsla) -> Hsla {
     ui::surface_hover().blend(tone.opacity(0.14))
 }
 
 /// A card's hairline in its tone.
-pub(super) fn edge_color(tone: Hsla) -> Hsla {
+pub fn edge_color(tone: Hsla) -> Hsla {
     tone.opacity(0.55)
 }
 
 /// What sits on a solid tone (a badge's icon): the floating surface, dark on
 /// dark themes and light on light ones, so it reads on any tone.
-pub(super) fn on_tone() -> Hsla {
+pub fn on_tone() -> Hsla {
     ui::popover_bg()
 }
 
 /// The soft drop shadow under cards (scaled with the canvas).
-pub(super) fn shadow(s: f32) -> Vec<BoxShadow> {
+pub fn shadow(s: f32) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: hsla(0., 0., 0., 0.28),
         offset: point(px(0.), px(3. * s)),
@@ -74,7 +74,7 @@ pub(super) fn shadow(s: f32) -> Vec<BoxShadow> {
 
 /// A card at canvas scale `s` in `tone`: tinted fill, colored hairline,
 /// rounded corners and the shadow. Callers add size, padding and content.
-pub(super) fn card(tone: Hsla, s: f32) -> Div {
+pub fn card(tone: Hsla, s: f32) -> Div {
     div()
         .bg(fill(tone))
         .border_1()
@@ -84,7 +84,7 @@ pub(super) fn card(tone: Hsla, s: f32) -> Div {
 }
 
 /// The solid icon badge (side `size`·`s`) in `tone`, `icon` on it.
-pub(super) fn badge(tone: Hsla, icon: IconName, size: f32, s: f32) -> Div {
+pub fn badge(tone: Hsla, icon: IconName, size: f32, s: f32) -> Div {
     div()
         .flex_none()
         .size(px(size * s))
@@ -101,17 +101,17 @@ pub(super) fn badge(tone: Hsla, icon: IconName, size: f32, s: f32) -> Div {
 }
 
 /// A group container's fill and hairline in `tone`.
-pub(super) fn group_fill(tone: Hsla) -> Hsla {
+pub fn group_fill(tone: Hsla) -> Hsla {
     tone.opacity(0.07)
 }
 
-pub(super) fn group_border(tone: Hsla) -> Hsla {
+pub fn group_border(tone: Hsla) -> Hsla {
     tone.opacity(0.42)
 }
 
 /// A group's label tag (top-left inside the container): `label` in caps on
 /// its tone, with `icon` before it when given.
-pub(super) fn group_tag(tone: Hsla, label: &str, icon: Option<IconName>, s: f32) -> Div {
+pub fn group_tag(tone: Hsla, label: &str, icon: Option<IconName>, s: f32) -> Div {
     div()
         .flex()
         .items_center()
@@ -133,7 +133,7 @@ pub(super) fn group_tag(tone: Hsla, label: &str, icon: Option<IconName>, s: f32)
 
 /// An edge label's pill: on the canvas color (the line breaks around it)
 /// with a faint hairline.
-pub(super) fn label_pill(s: f32) -> Div {
+pub fn label_pill(s: f32) -> Div {
     div()
         .px(px(6. * s))
         .py(px(1.5 * s))
@@ -147,14 +147,14 @@ pub(super) fn label_pill(s: f32) -> Div {
 }
 
 /// An edge's default color: soft enough that the cards lead.
-pub(super) fn line() -> Hsla {
+pub fn line() -> Hsla {
     ui::muted().opacity(0.85)
 }
 
 /// The two strokes of an open chevron arrowhead ending at `tip`, pointing
 /// along `dir` (a unit vector), at scale `s`: the polyline `left → tip →
 /// right`.
-pub(super) fn chevron(tip: Point<Pixels>, dir: (f32, f32), s: f32) -> [Point<Pixels>; 3] {
+pub fn chevron(tip: Point<Pixels>, dir: (f32, f32), s: f32) -> [Point<Pixels>; 3] {
     let (dx, dy) = dir;
     let (len, half) = (ARROW_LEN * s, ARROW_HALF * s);
     let back = point(tip.x - px(dx * len), tip.y - px(dy * len));

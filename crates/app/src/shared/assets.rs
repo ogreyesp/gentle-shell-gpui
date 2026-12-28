@@ -191,7 +191,7 @@ gpui_kit::assets::icon_assets!(
 );
 
 // The icons a diagram element may name (`gentle_core::genui::style::ICONS`,
-// kept in step: `genui::look::icon` finds them by path).
+// kept in step: `canvas::look::icon` finds them by path).
 gpui_kit::assets::icon_assets!(
     DiagramIcons,
     [

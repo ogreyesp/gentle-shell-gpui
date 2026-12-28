@@ -38,7 +38,6 @@ mod form;
 mod html;
 mod kanban;
 mod live;
-mod look;
 mod mermaid;
 pub mod mode;
 mod motion;
@@ -77,6 +76,7 @@ pub use share::diagram_places;
 pub use store::StoreDir;
 pub use templates::{TemplatesEvent, TemplatesView};
 
+use crate::shared::canvas::look;
 use crate::shared::language;
 
 /// The id of the app's own todo checklist (never a `gentle_ui` id: those

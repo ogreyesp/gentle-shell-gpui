@@ -9,15 +9,14 @@ use gentle_core::genui::layout::{self, Rect};
 use gpui_kit::*;
 
 use super::diagram::{DiagramEvent, DiagramView, Drag, MAX_ZOOM, MIN_ZOOM, Selection, snap};
-use super::motion::ViewTween;
-use super::paint::minimap_fit;
+pub(super) use crate::shared::canvas::ZOOM_STEP;
+use crate::shared::canvas::motion::ViewTween;
+use crate::shared::canvas::paint::minimap_fit;
 
 /// A press that moves less than this (px) is a click, not a drag.
 const CLICK_SLOP: f32 = 3.;
 /// How close (px) a click must be to an edge to pick it.
 const EDGE_PICK: f32 = 6.;
-/// Zoom buttons' step.
-pub(super) const ZOOM_STEP: f32 = 1.25;
 
 impl DiagramView {
     /// Pixels per diagram unit: the zoom times the interface size.

@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use gentle_core::genui::export::{self, Format, Palette};
 use gentle_core::genui::refs::CodeRef;
-use gentle_core::genui::style::Tint;
 use gentle_core::genui::template::Template;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -23,6 +22,7 @@ use serde_json::Value;
 use super::diagram::DiagramEvent;
 use super::store;
 use crate::features::browser::CardGeometry;
+use crate::shared::canvas::picture::{self, palette, svg_size};
 use crate::shared::{language, ui};
 
 /// How long a code ref's "is the file there" answer is trusted.
@@ -120,39 +120,6 @@ pub enum Action {
     Template,
 }
 
-/// A theme color as CSS hex.
-fn hex(color: Hsla) -> String {
-    let c = Rgba::from(color);
-    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
-}
-
-/// Drawn exports in the theme's colors, as the surface looks.
-fn palette() -> Palette {
-    Palette {
-        background: hex(ui::surface()),
-        surface: hex(ui::raised()),
-        text: hex(ui::fg()),
-        muted: hex(ui::muted()),
-        border: hex(ui::border_strong()),
-        accent: hex(ui::accent()),
-        series: [
-            ui::info(),
-            ui::accent(),
-            ui::success(),
-            ui::warning(),
-            ui::champagne(),
-            ui::petal(),
-            ui::danger(),
-            ui::muted(),
-        ]
-        .map(hex)
-        .to_vec(),
-        tints: Tint::ALL.map(|tint| hex(ui::tint(tint))),
-        font: "sans-serif".into(),
-    }
-}
-
 /// The export's bytes: text, or a PNG drawn from the SVG at 2×.
 fn bytes(source: &Source, format: Format, palette: &Palette) -> Result<Vec<u8>, String> {
     // A diagram of an answer is its source and what was drawn from it.
@@ -168,24 +135,7 @@ fn bytes(source: &Source, format: Format, palette: &Palette) -> Result<Vec<u8>, 
         return Ok(text.into_bytes());
     }
     let size = svg_size(&text).ok_or("the picture has no size")?;
-    crate::shared::backdrop::preview::rasterize_at(
-        &text,
-        ((size.0 * 2.) as u32, (size.1 * 2.) as u32),
-        2.,
-    )?
-    .encode_png()
-    .map_err(|e| e.to_string())
-}
-
-/// The `width` and `height` of an SVG's root element.
-fn svg_size(svg: &str) -> Option<(f32, f32)> {
-    let open = &svg[svg.find("<svg")?..];
-    let open = &open[..open.find('>')?];
-    let attribute = |name: &str| -> Option<f32> {
-        let start = open.find(&format!(" {name}=\""))? + name.len() + 3;
-        open[start..].split('"').next()?.parse().ok()
-    };
-    Some((attribute("width")?, attribute("height")?))
+    picture::png(&text, size, 2.)
 }
 
 /// Where Save starts: the project's `docs/` when there is one.
@@ -536,7 +486,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::super::diagram::DiagramEvent;
-    use super::{Action, Source, bytes, hex, palette, run, svg_size};
+    use super::{Action, Source, bytes, palette, run, svg_size};
+    use crate::shared::canvas::picture::hex;
 
     /// A stand-in for a surface: what `run` reports back to it.
     struct Probe;

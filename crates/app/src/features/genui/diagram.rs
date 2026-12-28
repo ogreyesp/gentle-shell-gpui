@@ -14,17 +14,11 @@ use gentle_core::genui::{self, Outcome, Snapshot};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
-use super::motion::{Arrival, ViewTween};
+use super::motion::Arrival;
+use crate::shared::canvas::motion::ViewTween;
+pub(super) use crate::shared::canvas::{MAX_ZOOM, MIN_ZOOM, READABLE_ZOOM, snap};
 use crate::shared::language;
 
-/// Zoom limits, as a factor of the interface size.
-pub(super) const MIN_ZOOM: f32 = 0.2;
-pub(super) const MAX_ZOOM: f32 = 2.5;
-/// The automatic fit doesn't go below this: labels stay readable.
-pub(super) const READABLE_ZOOM: f32 = 0.6;
-/// Dragged and added nodes snap to this grid (diagram units); the
-/// background's dots mark it.
-pub(super) const GRID: f32 = 20.;
 /// Undo keeps this many steps.
 const UNDO_DEPTH: usize = 100;
 
@@ -941,9 +935,4 @@ impl DiagramView {
         }
         cx.notify();
     }
-}
-
-/// The nearest grid line.
-pub(super) fn snap(v: f32) -> f32 {
-    (v / GRID).round() * GRID
 }

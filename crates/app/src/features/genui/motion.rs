@@ -1,7 +1,8 @@
 //! What moves on a generative UI surface and when it may.
 //!
 //! - Diagrams: the agent's new version easing in over the previous one
-//!   ([`Arrival`]), the viewport easing to a fit or zoom ([`ViewTween`]), and
+//!   ([`Arrival`]), the viewport easing to a fit or zoom (the canvas'
+//!   `ViewTween`), and
 //!   the marching dashes of async and data edges; see [`frame_delay`].
 //! - Panels: a value tween (charts, [`Tween`]) and glides (rows and cards
 //!   sliding to a new place, new ones fading in, [`Glides`]).
@@ -18,9 +19,10 @@ use gentle_core::genui::diagram::{Diagram, EdgeStyle, Node};
 use gentle_core::genui::layout::{Cubic, EdgePath, Layout, Point as P, Rect};
 use gentle_core::genui::style::Tint;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use gpui_kit::{App, Point, Styled, Window, ease_out_quint, point, rems};
+use gpui_kit::{App, Styled, Window, ease_out_quint, rems};
 
 use crate::shared::backdrop::{self, Motion};
+use crate::shared::canvas::motion::{TWEEN_FRAME, ease_out, fraction};
 use crate::shared::ui;
 
 /// Whether looping or decorative motion may run: the window lets it
@@ -42,23 +44,11 @@ pub(super) fn allowed(window: &Window, cx: &App) -> bool {
 
 /// How long the agent's update takes to ease in.
 const ARRIVAL: Duration = Duration::from_millis(300);
-/// How long a fit or a zoom button takes.
-const VIEW: Duration = Duration::from_millis(260);
-/// The frame pace while something tweens.
-const TWEEN_FRAME: Duration = Duration::from_millis(16);
 /// Marching dashes' pace by motion setting (~30 and ~12 fps).
 const MARCH_SMOOTH: Duration = Duration::from_millis(33);
 const MARCH_CALM: Duration = Duration::from_millis(83);
 /// How fast dashes march (diagram units per second).
 pub(super) const MARCH_SPEED: f32 = 24.;
-
-pub(super) fn ease_out(t: f32) -> f32 {
-    1. - (1. - t.clamp(0., 1.)).powi(3)
-}
-
-fn fraction(start: Instant, length: Duration, now: Instant) -> f32 {
-    (now.saturating_duration_since(start).as_secs_f32() / length.as_secs_f32()).min(1.)
-}
 
 /// The next frame a diagram needs, or `None` to stay idle. Tweens run to
 /// their end (they are short); marching dashes only while some are on
@@ -84,39 +74,6 @@ pub(super) fn frame_delay(
         Motion::Fluid | Motion::Smooth => MARCH_SMOOTH,
         _ => MARCH_CALM,
     })
-}
-
-/// A fit or zoom button easing the viewport.
-pub(super) struct ViewTween {
-    start: Instant,
-    from: (Point<f32>, f32),
-    to: (Point<f32>, f32),
-}
-
-impl ViewTween {
-    pub fn new(from: (Point<f32>, f32), to: (Point<f32>, f32), now: Instant) -> Self {
-        Self {
-            start: now,
-            from,
-            to,
-        }
-    }
-
-    pub fn target(&self) -> (Point<f32>, f32) {
-        self.to
-    }
-
-    /// The pan and zoom at `now`, and whether it's over.
-    pub fn at(&self, now: Instant) -> ((Point<f32>, f32), bool) {
-        let t = fraction(self.start, VIEW, now);
-        let e = ease_out(t);
-        let mix = |a: f32, b: f32| a + (b - a) * e;
-        let pan = point(
-            mix(self.from.0.x, self.to.0.x),
-            mix(self.from.0.y, self.to.0.y),
-        );
-        ((pan, mix(self.from.1, self.to.1)), t >= 1.)
-    }
 }
 
 /// The agent's new version easing in: kept nodes slide from where they
@@ -530,15 +487,5 @@ mod tests {
         assert_eq!(arrival.edge("b->c", &nl.edges[1], 0.5).1, 0.5);
         // Nothing changed: no arrival.
         assert!(Arrival::between_at(&new, &nl, &new, &nl, now).is_none());
-    }
-
-    #[test]
-    fn view_tween_ends_on_its_target() {
-        let now = Instant::now();
-        let tween = ViewTween::new((point(0., 0.), 1.), (point(100., -50.), 2.), now);
-        assert_eq!(tween.at(now), ((point(0., 0.), 1.), false));
-        let (end, done) = tween.at(now + VIEW);
-        assert!(done);
-        assert_eq!(end, tween.target());
     }
 }
