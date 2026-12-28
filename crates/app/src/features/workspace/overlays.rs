@@ -244,6 +244,7 @@ impl Workspace {
             PaletteAction::Memory => self.open_memory(None, Default::default(), window, cx),
             PaletteAction::Docs => self.open_docs(window, cx),
             PaletteAction::Project => self.open_shown_project(window, cx),
+            PaletteAction::Library => self.open_shown_library(window, cx),
             PaletteAction::History => {
                 let cwd = self.active_cwd(cx);
                 self.open_history(cwd, window, cx)

@@ -482,6 +482,7 @@ impl Workspace {
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
             PaneKind::Project => factories.project,
+            PaneKind::Artifacts => factories.artifacts,
             PaneKind::Table => factories.table,
             PaneKind::Agent | PaneKind::Surface | PaneKind::Browser => None,
         };
@@ -600,6 +601,7 @@ impl Workspace {
         }
         self.panes.insert(id, pane);
         self.follow_project(id, window, cx);
+        self.follow_library(id, window, cx);
         self.follow_table(id, window, cx);
         Some(id)
     }
@@ -908,6 +910,7 @@ impl Workspace {
             | PaneKind::Canvas
             | PaneKind::Tower
             | PaneKind::Project
+            | PaneKind::Artifacts
             | PaneKind::Table => self.new_factory_pane(kind, target, window, cx),
         }
     }
@@ -1014,6 +1017,15 @@ impl Workspace {
                 }
                 let cwd = saved.cwd.clone();
                 return self.new_factory_pane_at(PaneKind::Project, cwd, &root, window, cx);
+            }
+            // What it lists doesn't need its folder; one for each too.
+            PaneKind::Artifacts => {
+                PaneFactories::get(cx).artifacts.as_ref()?;
+                if self.has_library(&saved.cwd, cx) {
+                    return None;
+                }
+                let cwd = saved.cwd.clone();
+                return self.new_factory_pane_at(PaneKind::Artifacts, cwd, &root, window, cx);
             }
             PaneKind::Tower => {
                 PaneFactories::get(cx).tower.as_ref()?;
@@ -1376,9 +1388,12 @@ impl Workspace {
                 }
                 // Neither a browser page nor a surface is created by
                 // duplicating an existing one, and a folder has one project
-                // screen.
+                // screen and one library.
                 let kind = match pane.item.kind {
-                    PaneKind::Browser | PaneKind::Surface | PaneKind::Project => PaneKind::Agent,
+                    PaneKind::Browser
+                    | PaneKind::Surface
+                    | PaneKind::Project
+                    | PaneKind::Artifacts => PaneKind::Agent,
                     kind => kind,
                 };
                 let target = match (kind, &pane.path) {
@@ -1940,9 +1955,11 @@ impl Workspace {
                 names(&unsaved),
                 language::text(cx, "workspace.close.unsaved.lost"),
             );
-            // The project's switches are applied, not saved with a key.
+            // The project's switches are applied, and a form of the library
+            // is sent: neither is saved with a key.
             let saves = |pane: &Pane| {
-                pane.item.kind != PaneKind::Project && unsaved.contains(&(pane.item.title)(cx))
+                let kept = [PaneKind::Project, PaneKind::Surface].contains(&pane.item.kind);
+                !kept && unsaved.contains(&(pane.item.title)(cx))
             };
             if self.panes.values().any(saves) {
                 line.push_str(&format!(
@@ -2307,7 +2324,7 @@ impl Workspace {
 }
 
 /// Whether an agent in `cwd` can resume the conversation `file`.
-pub(super) fn may_resume(file: &Path, cwd: &Path) -> bool {
+pub(in crate::features) fn may_resume(file: &Path, cwd: &Path) -> bool {
     // WSL reports a distro path, not a path Windows can check.
     matches!(
         crate::features::backend::for_tab(cwd),

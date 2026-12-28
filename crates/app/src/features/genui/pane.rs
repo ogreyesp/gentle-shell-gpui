@@ -1,16 +1,23 @@
 //! A surface in a pane of the workspace: the second place a surface away
 //! from its conversation can be (`apart.rs`), drawn from the same live view.
 //! The pane is never the agent's: closing it only brings the surface back,
-//! and while the conversation isn't loaded it waits for it, saying so.
+//! and while the conversation isn't loaded it shows what the project's
+//! library keeps of it (`saved.rs`), else it waits for it, saying so. One
+//! opened from the library can be in a window of its own instead.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use gentle_core::artifacts::Key;
+use gentle_core::tabular::Plain;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::saved::Saved;
 use super::{HtmlView, MERMAID, Surface, TODO_BOARD, TODO_SURFACE};
+use crate::features::workspaces::root_key;
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -24,6 +31,15 @@ pub enum SurfacePaneEvent {
     Changed,
     /// Show the surface's conversation, open again if it was closed.
     Open,
+    /// The library's goes to a window of its own, or to a pane.
+    ToWindow,
+    ToPane,
+    /// Open these rows of the library's in the viewer of tables.
+    Table(Plain),
+    /// Open this page in the in-app browser (the user confirmed).
+    Web(String),
+    /// Tell the user, where the surface is (`Err`: it wasn't done).
+    Say(Result<String, String>),
 }
 
 /// Run once the pane was closed, for the session to take the surface back.
@@ -36,8 +52,10 @@ pub fn is_surface_id(id: &str) -> bool {
     !id.is_empty() && (!id.contains(':') || own)
 }
 
-enum Shown {
+pub(super) enum Shown {
     Live(Surface, Left),
+    /// What the library keeps of it.
+    Saved(Box<Saved>),
     /// Its conversation isn't loaded in any tab.
     Waiting,
     /// It is, without the surface: that part of it isn't.
@@ -45,13 +63,17 @@ enum Shown {
 }
 
 pub struct SurfacePane {
-    id: String,
+    pub(super) id: String,
+    /// The project's, once its pane has a place: its library's.
+    pub(super) folder: Option<PathBuf>,
     /// The conversation's file; `None` until it has one, or on another
     /// machine: it can't be opened again.
-    file: Option<PathBuf>,
+    pub(super) file: Option<PathBuf>,
     /// What the surface was called when last seen.
-    title: String,
-    shown: Shown,
+    pub(super) title: String,
+    /// It is in a window of its own.
+    pub(super) in_window: bool,
+    pub(super) shown: Shown,
     focus: FocusHandle,
 }
 
@@ -61,12 +83,53 @@ impl SurfacePane {
     /// A pane for the surface `id` of the conversation saved in `file`, which
     /// waits for it until it is given.
     pub fn new(id: String, file: Option<PathBuf>, title: String, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, cx| this.keep(cx)).detach();
+        // Quitting exits before anything is released.
+        cx.on_app_quit(|this, cx| {
+            this.keep(cx);
+            async {}
+        })
+        .detach();
         Self {
             id,
+            folder: None,
             file,
             title,
+            in_window: false,
             shown: Shown::Waiting,
             focus: cx.focus_handle(),
+        }
+    }
+
+    /// The project it is of.
+    pub fn set_folder(&mut self, folder: PathBuf) {
+        self.folder = Some(folder);
+    }
+
+    pub fn folder(&self) -> Option<&PathBuf> {
+        self.folder.as_ref()
+    }
+
+    /// It goes to a window of its own, or to a pane.
+    pub fn set_in_window(&mut self, in_window: bool, cx: &mut Context<Self>) {
+        self.in_window = in_window;
+        if let Some(surface) = self.surface().cloned() {
+            surface.set_apart(true, !in_window, cx);
+        }
+    }
+
+    /// `other`, with the live surface, takes this one's place.
+    pub fn give_way(&mut self, other: &Entity<SurfacePane>, cx: &mut Context<Self>) {
+        if let Some(live) = other.read(cx).surface().cloned() {
+            self.hand_over(&live, cx);
+        }
+    }
+
+    fn surface(&self) -> Option<&Surface> {
+        match &self.shown {
+            Shown::Live(surface, _) => Some(surface),
+            Shown::Saved(saved) => Some(&saved.surface),
+            Shown::Waiting | Shown::Missing => None,
         }
     }
 
@@ -74,28 +137,42 @@ impl SurfacePane {
         &self.id
     }
 
+    /// Whether it is the surface the library keeps as `which`.
+    pub fn is_of(&self, which: &Key) -> bool {
+        self.which().is_some_and(|own| {
+            let folder = |of: &Key| root_key(of.folder.clone());
+            (&own.id, &own.file) == (&which.id, &which.file) && folder(&own) == folder(which)
+        })
+    }
+
     pub fn file(&self) -> Option<&PathBuf> {
         self.file.as_ref()
     }
 
-    /// Whether it has no surface yet.
+    /// Whether it has no surface of its conversation yet.
     pub fn waits(&self) -> bool {
         !matches!(self.shown, Shown::Live(..))
     }
 
+    /// Whether there is only a note to read in it.
+    pub fn is_empty(&self) -> bool {
+        self.surface().is_none()
+    }
+
     /// The pane is being closed: the surface goes back to its conversation.
     pub fn leave(&mut self, cx: &mut App) {
-        if let Shown::Live(_, left) = self.set(Shown::Waiting, cx) {
+        if self.is_saved() {
+            self.keep(cx);
+        } else if let Shown::Live(_, left) = self.set(Shown::Waiting, cx) {
             left(cx);
         }
     }
 
     /// The surface's own title, empty when it has none.
     pub fn own_title(&self, cx: &App) -> String {
-        match &self.shown {
-            Shown::Live(surface, _) => surface.title(cx),
-            Shown::Waiting | Shown::Missing => self.title.clone(),
-        }
+        let title = self.surface().map(|surface| surface.title(cx));
+        let title = title.filter(|title| !title.is_empty() || !self.is_saved());
+        title.unwrap_or_else(|| self.title.clone())
     }
 
     pub fn title(&self, cx: &App) -> SharedString {
@@ -113,18 +190,15 @@ impl SurfacePane {
 
     /// What takes the keyboard when the pane gets it.
     pub fn keyboard(&self, cx: &App) -> FocusHandle {
-        let surface = match &self.shown {
-            Shown::Live(surface, _) => surface.focus(cx),
-            Shown::Waiting | Shown::Missing => None,
-        };
+        let surface = self.surface().and_then(|surface| surface.focus(cx));
         surface.unwrap_or_else(|| self.focus.clone())
     }
 
     /// The page it shows, for the workspace to say what is over it: its
     /// native view is drawn above the pane, the cards and the screens.
     pub fn page(&self) -> Option<&Entity<HtmlView>> {
-        match &self.shown {
-            Shown::Live(Surface::Html(page), _) => Some(page),
+        match self.surface() {
+            Some(Surface::Html(page)) => Some(page),
             _ => None,
         }
     }
@@ -134,7 +208,7 @@ impl SurfacePane {
         std::mem::replace(&mut self.shown, shown)
     }
 
-    fn change(&mut self, shown: Shown, cx: &mut Context<Self>) {
+    pub(super) fn change(&mut self, shown: Shown, cx: &mut Context<Self>) {
         self.set(shown, cx);
         cx.emit(SurfacePaneEvent::Changed);
         cx.notify();
@@ -142,6 +216,10 @@ impl SurfacePane {
 
     /// Draw `surface` from now on; `left` tells its session of a close.
     pub(super) fn show(&mut self, surface: Surface, left: Left, cx: &mut Context<Self>) {
+        self.hand_over(&surface, cx);
+        if self.in_window {
+            surface.set_apart(true, false, cx);
+        }
         self.change(Shown::Live(surface, left), cx);
     }
 
@@ -158,9 +236,13 @@ impl SurfacePane {
         self.file = file.map(Path::to_path_buf);
     }
 
-    /// The surface's conversation left its tab: the pane waits for it, unless
-    /// it can't be opened again.
+    /// The surface's conversation left its tab: the pane shows what the
+    /// library keeps of it or waits for it, unless it can't be opened again.
     pub(super) fn wait(&mut self, cx: &mut Context<Self>) {
+        let live = self.surface().cloned();
+        if self.take_from(live.as_ref(), cx) {
+            return;
+        }
         if self.file.is_none() {
             return self.gone(cx);
         }
@@ -169,6 +251,7 @@ impl SurfacePane {
 
     /// The conversation is loaded, and the surface isn't in it.
     pub(super) fn missing(&mut self, cx: &mut Context<Self>) {
+        self.set_loaded(true);
         if matches!(self.shown, Shown::Waiting) {
             self.change(Shown::Missing, cx);
         }
@@ -176,6 +259,7 @@ impl SurfacePane {
 
     /// No tab has the conversation any more.
     pub fn unloaded(&mut self, cx: &mut Context<Self>) {
+        self.set_loaded(false);
         if matches!(self.shown, Shown::Missing) {
             self.change(Shown::Waiting, cx);
         }
@@ -228,15 +312,20 @@ impl Render for SurfacePane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = match &self.shown {
             Shown::Live(surface, _) => surface.view().into_any_element(),
+            Shown::Saved(saved) => self.render_saved(saved, cx),
             Shown::Waiting | Shown::Missing => self.render_note(cx),
         };
         div()
             .size_full()
-            .p_2()
+            // Its window has its own.
+            .when(!self.in_window, |d| d.p_2())
             .track_focus(&self.focus)
             // Enter is the note's button.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.waits() && event.keystroke.key == "enter" && this.focus.is_focused(window) {
+                if this.is_empty()
+                    && event.keystroke.key == "enter"
+                    && this.focus.is_focused(window)
+                {
                     cx.emit(SurfacePaneEvent::Open);
                     cx.stop_propagation();
                 }

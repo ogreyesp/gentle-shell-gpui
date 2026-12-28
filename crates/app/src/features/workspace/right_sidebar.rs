@@ -793,14 +793,36 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The project's screen in the right rail, beside Usage: always there, as
-    /// the title bar's + isn't with vertical tabs.
-    fn project_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.shows_project();
-        let label = language::text(cx, "workspace.menu.project");
+    /// The project's screen and its library in the right rail, beside Usage:
+    /// always there, as the title bar's + isn't with vertical tabs.
+    fn project_buttons(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        [
+            self.screen_button(
+                ("rail-project", "workspace.menu.project"),
+                (PaneKind::Project, self.shows_project()),
+                PaletteAction::Project,
+                cx,
+            ),
+            self.screen_button(
+                ("rail-artifacts", "workspace.menu.library"),
+                (PaneKind::Artifacts, self.shows_library()),
+                PaletteAction::Library,
+                cx,
+            ),
+        ]
+    }
+
+    fn screen_button(
+        &self,
+        (id, label): (&'static str, &'static str),
+        (kind, selected): (PaneKind, bool),
+        action: PaletteAction,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = language::text(cx, label);
         h_flex()
-            .id("rail-project")
-            .debug_selector(|| "rail-project".into())
+            .id(id)
+            .debug_selector(move || id.into())
             .role(Role::Button)
             .aria_label(label.clone())
             .aria_toggled(selected.into())
@@ -816,13 +838,13 @@ impl Workspace {
                     .hover(|d| d.bg(ui::surface_hover()))
             })
             .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(session) = this.agents_overlay_session(cx) {
                     session.update(cx, |session, cx| session.close_agents_panel(cx));
                 }
-                this.toggle_rail_command(PaletteAction::Project, false, window, cx);
+                this.toggle_rail_command(action.clone(), false, window, cx);
             }))
-            .child(Icon::new(PaneKind::Project.icon()))
+            .child(Icon::new(kind.icon()))
             .test_support()
             .into_any_element()
     }
@@ -929,15 +951,15 @@ impl Workspace {
             .map(|tool| self.shortcut_button(tool, placement, cx))
             .collect::<Vec<_>>();
         let mut tools = Vec::new();
-        let mut project = (placement == ToolPlacement::Right).then(|| self.project_button(cx));
+        let mut project = (placement == ToolPlacement::Right).then(|| self.project_buttons(cx));
         for tool in profile.rail_tools(placement, false) {
             tools.push(self.shortcut_button(tool, placement, cx));
             if tool == LayoutTool::Usage {
-                tools.extend(project.take());
+                tools.extend(project.take().into_iter().flatten());
             }
         }
         // With Usage somewhere else, after the rest.
-        tools.extend(project);
+        tools.extend(project.into_iter().flatten());
         rail.child(
             // No scrollbar: the kit's thumb (6–8 px plus its inset) is wider
             // than the 4 px beside the 34 px buttons and would cover them.

@@ -614,6 +614,20 @@ What a folder gives its agents and what it takes (`features/project/view/render.
 
 A press on a row's name opens its details: a panel beside the list from 880 px (at 100 %), over it with a way back below that. It has the row's own switch, its facts and path, and then what the kind has to say: a skill's description and its Markdown, a server's configuration and tools, the text of Gentle Shell's instructions, and of what brings extensions, "When it acts" (`project/view/hooks.rs`): its moments in words, in the order they happen, each with its event in `ui::mono()` and `muted` and the extensions that act then under it; what isn't known goes last, in `warning`. The filter Hooks has that same order for the whole project: a `card` with a heading for each moment and, under it, a row for each name that acts then, which opens its details. Of a server's configuration only what is known to be harmless is shown (`project_inventory/config.rs`); any other value says it is hidden and never reaches the view.
 
+### Library
+
+What a folder's library keeps (`features/artifacts/view/render.rs`; `PaneKind::Artifacts`, `Library` on its tab and in the rail, under the project's). It has the project screen's look, in a pane or in a window of its own (`artifacts/window.rs`, on `screen_bg`).
+
+- Header (`ui::screen_header`): Library, the folder's path in `ui::mono()` cut from the start, and Open in a window (`PictureInPicture2`) or Back to the panel (`Columns2`).
+- Filters: `small` toggles with their counts, only for the kinds there are, which wrap, and a search `field`. The names Name and Updated over the list order it; the one in use is `fg` with its arrow.
+- List: a `card` with rows on hairline `border()` separators. The whole row is a button (`tab_stop`, `surface_hover` on hover): the kind's icon in `info`, the title at 13 px `MEDIUM`, and kind, conversation and how long ago in `text_xs muted`, the day in a tooltip; then a `ghost` `Ellipsis` with the same menu as the right button, whose last entry is `danger`.
+- A look, under the title and only where it is cheap (`view/list.rs`, worked out as the list is read, never while drawing): a board's columns on `well` with their counts, a table's names and two rows at 11 px `ui::mono()`, a checklist's 72 × 4 px bar in `success`, a chart's bars in `info`. Nothing in it moves or is pressed; the other kinds have none.
+- Empty: `Library` in `faint`, that nothing is kept yet and how things get in. Nothing left by the filter or the search is said in the list's place.
+- By its own width at 100 %: the conversation goes under the title below 860 px, the kind too below 680 px, where the header and the filters wrap; below 300 px the filters are a menu and there are no looks.
+- Keyboard: Down goes from the search to the rows; the arrows, Home and End through them; Enter opens and Delete asks to take one out.
+
+One open without its conversation (`genui/saved.rs`) is the surface as always, under a 24 px line in `text_xs muted`: `Library` in `info`, the day of its version, that its live data isn't kept, that its conversation isn't there, and whose it is, cut at the end with the whole of it in a tooltip; at its right, Go to the conversation (`secondary().xsmall()`), its icon under 420 px, and not there when there is nowhere to go.
+
 ### Table viewer
 
 A CSV of any size, or a table of a conversation (`features/table_viewer/view/`; `PaneKind::Table`, `Table` on its tab). The same view in a pane or in a window of its own (`table_viewer/window.rs`, on `screen_bg`). Under a table of an answer, its way in is a `ghost().xsmall()` button in `muted` (`session/view/tables.rs`); an agent's table has it among the tools of its header. What it asks for and gets back is `gentle_core::table_query`; its words, figures and what goes with a question, `gentle_core::table_ask`.

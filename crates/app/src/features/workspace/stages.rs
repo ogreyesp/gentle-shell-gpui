@@ -857,6 +857,7 @@ impl Workspace {
             }
         }
         self.sync_projects(cx);
+        self.sync_libraries(cx);
         // A menu of an agent beside a page opens over it.
         let agents = in_tab.iter().filter_map(|id| self.panes.get(id));
         let mut agents = agents.filter_map(|pane| pane.session.as_ref());
@@ -1790,6 +1791,7 @@ mod tests {
                     _lifecycle: Vec::new(),
                     shell_check: Default::default(),
                     projects: Default::default(),
+                    libraries: Default::default(),
                     tables: Default::default(),
                     notices: cx.new(|_| Notices::default()),
                     renaming: None,

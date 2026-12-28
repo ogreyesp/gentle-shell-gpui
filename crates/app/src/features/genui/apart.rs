@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{TitleBar, WindowExt as _, v_flex};
@@ -15,9 +16,9 @@ use super::form::TextField;
 use super::pane::{Left, SurfacePane, SurfacePaneEvent};
 use super::panel::Body;
 use super::share::PAGE_WINDOWS;
-use super::{DiagramView, GenUi, MERMAID, PanelView, Surface, TODO_BOARD, TODO_SURFACE};
+use super::{DiagramView, GenUi, HtmlView, MERMAID, PanelView, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::features::workspace::{self, ClosePane, CloseTab};
-use crate::shared::{themes, ui};
+use crate::shared::{language, themes, ui};
 
 /// The window's size when the screen has room for it, its smallest, and how
 /// far it opens from the main window's corner (px).
@@ -69,6 +70,49 @@ fn place(main: Bounds<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(at, size)
 }
 
+/// What a window has: a surface of a conversation, or one opened from the
+/// project's library (`saved.rs`), as a pane has it.
+enum Held {
+    Surface(Surface),
+    Pane(Entity<SurfacePane>),
+}
+
+impl Held {
+    fn title(&self, cx: &App) -> String {
+        match self {
+            Self::Surface(surface) => surface.title(cx),
+            Self::Pane(pane) => pane.read(cx).title(cx).to_string(),
+        }
+    }
+
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        match self {
+            Self::Surface(surface) => surface.focus(cx),
+            Self::Pane(pane) => Some(pane.read(cx).keyboard(cx)),
+        }
+    }
+
+    fn page(&self, cx: &App) -> Option<Entity<HtmlView>> {
+        match self {
+            Self::Surface(Surface::Html(page)) => Some(page.clone()),
+            Self::Surface(_) => None,
+            Self::Pane(pane) => pane.read(cx).page().cloned(),
+        }
+    }
+
+    fn view(&self) -> AnyView {
+        match self {
+            Self::Surface(surface) => surface.view(),
+            Self::Pane(pane) => pane.clone().into(),
+        }
+    }
+
+    /// See [`SurfacePane::unsaved`].
+    fn unsaved(&self, cx: &App) -> bool {
+        matches!(self, Self::Pane(pane) if pane.read(cx).unsaved(cx))
+    }
+}
+
 /// Open `surface` in a window near `main`. `opened` runs as it is made,
 /// before anything can close it; `closed` once it is gone, however it was
 /// closed.
@@ -79,12 +123,34 @@ pub fn open(
     closed: impl Fn(WindowId, &mut App) + 'static,
     cx: &mut App,
 ) -> Task<Result<()>> {
+    open_held(Held::Surface(surface), main, opened, closed, cx)
+}
+
+/// The same for one of the project's library.
+pub fn open_pane(
+    pane: Entity<SurfacePane>,
+    main: &Window,
+    opened: impl FnOnce(AnyWindowHandle, &mut App) + 'static,
+    closed: impl Fn(WindowId, &mut App) + 'static,
+    cx: &mut App,
+) -> Task<Result<()>> {
+    let opened = |window: AnyWindowHandle, _, cx: &mut App| opened(window, cx);
+    open_held(Held::Pane(pane), main, opened, closed, cx)
+}
+
+fn open_held(
+    held: Held,
+    main: &Window,
+    opened: impl FnOnce(AnyWindowHandle, WeakEntity<SurfaceWindow>, &mut App) + 'static,
+    closed: impl Fn(WindowId, &mut App) + 'static,
+    cx: &mut App,
+) -> Task<Result<()>> {
     let display = main.display(cx);
     let bounds = display.as_ref().map_or_else(
         || Bounds::centered(None, size(px(SIZE.0), px(SIZE.1)), cx),
         |display| place(main.bounds(), display.visible_bounds()),
     );
-    let title = surface.title(cx);
+    let title = held.title(cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display.map(|display| display.id()),
@@ -101,15 +167,24 @@ pub fn open(
     };
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title(&title);
-        if let Some(focus) = surface.focus(cx) {
+        if let Some(focus) = held.focus(cx) {
             window.focus(&focus, cx);
         }
         let handle = window.window_handle();
         let id = handle.window_id();
+        let pane = match &held {
+            Held::Pane(pane) => Some(pane.downgrade()),
+            Held::Surface(_) => None,
+        };
         // However it is closed, it goes by [`close`].
-        window.on_window_should_close(cx, move |_, cx| {
-            cx.spawn(async move |cx| cx.update(|cx| close(handle, cx)))
-                .detach();
+        window.on_window_should_close(cx, move |window, cx| {
+            let pane = pane.as_ref().and_then(WeakEntity::upgrade);
+            if pane.is_some_and(|pane| pane.read(cx).unsaved(cx)) {
+                ask_to_close(window, cx);
+            } else {
+                cx.spawn(async move |cx| cx.update(|cx| close(handle, cx)))
+                    .detach();
+            }
             false
         });
         ui::set_side_window(id, true, cx);
@@ -119,7 +194,7 @@ pub fn open(
                 closed(id, cx)
             })
             .detach();
-            SurfaceWindow { surface, title }
+            SurfaceWindow { held, title }
         });
         opened(handle, host.downgrade(), cx);
         host
@@ -148,13 +223,42 @@ macro_rules! in_the_main_window {
 /// The window's content. It never reads the session: an entity read while a
 /// window draws takes that window as its own.
 pub struct SurfaceWindow {
-    surface: Surface,
+    held: Held,
     title: String,
+}
+
+/// Close this window, asking first when a form's answers would be lost.
+fn ask_or_close(host: &Entity<SurfaceWindow>, window: &mut Window, cx: &mut App) {
+    if host.read(cx).held.unsaved(cx) {
+        ask_to_close(window, cx);
+    } else {
+        close(window.window_handle(), cx);
+    }
+}
+
+fn ask_to_close(window: &mut Window, cx: &mut App) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let handle = window.window_handle();
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        alert
+            .bg(ui::popover_bg())
+            .title(language::text(cx, "genui.saved.close.title"))
+            .description(language::text(cx, "genui.saved.close.note"))
+            .ok_text(language::text(cx, "genui.saved.close.ok"))
+            .ok_variant(ButtonVariant::Danger)
+            .show_cancel(true)
+            .on_ok(move |_, _, cx| {
+                close(handle, cx);
+                true
+            })
+    });
 }
 
 impl Render for SurfaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.surface.title(cx);
+        let title = self.held.title(cx);
         if title != self.title {
             window.set_window_title(&title);
             self.title = title;
@@ -162,7 +266,10 @@ impl Render for SurfaceWindow {
         let covered = !window.notifications(cx).is_empty()
             || window.has_active_dialog(cx)
             || window.has_active_sheet(cx);
-        self.surface.set_obscured(covered, cx);
+        if let Some(page) = self.held.page(cx) {
+            page.update(cx, |page, cx| page.set_obscured(covered, cx));
+        }
+        let (pane, tab) = (cx.entity(), cx.entity());
         let content = v_flex()
             .size_full()
             .bg(ui::screen_bg())
@@ -170,8 +277,8 @@ impl Render for SurfaceWindow {
             .capture_any_mouse_down(|_, window, _| {
                 crate::features::browser::reclaim_keyboard(window)
             })
-            .on_action(|_: &ClosePane, window, cx| close(window.window_handle(), cx))
-            .on_action(|_: &CloseTab, window, cx| close(window.window_handle(), cx))
+            .on_action(move |_: &ClosePane, window, cx| ask_or_close(&pane, window, cx))
+            .on_action(move |_: &CloseTab, window, cx| ask_or_close(&tab, window, cx))
             .child(TitleBar::new().bg(gpui_kit::transparent_black()))
             .child(
                 div()
@@ -179,7 +286,7 @@ impl Render for SurfaceWindow {
                     .min_h_0()
                     .px_2()
                     .pb_2()
-                    .child(self.surface.view()),
+                    .child(self.held.view()),
             );
         in_the_main_window!(content;
             NewTab, NewTerminalTab, NewCanvasTab, TilePane, SplitRight, SplitDown,
@@ -205,7 +312,7 @@ pub fn close(window: AnyWindowHandle, cx: &mut App) {
             let view = root.read(cx).ok()?.view().clone();
             view.downcast::<SurfaceWindow>().ok()
         });
-        if let Some(Surface::Html(page)) = host.map(|host| host.read(cx).surface.clone()) {
+        if let Some(page) = host.and_then(|host| host.read(cx).held.page(cx)) {
             page.update(cx, |page, cx| page.go_home(cx));
         }
         let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -454,7 +561,7 @@ impl GenUi {
 
     /// `pane` waits for a surface of this conversation, which is loaded: give
     /// it, or say why not. Closed by the agent, or in another place by now,
-    /// the pane goes.
+    /// the pane goes, but for one the library keeps that the agent closed.
     pub fn fill_pane(&mut self, pane: &Entity<SurfacePane>, left: Left, cx: &mut App) {
         let id = pane.read(cx).id().to_string();
         match id.as_str() {
@@ -462,7 +569,14 @@ impl GenUi {
             TODO_BOARD => self.open_todo_board(cx),
             _ => {}
         }
-        if self.bring_forward(&id, cx) || self.ended.contains(&id) {
+        let elsewhere = self.surface(&id).filter(|_| self.is_apart(&id)).cloned();
+        if let Some(surface) = elsewhere {
+            pane.update(cx, |pane, cx| pane.hand_over(&surface, cx));
+        }
+        if self.ended.contains(&id) && !self.is_apart(&id) && pane.read(cx).is_saved() {
+            // The agent closed it, and the library keeps it.
+            pane.update(cx, |pane, cx| pane.missing(cx));
+        } else if self.bring_forward(&id, cx) || self.ended.contains(&id) {
             pane.update(cx, |pane, cx| pane.gone(cx));
         // An answer says the same in an older page: no later one changes it.
         } else if (!self.older || id.starts_with(MERMAID))
@@ -510,7 +624,7 @@ impl GenUi {
             let window = *window;
             let focus = surface.focus(cx);
             let _ = host.update(cx, |host, cx| {
-                host.surface = surface;
+                host.held = Held::Surface(surface);
                 cx.notify();
             });
             // The view that had the keyboard is gone.
