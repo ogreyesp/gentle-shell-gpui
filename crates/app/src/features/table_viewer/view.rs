@@ -142,6 +142,9 @@ pub struct TableView {
     place: Place,
     title: SharedString,
     path: Option<PathBuf>,
+    /// Its rows are what a query of a database gave: nothing here asks for
+    /// them again.
+    result: bool,
     stage: Stage,
     /// The per cent read, when it is known.
     percent: Option<u8>,
@@ -227,6 +230,7 @@ impl TableView {
             // A file's first column tells its rows apart, most times.
             grid: grid::Grid::new(path.is_some(), cx),
             path,
+            result: false,
             stage: Stage::Opening,
             percent: None,
             changed: false,
@@ -255,6 +259,23 @@ impl TableView {
             _told,
             _watch,
         }
+    }
+
+    /// See what a query of a database gives, called `title`, as it comes to
+    /// what `open` returns.
+    pub fn of_result(
+        title: SharedString,
+        open: impl FnOnce(Told) -> Arc<dyn TableData>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let source = Source::Rows {
+            title: title.into(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
+        let mut this = Self::new(source, |_, told| open(told), cx);
+        this.result = true;
+        this
     }
 
     pub fn focus(&self) -> FocusHandle {
@@ -393,6 +414,9 @@ impl TableView {
 
     /// Read it whole again. What it has stays meanwhile.
     fn read_again(&mut self, cx: &mut Context<Self>) {
+        if self.result {
+            return;
+        }
         if self.waits() && !matches!(self.stage, Stage::Failed(_)) {
             return;
         }

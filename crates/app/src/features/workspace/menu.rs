@@ -35,6 +35,7 @@ pub(super) enum SpaceMenuItem {
     NewCanvasTab,
     NewTowerTab,
     Project,
+    Databases,
     NewWorkspace,
     Delete,
 }
@@ -53,6 +54,7 @@ impl SpaceMenuItem {
             Self::NewCanvasTab => ("workspace.menu.new_canvas_tab", IconName::PenTool),
             Self::NewTowerTab => ("workspace.menu.new_tower_tab", IconName::Building2),
             Self::Project => ("workspace.menu.project", PaneKind::Project.icon()),
+            Self::Databases => ("workspace.menu.databases", PaneKind::Database.icon()),
             Self::NewWorkspace => ("workspace.menu.new_workspace", IconName::FolderPlus),
             Self::Delete => ("workspace.menu.delete", IconName::Trash),
         };
@@ -85,13 +87,14 @@ pub(super) fn deferred_item(
 
 /// The items of a workspace's `+` menu ([`Workspace::open_add_menu`]):
 /// without `terminal` New terminal isn't offered; without `resume`,
-/// Continue last session shows greyed; without `project` (another machine's)
-/// its screen isn't offered.
+/// Continue last session shows greyed; without `project` or `databases`
+/// (another machine's) that screen isn't offered.
 pub(super) struct AddMenu {
     pub agent: AddMenuAction,
     pub terminal: Option<AddMenuAction>,
     pub resume: Option<AddMenuAction>,
     pub project: Option<AddMenuAction>,
+    pub databases: Option<AddMenuAction>,
 }
 
 /// Where a workspace menu was opened from: the inline rename field draws in
@@ -227,14 +230,20 @@ impl Workspace {
                     this.open_space_project(index, window, cx);
                 }
             })),
+            databases: Some(Rc::new(move |this, window, cx| {
+                if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
+                    this.open_space_databases(index, window, cx);
+                }
+            })),
         };
         self.open_add_menu("workspace-add-menu", position, actions, window, cx);
     }
 
     /// A workspace's `+` menu, local or on another machine: New agent, New
     /// terminal (when `actions` has one), Continue last session (greyed
-    /// without one) and what its project loads (when `actions` has it). An item closes the menu, then acts once the popup's
-    /// event dispatch is left (it may construct a session and its backend).
+    /// without one), what its project loads and the databases (when `actions`
+    /// has them). An item closes the menu, then acts once the popup's event
+    /// dispatch is left (it may construct a session and its backend).
     pub(super) fn open_add_menu(
         &mut self,
         key: &'static str,
@@ -257,6 +266,7 @@ impl Workspace {
                     terminal,
                     resume,
                     project,
+                    databases,
                 } = actions;
                 let new_agent = item(
                     "workspace.menu.new_agent",
@@ -282,13 +292,16 @@ impl Workspace {
                     menu = menu.item(new_terminal);
                 }
                 menu = menu.item(resume);
-                match project {
-                    Some(project) => {
-                        let item = SpaceMenuItem::Project.item(cx);
-                        menu.item(deferred_item(item, &weak, Some(project)))
+                let screens = [
+                    (SpaceMenuItem::Project, project),
+                    (SpaceMenuItem::Databases, databases),
+                ];
+                for (screen, action) in screens {
+                    if action.is_some() {
+                        menu = menu.item(deferred_item(screen.item(cx), &weak, action));
                     }
-                    None => menu,
                 }
+                menu
             },
             window,
             cx,
@@ -334,6 +347,7 @@ impl Workspace {
         let canvas = weak.clone();
         let tower = weak.clone();
         let project = weak.clone();
+        let databases = weak.clone();
         let new_space = weak.clone();
         let delete = weak;
         let menu = menu
@@ -439,6 +453,14 @@ impl Workspace {
                 .on_click(move |_, window, cx| {
                     let _ =
                         project.update(cx, |this, cx| this.open_space_project(index, window, cx));
+                }),
+        )
+        .item(
+            SpaceMenuItem::Databases
+                .item(cx)
+                .on_click(move |_, window, cx| {
+                    let _ = databases
+                        .update(cx, |this, cx| this.open_space_databases(index, window, cx));
                 }),
         )
         .separator()

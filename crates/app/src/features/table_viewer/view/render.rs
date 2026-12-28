@@ -126,6 +126,7 @@ impl TableView {
                 let (folder, name) = ui::split_path(path);
                 format!("{folder}{name}")
             }
+            None if self.result => language::text(cx, "database.result"),
             None => language::text(cx, "tables.conversation"),
         };
         let text = |key| language::text(cx, key);

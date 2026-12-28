@@ -796,11 +796,43 @@ impl Workspace {
     /// The project's screen in the right rail, beside Usage: always there, as
     /// the title bar's + isn't with vertical tabs.
     fn project_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.shows_project();
         let label = language::text(cx, "workspace.menu.project");
+        self.screen_button(
+            "rail-project",
+            PaneKind::Project,
+            label,
+            self.shows_project(),
+            PaletteAction::Project,
+            cx,
+        )
+    }
+
+    /// The databases, beside what the project loads.
+    fn database_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = language::text(cx, "workspace.menu.databases");
+        self.screen_button(
+            "rail-database",
+            PaneKind::Database,
+            label,
+            self.shows_databases(),
+            PaletteAction::Database,
+            cx,
+        )
+    }
+
+    /// The button of a screen that is a pane, `selected` while it shows.
+    fn screen_button(
+        &self,
+        id: &'static str,
+        kind: PaneKind,
+        label: String,
+        selected: bool,
+        action: PaletteAction,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         h_flex()
-            .id("rail-project")
-            .debug_selector(|| "rail-project".into())
+            .id(id)
+            .debug_selector(move || id.into())
             .role(Role::Button)
             .aria_label(label.clone())
             .aria_toggled(selected.into())
@@ -816,13 +848,13 @@ impl Workspace {
                     .hover(|d| d.bg(ui::surface_hover()))
             })
             .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(session) = this.agents_overlay_session(cx) {
                     session.update(cx, |session, cx| session.close_agents_panel(cx));
                 }
-                this.toggle_rail_command(PaletteAction::Project, false, window, cx);
+                this.toggle_rail_command(action.clone(), false, window, cx);
             }))
-            .child(Icon::new(PaneKind::Project.icon()))
+            .child(Icon::new(kind.icon()))
             .test_support()
             .into_any_element()
     }
@@ -929,15 +961,18 @@ impl Workspace {
             .map(|tool| self.shortcut_button(tool, placement, cx))
             .collect::<Vec<_>>();
         let mut tools = Vec::new();
-        let mut project = (placement == ToolPlacement::Right).then(|| self.project_button(cx));
+        let mut screens = match placement {
+            ToolPlacement::Right => vec![self.project_button(cx), self.database_button(cx)],
+            _ => Vec::new(),
+        };
         for tool in profile.rail_tools(placement, false) {
             tools.push(self.shortcut_button(tool, placement, cx));
             if tool == LayoutTool::Usage {
-                tools.extend(project.take());
+                tools.append(&mut screens);
             }
         }
         // With Usage somewhere else, after the rest.
-        tools.extend(project);
+        tools.append(&mut screens);
         rail.child(
             // No scrollbar: the kit's thumb (6–8 px plus its inset) is wider
             // than the 4 px beside the 34 px buttons and would cover them.

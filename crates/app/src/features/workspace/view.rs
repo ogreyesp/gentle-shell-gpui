@@ -1277,8 +1277,8 @@ pub(super) fn title_button(id: &'static str, icon: IconName) -> ActionButton {
     ActionButton::new(id).ghost().xsmall().icon(Icon::new(icon))
 }
 
-/// The new-tab menu (Agent, Terminal, Canvas, Project, Tower), shared by the title
-/// bar's + and the vertical navigator's.
+/// The new-tab menu (Agent, Terminal, Canvas, Project, Databases, Tower),
+/// shared by the title bar's + and the vertical navigator's.
 pub(super) fn new_tab_menu(
     menu: PopupMenu,
     weak: WeakEntity<Workspace>,
@@ -1291,7 +1291,7 @@ pub(super) fn new_tab_menu(
         })
     };
     let (agent, terminal, canvas) = (weak.clone(), weak.clone(), weak.clone());
-    let (project, tower) = (weak.clone(), weak);
+    let (project, databases, tower) = (weak.clone(), weak.clone(), weak);
     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
@@ -1339,6 +1339,17 @@ pub(super) fn new_tab_menu(
             )
             .on_click(move |_, window, cx| {
                 let _ = project.update(cx, |this, cx| this.open_shown_project(window, cx));
+            }),
+        )
+        .item(
+            item(
+                PaneKind::Database.icon(),
+                language::text(cx, "workspace.new_tab.databases"),
+                language::text(cx, "workspace.new_tab.databases_why"),
+                None,
+            )
+            .on_click(move |_, window, cx| {
+                let _ = databases.update(cx, |this, cx| this.open_databases(window, cx));
             }),
         )
         .item(
@@ -1508,6 +1519,7 @@ pub(super) mod tests {
                     shell_check: Default::default(),
                     projects: Default::default(),
                     tables: Default::default(),
+                    databases: Default::default(),
                     notices: cx.new(|_| Notices::default()),
                     renaming: None,
                     surge: None,
@@ -4312,6 +4324,7 @@ exec /bin/cat >/dev/null
                         shell_check: Default::default(),
                         projects: Default::default(),
                         tables: Default::default(),
+                        databases: Default::default(),
                         pane_mode: false,
                         pane_mode_focus: cx.focus_handle(),
                         leader: None,

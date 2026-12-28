@@ -278,6 +278,13 @@ impl Workspace {
             }
         });
         let (Some(tree), Some(&focused)) = (tree, reopened.first()) else {
+            // The databases open again since are the ones there are.
+            let mut slots = closed.layout.leaves().into_iter();
+            if slots
+                .any(|slot| matches!(slot, Slot::Closed(saved) if saved.kind == PaneKind::Database))
+            {
+                return self.open_databases(window, cx);
+            }
             // A project's screen opened again since is the one it has.
             let project = closed
                 .layout
@@ -590,6 +597,7 @@ mod tests {
                     shell_check: Default::default(),
                     projects: Default::default(),
                     tables: Default::default(),
+                    databases: Default::default(),
                     notices: cx.new(|_| Notices::default()),
                     renaming: None,
                     surge: None,

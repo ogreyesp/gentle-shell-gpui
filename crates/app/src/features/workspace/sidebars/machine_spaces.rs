@@ -394,8 +394,8 @@ impl MachineSpaces {
 
 /// The items of a machine workspace's right-click menu, in order (`None`: a
 /// separator): a local workspace's, but Project group… (local groups) and
-/// New canvas tab, New tower tab and the project's screen (they run on, or
-/// read, this computer); Move up / Move down after Badge…; New terminal tab
+/// New canvas tab, New tower tab, the project's screen and the databases
+/// (they run on, or read, this computer); Move up / Move down after Badge…; New terminal tab
 /// only with `terminals`.
 pub(super) fn space_menu(terminals: bool) -> Vec<Option<SpaceMenuItem>> {
     use SpaceMenuItem::*;
@@ -1211,6 +1211,7 @@ impl Workspace {
             terminal,
             resume,
             project: None,
+            databases: None,
         };
         self.open_add_menu(ADD_MENU, position, actions, window, cx);
         self.machine_spaces.add_menu = Some((machine.to_owned(), root.to_owned()));

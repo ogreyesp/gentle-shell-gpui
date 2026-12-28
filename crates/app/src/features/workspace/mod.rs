@@ -57,6 +57,7 @@ mod closed;
 mod command_center;
 mod commands;
 mod continue_last;
+mod databases;
 mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
@@ -796,6 +797,8 @@ pub struct Workspace {
     /// Where each viewer of a table is, and where its table is from
     /// ([`tables`]).
     tables: tables::Tables,
+    /// Where the screen of the databases is ([`databases`]).
+    databases: databases::Databases,
     /// Each tab's opening and activity stamps, by tab id ([`tab_order`]).
     tab_stamps: HashMap<usize, workspaces::TabStamps>,
     /// The latest stamp given, so the next is always later.
@@ -1030,6 +1033,7 @@ impl Workspace {
             shell_check: Default::default(),
             projects: Default::default(),
             tables: Default::default(),
+            databases: Default::default(),
             right_sidebar_focus: cx.focus_handle(),
             _surge_end: None,
             _title_poll: cx.spawn(async move |this, cx| {

@@ -9,6 +9,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
 use crate::features::canvas::CanvasView;
+use crate::features::database;
 use crate::features::files::FileView;
 use crate::features::history::HistoryView;
 use crate::features::project::{self, ProjectView};
@@ -144,6 +145,8 @@ pub fn register(cx: &mut App) {
         Rc::new(|path: PathBuf, _: &mut Window, cx: &mut App| {
             table_viewer::open(path, table_viewer::engine::open, cx)
         });
+    let databases: crate::shared::pane::PaneFactory =
+        Rc::new(|_: PathBuf, _: &mut Window, cx: &mut App| database::open(cx));
     cx.set_global(PaneFactories {
         terminal: Some(terminal),
         file: Some(file),
@@ -154,6 +157,7 @@ pub fn register(cx: &mut App) {
         tower: Some(tower),
         project: Some(project),
         table: Some(table),
+        database: Some(databases),
     });
 }
 

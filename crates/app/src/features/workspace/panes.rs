@@ -483,6 +483,7 @@ impl Workspace {
             PaneKind::Tower => factories.tower,
             PaneKind::Project => factories.project,
             PaneKind::Table => factories.table,
+            PaneKind::Database => factories.database,
             PaneKind::Agent | PaneKind::Surface | PaneKind::Browser => None,
         };
         let Some(factory) = factory else {
@@ -601,6 +602,7 @@ impl Workspace {
         self.panes.insert(id, pane);
         self.follow_project(id, window, cx);
         self.follow_table(id, window, cx);
+        self.follow_databases(id, window, cx);
         Some(id)
     }
 
@@ -908,7 +910,8 @@ impl Workspace {
             | PaneKind::Canvas
             | PaneKind::Tower
             | PaneKind::Project
-            | PaneKind::Table => self.new_factory_pane(kind, target, window, cx),
+            | PaneKind::Table
+            | PaneKind::Database => self.new_factory_pane(kind, target, window, cx),
         }
     }
 
@@ -1014,6 +1017,15 @@ impl Workspace {
                 }
                 let cwd = saved.cwd.clone();
                 return self.new_factory_pane_at(PaneKind::Project, cwd, &root, window, cx);
+            }
+            // One for the app: what it had open is in the app's folder.
+            PaneKind::Database => {
+                PaneFactories::get(cx).database.as_ref()?;
+                if self.has_databases() {
+                    return None;
+                }
+                let cwd = saved.cwd.clone();
+                return self.new_factory_pane_at(PaneKind::Database, cwd, &root, window, cx);
             }
             PaneKind::Tower => {
                 PaneFactories::get(cx).tower.as_ref()?;
@@ -1375,10 +1387,13 @@ impl Workspace {
                     return;
                 }
                 // Neither a browser page nor a surface is created by
-                // duplicating an existing one, and a folder has one project
-                // screen.
+                // duplicating an existing one, a folder has one project
+                // screen, and the app one of databases.
                 let kind = match pane.item.kind {
-                    PaneKind::Browser | PaneKind::Surface | PaneKind::Project => PaneKind::Agent,
+                    PaneKind::Browser
+                    | PaneKind::Surface
+                    | PaneKind::Project
+                    | PaneKind::Database => PaneKind::Agent,
                     kind => kind,
                 };
                 let target = match (kind, &pane.path) {

@@ -287,6 +287,7 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
         PaneKind::Project => "workspace.pane_kind.project",
         PaneKind::Surface => "workspace.pane_kind.surface",
         PaneKind::Table => "workspace.pane_kind.table",
+        PaneKind::Database => "workspace.pane_kind.database",
         PaneKind::Browser => "workspace.pane_kind.browser",
     };
     language::text(cx, key)

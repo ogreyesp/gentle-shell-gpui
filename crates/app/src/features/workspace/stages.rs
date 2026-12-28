@@ -1791,6 +1791,7 @@ mod tests {
                     shell_check: Default::default(),
                     projects: Default::default(),
                     tables: Default::default(),
+                    databases: Default::default(),
                     notices: cx.new(|_| Notices::default()),
                     renaming: None,
                     surge: None,

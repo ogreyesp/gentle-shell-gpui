@@ -7,7 +7,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | Section | What's in it |
 | --- | --- |
 | [How it works](#how-it-works) | One Gentle Shell per tab, and the limits of an RPC host. |
-| [Your workspace](#your-workspace) | Workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, files, tables, Git, the command palette, sessions, instances, what a project loads and notifications. |
+| [Your workspace](#your-workspace) | Workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, files, tables, databases, Git, the command palette, sessions, instances, what a project loads and notifications. |
 | [The conversation](#the-conversation) | Start screen, streaming answers and tool cards, the composer, attachments, session chips, changed files and sounds. |
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
 | [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
@@ -186,6 +186,29 @@ A CSV, TSV, `.tab` or `.psv` file opens in a viewer of its own instead of as tex
 **Ask the agent** leaves a question about the rows selected, or about all those the filters leave, in the composer of the conversation the table is from while it is open, else in the one in front. A few rows go whole and many go as a summary with a sample, which it says before you press it. It is never sent by itself: you finish it.
 
 Its pane comes back with the workspace, with a conversation's table too; filters and order don't. **Open in a window** moves it to its own window and **Back to the panel** brings it back; a viewer in a window is closed with the app.
+
+</details>
+
+### Databases — Tables, their diagram and SQL queries, only to read
+
+Connect to PostgreSQL, MySQL or MariaDB, SQLite or MongoDB, look at what each table has and how they relate, and run queries whose rows open in the table viewer. **Nothing can be changed or deleted from here.** It is a pane, or a window of its own, and there is one for the app.
+
+<details>
+<summary><kbd>More</kbd> <strong>Connections, passwords, the editor and what is kept</strong></summary>
+
+<br>
+
+**To open it**: the database button in the right rail, ⌘K, the **+** menus, or a workspace's right-click menu.
+
+**Connections**: SQLite asks for a file; the others for a server, port, user, password, database and how it is encrypted (not at all, encrypted, or encrypted and checking who answers, with your own authority file if you need it). **Paste address** fills the form from one like `postgres://user:password@server/database`, and **Test** tries it without saving. The password is kept only in your system's keychain and never shown again; without a keychain you are asked each time. When something fails it says what in plain words, with the server's own below. If the user you signed in with could write, a note suggests one that can only read.
+
+**Tables**: at the left, by schema, with a filter and about how many rows each one has. The arrows go through them, left and right fold a schema, and Enter shows a table. **Structure** has its columns with their type, default, comment and keys, which lead to the other table, its indexes and who points to it; for MongoDB, the fields found in a sample of its documents and how many have them. **Data** has its first rows and **Diagram** how they all relate, or one with the ones around it.
+
+**Queries**: as many as you like, each in a tab. The editor offers tables, columns and the words of your database as you write (Ctrl+Space asks for them), in quotes when a name needs them; for MongoDB a query is JSON, `{"collection", "filter", "projection", "sort", "limit"}` or `{"collection", "pipeline"}`, and a new one begins with an example. ⌘↵ (Ctrl+Enter) runs what is selected or the statement the cursor is in, one at a time; it says how long it takes and **Stop** ends it. It brings 10,000 rows at most, or 1,000 or 100,000, and says when there were more. An error marks its place in the text. The rows are the table viewer's: sort, filter, search, summary, groups, export and a window of their own. **Ask the agent** leaves those rows in the composer for you to finish: never the server, the user nor the password.
+
+**What is kept**: the connections, what was open, the text of your queries and the **History** of each connection, which you can search; never a row. After a restart it comes back as it was with **Connect**: nothing connects nor runs by itself. A connection that is lost says so and waits for you.
+
+Not there yet: SSH tunnels, client certificates, and running several statements at once.
 
 </details>
 

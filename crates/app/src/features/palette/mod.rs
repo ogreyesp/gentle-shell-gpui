@@ -39,6 +39,8 @@ pub enum PaletteAction {
     Docs,
     /// What the shown project loads: skills, MCP servers, packages.
     Project,
+    /// The user's databases: tables, diagram and queries, only to read.
+    Database,
     History,
     Devices,
     Settings,
