@@ -5,9 +5,9 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gentle_core::db::model::{DbProblem, RowSink};
 use gentle_core::table_query::{Cell, Column};
@@ -32,7 +32,8 @@ struct Shared {
     /// Nobody holds the link any more.
     closed: AtomicBool,
     /// Its thread is over.
-    ended: AtomicBool,
+    ended: Mutex<bool>,
+    over: Condvar,
 }
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -41,6 +42,23 @@ fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What is told once, when it is; nothing when its thread went before.
 pub type Answer<R> = async_channel::Receiver<R>;
+
+/// A connection on its way out.
+pub struct Leaving(Arc<Shared>);
+
+impl Leaving {
+    /// Waits until it has left its database, with nothing of it running
+    /// there, and no longer than `until`.
+    pub fn wait(&self, until: Instant) {
+        // One that isn't open yet has nothing running.
+        if locked(&self.0.database).is_none() {
+            return;
+        }
+        let ended = locked(&self.0.ended);
+        let left = until.saturating_duration_since(Instant::now());
+        let _ = self.0.over.wait_timeout_while(ended, left, |ended| !*ended);
+    }
+}
 
 impl Link {
     /// Begins to connect. The answer is `None` when it is open.
@@ -70,7 +88,8 @@ impl Link {
                         let _ = tell.try_send(Some(problem));
                     }
                 }
-                own.ended.store(true, Ordering::SeqCst);
+                *locked(&own.ended) = true;
+                own.over.notify_all();
             });
         if let Err(error) = started {
             let _ = failed.try_send(Some(DbProblem::Other(error.to_string())));
@@ -95,10 +114,23 @@ impl Link {
     pub fn stop(&self, run: &Arc<Run>) {
         run.stopped.store(true, Ordering::SeqCst);
         let (shared, run) = (self.shared.clone(), run.clone());
-        shared.insist(move || run.over.load(Ordering::SeqCst), {
-            let run = self.shared.clone();
-            move || run.closed.load(Ordering::SeqCst)
+        self.shared.clone().insist(move |database| {
+            if shared.closed.load(Ordering::SeqCst) {
+                return true;
+            }
+            // While it is told, what runs is this one: it doesn't end its
+            // turn until this is let go.
+            let _telling = locked(&run.telling);
+            if run.begun.load(Ordering::SeqCst) && !run.is_over() {
+                database.cancel();
+            }
+            run.is_over()
         });
+    }
+
+    /// Leaves it, as when it is dropped, to wait for it.
+    pub fn leave(self) -> Leaving {
+        Leaving(self.shared.clone())
     }
 }
 
@@ -106,8 +138,12 @@ impl Drop for Link {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         let own = self.shared.clone();
-        let over = move || own.ended.load(Ordering::SeqCst);
-        self.shared.clone().insist(over, || false);
+        self.shared.clone().insist(move |database| {
+            if !*locked(&own.ended) {
+                database.cancel();
+            }
+            *locked(&own.ended)
+        });
     }
 }
 
@@ -122,24 +158,17 @@ impl Shared {
         }
     }
 
-    /// Tell the database to stop until `over`, on a thread of its own: it may
-    /// take a while to hear.
-    fn insist(
-        self: Arc<Self>,
-        over: impl Fn() -> bool + Send + 'static,
-        given_up: impl Fn() -> bool + Send + 'static,
-    ) {
+    /// `tell` the database to stop until it is over, on a thread of its own:
+    /// it may take a while to hear.
+    fn insist(self: Arc<Self>, tell: impl Fn(&dyn Database) -> bool + Send + 'static) {
         let telling = thread::Builder::new().name("database-stop".into());
         let _ = telling.spawn(move || {
             for _ in 0..TOLD {
-                if over() || given_up() {
+                if *locked(&self.ended) {
                     break;
                 }
                 let database = locked(&self.database).clone();
-                if let Some(database) = database {
-                    database.cancel();
-                }
-                if over() {
+                if database.is_some_and(|database| tell(&*database)) {
                     break;
                 }
                 thread::sleep(AGAIN);
@@ -152,12 +181,19 @@ impl Shared {
 #[derive(Default)]
 pub struct Run {
     stopped: AtomicBool,
+    begun: AtomicBool,
     over: AtomicBool,
+    /// Held while the database is told to stop it.
+    telling: Mutex<()>,
 }
 
 impl Run {
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn is_over(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
     }
 
     /// Do it, unless it was stopped before its turn came. How many rows came,
@@ -172,11 +208,14 @@ impl Run {
             run: self,
             rows: 0,
         };
+        self.begun.store(true, Ordering::SeqCst);
         let ended = match self.is_stopped() {
             true => Err(DbProblem::Cancelled),
             false => run(&mut passing),
         };
         self.over.store(true, Ordering::SeqCst);
+        // Who is telling it to stop has to end before the next one begins.
+        drop(locked(&self.telling));
         (passing.rows, ended)
     }
 }

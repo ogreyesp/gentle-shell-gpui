@@ -72,6 +72,8 @@ pub fn tokens(engine: Engine, text: &str) -> Result<Vec<Token<'_>>, Unclosed> {
     let mysql = engine == Engine::MySql;
     let postgres = engine == Engine::Postgres;
     let mut all: Vec<Token<'_>> = Vec::new();
+    // Where the last `E` text ended, while only comments came after it.
+    let mut escapes: Option<usize> = None;
     let mut at = 0;
     while at < bytes.len() {
         let next = bytes.get(at + 1).copied();
@@ -79,15 +81,21 @@ pub fn tokens(engine: Engine, text: &str) -> Result<Vec<Token<'_>>, Unclosed> {
         let escaped = all.last().is_some_and(|before| {
             before.kind == Kind::Word && before.end() == at && before.text.eq_ignore_ascii_case("e")
         });
+        let escaped = escaped || goes_on(text, escapes, at)?;
         let (kind, end) = match bytes[at] {
             byte if byte.is_ascii_whitespace() || byte == 0x0b => {
                 at += 1;
                 continue;
             }
-            b'-' if next == Some(b'-') && (!mysql || dashes_comment(bytes, at)) => {
-                (Kind::Comment, line_end(bytes, at))
+            // The mark of a file's beginning, for it a blank anywhere.
+            0xef if engine == Engine::Sqlite && bytes[at..].starts_with(b"\xef\xbb\xbf") => {
+                at += 3;
+                continue;
             }
-            b'#' if mysql => (Kind::Comment, line_end(bytes, at)),
+            b'-' if next == Some(b'-') && (!mysql || dashes_comment(bytes, at)) => {
+                (Kind::Comment, line_end(bytes, at, postgres))
+            }
+            b'#' if mysql => (Kind::Comment, line_end(bytes, at, false)),
             b'/' if next == Some(b'*') => {
                 let end = comment_end(bytes, at, postgres).ok_or(Unclosed(at))?;
                 (Kind::Comment, end)
@@ -117,6 +125,9 @@ pub fn tokens(engine: Engine, text: &str) -> Result<Vec<Token<'_>>, Unclosed> {
             }
             _ => (Kind::Mark, at + 1),
         };
+        if kind != Kind::Comment {
+            escapes = (postgres && escaped && kind == Kind::Text).then_some(end);
+        }
         all.push(Token {
             kind,
             text: &text[at..end],
@@ -134,8 +145,23 @@ fn dashes_comment(bytes: &[u8], at: usize) -> bool {
         .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
 }
 
-fn line_end(bytes: &[u8], at: usize) -> usize {
-    let long = bytes[at..].iter().position(|byte| *byte == b'\n');
+/// Whether a text that begins there is more of the `E` one that ended at
+/// `escapes`: PostgreSQL joins two with a new line between them, and the
+/// backslashes of the first are the second's too. Any other two together are
+/// wrong there: nobody guesses how they are cut.
+fn goes_on(text: &str, escapes: Option<usize>, at: usize) -> Result<bool, Unclosed> {
+    let Some(from) = escapes.filter(|_| text.as_bytes()[at] == b'\'') else {
+        return Ok(false);
+    };
+    let between = &text[from..at];
+    let joined = between.contains(['\n', '\r']) && !between.contains("/*");
+    joined.then_some(true).ok_or(Unclosed(at))
+}
+
+/// PostgreSQL ends a line at a lone return too; the others go on.
+fn line_end(bytes: &[u8], at: usize, returns: bool) -> usize {
+    let ends = |byte: &u8| *byte == b'\n' || returns && *byte == b'\r';
+    let long = bytes[at..].iter().position(ends);
     at + long.unwrap_or(bytes.len() - at)
 }
 
@@ -273,6 +299,59 @@ mod tests {
         assert_eq!(kinds(Postgres, "1--1\n2"), [Number, Comment, Number]);
         assert_eq!(kinds(MySql, "# ;\nx"), [Comment, Word]);
         assert_eq!(kinds(Postgres, "a # b"), [Word, Mark, Word]);
+    }
+
+    /// The rules of its own lexer (`scan.l`) that could part from these.
+    #[test]
+    fn postgres_is_cut_as_its_own_lexer_does() {
+        let cut = |text| -> Vec<&str> {
+            cut(Engine::Postgres, text)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect()
+        };
+        for (text, words) in [
+            // An operator ends where a comment begins inside of it.
+            (
+                "1 @--\n2*/*x*/3",
+                &["1", "@", "--", "2", "*", "/*x*/", "3"][..],
+            ),
+            ("--a\rb--c\r\nd", &["--a", "b", "--c", "d"]),
+            ("/*/ */ x", &["/*/ */", "x"]),
+            ("/* /*/ */ */ x", &["/* /*/ */ */", "x"]),
+            ("/***/ x", &["/***/", "x"]),
+            // A dollar goes on a name, and never on a number.
+            ("a$b$'$b$'", &["a$b$", "'$b$'"]),
+            ("1$a$ ' $a$", &["1", "$a$ ' $a$"]),
+            ("$1$a$ ' $a$", &["$", "1", "$a$ ' $a$"]),
+            ("$a$ $b$a$ x", &["$a$ $b$a$", "x"]),
+            ("$é$ $$ ' $é$", &["$é$ $$ ' $é$"]),
+            // Only an `E` by itself keeps the backslashes of its text.
+            (r"aE'\' x", &["aE", r"'\'", "x"]),
+            (r"0x1E'\' x", &["0", "x1E", r"'\'", "x"]),
+            (r"U&'\' x", &["U", "&", r"'\'", "x"]),
+            (r"n'\' x", &["n", r"'\'", "x"]),
+            (r"E'\\' x", &["E", r"'\\'", "x"]),
+            ("E'a'\n'\\'' x", &["E", "'a'", "'\\''", "x"]),
+            ("E'a', '\\' x", &["E", "'a'", ",", "'\\'", "x"]),
+            ("\u{feff}a", &["\u{feff}a"]),
+        ] {
+            assert_eq!(cut(text), words, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_others_have_their_own_blanks_and_lines() {
+        use Kind::*;
+        // One of the marks of a file is a blank for SQLite, where a word
+        // could begin, and a letter for the rest.
+        assert_eq!(cut(Engine::Sqlite, "\u{feff}a"), [(Word, "a")]);
+        assert_eq!(cut(Engine::Sqlite, "a\u{feff}"), [(Word, "a\u{feff}")]);
+        assert_eq!(cut(Engine::MySql, "\u{feff}a"), [(Word, "\u{feff}a")]);
+        for engine in [Engine::Sqlite, Engine::MySql] {
+            assert_eq!(cut(engine, "-- a\rb"), [(Comment, "-- a\rb")]);
+        }
+        assert_eq!(cut(Engine::MySql, "--\u{7f}a"), [(Comment, "--\u{7f}a")]);
     }
 
     #[test]

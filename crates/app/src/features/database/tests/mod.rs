@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 
 use super::drivers::{Database, Secret};
+use super::secrets::NoAddress;
 use super::view::Doors;
 use super::{DatabaseEvent, DatabaseView, store};
 use crate::shared::language;
@@ -135,10 +136,18 @@ pub(crate) struct Fake {
     pub fails: Mutex<Option<DbProblem>>,
     /// Whether what runs waits, and who wakes it.
     held: Mutex<bool>,
+    /// The tables wait too.
+    held_catalog: Mutex<bool>,
+    reading: AtomicUsize,
+    /// What it takes to hear that it has to stop.
+    pub slow: Mutex<Duration>,
+    /// It has more than what it gives.
+    pub too_much: Mutex<bool>,
     wake: Condvar,
     stops: AtomicUsize,
-    /// How many are open now.
+    /// How many are open now, and how many run something.
     pub open: AtomicUsize,
+    pub runs: AtomicUsize,
     /// The rows there are.
     pub rows: AtomicU64,
     /// Those that spoke with it.
@@ -160,9 +169,14 @@ impl Fake {
             limits: Mutex::default(),
             fails: Mutex::default(),
             held: Mutex::default(),
+            held_catalog: Mutex::default(),
+            reading: AtomicUsize::new(0),
+            slow: Mutex::default(),
+            too_much: Mutex::default(),
             wake: Condvar::new(),
             stops: AtomicUsize::new(0),
             open: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
             rows: AtomicU64::new(3),
             threads: Mutex::default(),
         })
@@ -190,10 +204,17 @@ impl Fake {
                 Ok(Arc::new(Opened(connects.clone())))
             }),
             address: Arc::new(|text| {
-                let (_, rest) = text.split_once("postgres://")?;
-                let (user, rest) = rest.split_once(':')?;
-                let (password, rest) = rest.split_once('@')?;
-                let (host, database) = rest.split_once('/')?;
+                let parts = || {
+                    let (_, rest) = text.split_once("postgres://")?;
+                    let (user, rest) = rest.split_once(':')?;
+                    let (password, rest) = rest.split_once('@')?;
+                    let (host, database) = rest.split_once('/')?;
+                    Some((user, password, host, database))
+                };
+                let (user, password, host, database) = parts().ok_or(NoAddress::Other)?;
+                if password.contains('?') {
+                    return Err(NoAddress::Ambiguous);
+                }
                 let to = Connection {
                     engine: Some(Engine::Postgres),
                     host: host.into(),
@@ -202,7 +223,7 @@ impl Fake {
                     database: database.into(),
                     ..Default::default()
                 };
-                Some((to, Some(Secret::new(password))))
+                Ok((to, Some(Secret::new(password))))
             }),
             keep: Arc::new(move |id, secret| {
                 if *keeps.no_keychain.lock().unwrap() {
@@ -230,7 +251,21 @@ impl Fake {
         *self.held.lock().unwrap() = true;
     }
 
+    /// The tables, when they are asked for, wait until they are let go.
+    pub fn hold_catalog(&self) {
+        *self.held_catalog.lock().unwrap() = true;
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.reading.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn stops(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+
     pub fn let_go(&self) {
+        *self.held_catalog.lock().unwrap() = false;
         *self.held.lock().unwrap() = false;
         self.wake.notify_all();
     }
@@ -253,6 +288,12 @@ impl Fake {
 impl Database for Opened {
     fn catalog(&self) -> Result<Catalog, DbProblem> {
         self.0.heard()?;
+        let mut held = self.0.held_catalog.lock().unwrap();
+        while *held {
+            self.0.reading.store(1, Ordering::SeqCst);
+            held = self.0.wake.wait(held).unwrap();
+        }
+        drop(held);
         Ok(self.0.catalog.lock().unwrap().clone())
     }
 
@@ -272,7 +313,9 @@ impl Database for Opened {
         let before = fake.stops.load(Ordering::SeqCst);
         let mut held = fake.held.lock().unwrap();
         while *held {
+            fake.runs.store(1, Ordering::SeqCst);
             if fake.stops.load(Ordering::SeqCst) > before {
+                fake.runs.store(0, Ordering::SeqCst);
                 return Err(DbProblem::Cancelled);
             }
             held = fake.wake.wait(held).unwrap();
@@ -290,7 +333,7 @@ impl Database for Opened {
         sink.rows((1..=rows).map(one).collect());
         Ok(Ran {
             rows,
-            cut: total > rows,
+            cut: total > rows || *fake.too_much.lock().unwrap(),
         })
     }
 
@@ -299,6 +342,8 @@ impl Database for Opened {
     }
 
     fn cancel(&self) {
+        let slow = *self.0.slow.lock().unwrap();
+        std::thread::sleep(slow);
         let _held = self.0.held.lock().unwrap();
         self.0.stops.fetch_add(1, Ordering::SeqCst);
         self.0.wake.notify_all();

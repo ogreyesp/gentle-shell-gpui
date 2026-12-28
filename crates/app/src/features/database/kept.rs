@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 use gentle_core::db::model::TableId;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::store;
 
 /// The texts kept for each connection.
 const PAST: usize = 300;
@@ -61,7 +64,10 @@ pub struct Work {
     /// The schemas folded in the tree.
     pub folded: Vec<String>,
     /// The diagram's own.
-    pub diagram: serde_json::Value,
+    pub diagram: Value,
+    /// What a newer version keeps, for it.
+    #[serde(flatten)]
+    more: Map<String, Value>,
 }
 
 impl Work {
@@ -95,6 +101,11 @@ pub struct Kept {
     /// The connection shown, by its id.
     pub shown: Option<String>,
     pub work: BTreeMap<String, Work>,
+    #[serde(flatten)]
+    more: Map<String, Value>,
+    /// Where the one that couldn't be read is now.
+    #[serde(skip)]
+    pub aside: Option<PathBuf>,
 }
 
 fn file(data: &Path) -> PathBuf {
@@ -105,12 +116,13 @@ fn file(data: &Path) -> PathBuf {
 /// takes its place.
 pub fn read(data: &Path) -> Kept {
     let file = file(data);
-    let Ok(text) = std::fs::read_to_string(&file) else {
-        return Kept::default();
+    let read = match std::fs::read(&file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Kept::default(),
+        read => read.and_then(|text| Ok(serde_json::from_slice(&text)?)),
     };
-    serde_json::from_str(&text).unwrap_or_else(|_| {
-        let _ = std::fs::copy(&file, file.with_extension("json.unreadable"));
-        Kept::default()
+    read.unwrap_or_else(|_: io::Error| Kept {
+        aside: store::aside(&file).ok(),
+        ..Kept::default()
     })
 }
 
@@ -190,9 +202,24 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        std::fs::write(file(&dir.0), "{").unwrap();
-        assert_eq!(read(&dir.0), Kept::default());
-        let aside = file(&dir.0).with_extension("json.unreadable");
-        assert_eq!(std::fs::read_to_string(aside).unwrap(), "{");
+        let broken: [(&str, &[u8]); 3] = [("", b"{"), ("-2", b"\xff\xfe"), ("-3", b"[]")];
+        for (name, text) in broken {
+            std::fs::write(file(&dir.0), text).unwrap();
+            let aside = dir.0.join(format!("database/open.json.unreadable{name}"));
+            let now = read(&dir.0);
+            assert!(now.work.is_empty() && now.aside.as_ref() == Some(&aside));
+            write(&dir.0, &now).unwrap();
+            assert_eq!(std::fs::read(aside).unwrap(), text);
+            assert_eq!(read(&dir.0), Kept::default());
+        }
+        // What a newer version keeps goes on there.
+        let newer = r#"{"later": 1, "work": {"c": {"pinned": ["a"]}}}"#;
+        std::fs::write(file(&dir.0), newer).unwrap();
+        write(&dir.0, &read(&dir.0)).unwrap();
+        let text = std::fs::read_to_string(file(&dir.0)).unwrap();
+        assert!(
+            text.contains(r#""later":1"#) && text.contains(r#""pinned":["a"]"#),
+            "{text}"
+        );
     }
 }

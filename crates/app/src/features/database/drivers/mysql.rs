@@ -50,6 +50,10 @@ pub(super) struct MySql {
     clean: Cleaner,
     /// The only database that is looked at; empty when it is all of them.
     only: String,
+    /// Puts the session as each question needs it, whatever the one before
+    /// left: a limit of rows would cut what the catalog brings too, and a
+    /// function of the database's can set anything.
+    fresh: String,
     lost: AtomicBool,
     /// For the connections that stop this one.
     _bundle: Option<tls::Bundle>,
@@ -95,7 +99,8 @@ impl MySql {
             .prefer_socket(false)
             .tcp_connect_timeout(Some(PATIENCE))
             .tcp_keepalive_time_ms(Some(30_000))
-            .stmt_cache_size(0)
+            // With none, those of the driver's own questions are never closed.
+            .stmt_cache_size(1)
             .ssl_opts(ssl);
         // The driver tries only the first address of a name, and `localhost`
         // is of IPv6 first, where a server often isn't. Told where to go out
@@ -106,7 +111,7 @@ impl MySql {
             .into();
         let any: Opts = opts.into();
         let mut opts = four;
-        let mut open = || -> Result<Conn, Error> {
+        let mut open = || -> Result<(Conn, String), Error> {
             let mut conn = match Conn::new(opts.clone()) {
                 Err(Error::DriverError(DriverError::CouldNotConnect(_)) | Error::IoError(_)) => {
                     opts = any.clone();
@@ -118,26 +123,40 @@ impl MySql {
             let mode: Option<String> = conn.query_first("SELECT @@sql_mode")?;
             let mode = mode.unwrap_or_default();
             let mode: Vec<&str> = mode.split(',').filter(|mode| !ODD.contains(mode)).collect();
-            conn.exec_drop("SET SESSION sql_mode = ?", (mode.join(","),))?;
+            let mode = mode.join(",");
+            conn.exec_drop("SET SESSION sql_mode = ?", (&mode,))?;
             conn.query_drop("SET SESSION TRANSACTION READ ONLY")?;
             // The rows of each table as they are now, and nothing written of
             // them. MariaDB doesn't have it.
             let _ = conn.query_drop("SET SESSION information_schema_stats_expiry = 0");
-            Ok(conn)
+            Ok((conn, mode))
         };
-        let mut conn = open().map_err(|error| match problem(&clean, &error, "") {
+        let (mut conn, mode) = open().map_err(|error| match problem(&clean, &error, "") {
             DbProblem::Query { said, .. } | DbProblem::Lost(said) => DbProblem::Unreachable(said),
             other => other,
         })?;
         // Its name isn't the same in all of them.
         let holds = ["@@transaction_read_only", "@@tx_read_only"]
             .iter()
-            .find_map(|name| conn.query_first::<u8, _>(format!("SELECT {name}")).ok());
-        if holds.flatten() != Some(1) {
+            .find_map(|name| {
+                let holds = conn.query_first::<u8, _>(format!("SELECT {name}"));
+                Some((name.trim_start_matches('@'), holds.ok()?))
+            });
+        let Some((only_reads, Some(1))) = holds else {
             return Err(DbProblem::Other(
                 "the server has no sessions that only read".into(),
             ));
-        }
+        };
+        let whole = format!(
+            "SET NAMES utf8mb4, SESSION sql_select_limit = {}, SESSION {only_reads} = 1, \
+             SESSION sql_mode = '{mode}'",
+            u64::MAX
+        );
+        // One in the middle (a proxy) may take only the simple ones.
+        let fresh = match conn.query_drop(&whole) {
+            Ok(()) => whole,
+            Err(_) => "SET SESSION sql_select_limit = DEFAULT".into(),
+        };
         let id = conn.connection_id();
         Ok(Self {
             conn: Mutex::new(conn),
@@ -146,6 +165,7 @@ impl MySql {
             stopper: Stopper::default(),
             clean,
             only: to.database.clone(),
+            fresh,
             lost: AtomicBool::new(false),
             _bundle: bundle,
         })
@@ -161,7 +181,9 @@ impl MySql {
             return Err(DbProblem::Lost("the connection is closed".into()));
         }
         let running = self.stopper.begin();
-        let begun = conn.query_drop("START TRANSACTION READ ONLY");
+        let begun = conn
+            .query_drop(&self.fresh)
+            .and_then(|()| conn.query_drop("START TRANSACTION READ ONLY"));
         let done = begun
             .map_err(|error| self.problem(&error))
             .and_then(|()| work(&mut conn, &running));

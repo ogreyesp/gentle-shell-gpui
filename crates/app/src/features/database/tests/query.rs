@@ -131,6 +131,29 @@ fn the_limit_is_chosen_and_said_when_it_cuts(cx: &mut TestAppContext) {
     );
 }
 
+/// Cut by all that its rows take up, and not by how many they are.
+#[gpui_kit::test]
+fn a_result_cut_by_its_size_says_so(cx: &mut TestAppContext) {
+    let mut s = connected(cx);
+    s.fake.rows.store(7, Ordering::SeqCst);
+    *s.fake.too_much.lock().unwrap() = true;
+    s.new_query("SELECT * FROM pedidos");
+    s.run("secondary-enter");
+    let said = s.says("database-ended");
+    assert!(said.contains("Hay más") && !said.contains("10"), "{said}");
+    assert!(said.contains("ocupan demasiado"), "{said}");
+    s.click("database-row-1");
+    s.click("database-tab-data");
+    s.until("its rows", |s| {
+        s.fake.ran().len() == 2 && s.shows("database-ended")
+    });
+    let said = s.says("database-ended");
+    assert!(
+        said.contains("ocupan demasiado") && !said.contains("1000"),
+        "{said}"
+    );
+}
+
 #[gpui_kit::test]
 fn the_rows_are_in_the_viewer_of_tables_whole(cx: &mut TestAppContext) {
     let mut s = connected(cx);

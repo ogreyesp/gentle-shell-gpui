@@ -6,7 +6,10 @@
 //! off the thread that draws.
 
 use super::{drivers::Secret, store};
-use gentle_core::db::model::{Connection, DbProblem, Engine, Tls};
+use gentle_core::db::{
+    model::{Connection, DbProblem, Engine, Tls},
+    places::misplaced,
+};
 use keyring::{Entry, Error};
 
 /// Whose they are in the keychain. A test never touches the user's.
@@ -54,9 +57,30 @@ pub fn forget(id: &str) -> Result<(), DbProblem> {
     }
 }
 
+/// A connection, and its password apart.
+pub type Parsed = (Connection, Option<Secret>);
+
+/// Why a text gives no connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAddress {
+    /// It is none of a database.
+    Other,
+    /// It can be read in more than one way: a piece of its password would be
+    /// kept, and seen, as another thing.
+    Ambiguous,
+}
+
 /// A pasted address as a new connection, with an id of its own, and its
 /// password apart. What it says and isn't known is left out, never kept.
-pub fn parse_address(text: &str) -> Option<(Connection, Option<Secret>)> {
+pub fn parse_address(text: &str) -> Result<Parsed, NoAddress> {
+    let (to, secret) = take_apart(text)?;
+    match misplaced(&to) {
+        None => Ok((to, secret)),
+        Some(_) => Err(NoAddress::Ambiguous),
+    }
+}
+
+fn take_apart(text: &str) -> Result<Parsed, NoAddress> {
     let text = text.trim().trim_matches(['"', '\'']);
     let text = text.strip_prefix("jdbc:").unwrap_or(text);
     let Some((scheme, rest)) = text.split_once(':') else {
@@ -78,9 +102,26 @@ pub fn parse_address(text: &str) -> Option<(Connection, Option<Secret>)> {
         }
         _ => return file(text),
     };
-    let rest = rest.strip_prefix("//")?;
+    let rest = rest.strip_prefix("//").ok_or(NoAddress::Other)?;
     let (enters, rest) = split_user(rest);
     let (place, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // After an `@` there may be the server, with all that is before it of the
+    // password; not where a value says who enters.
+    let torn = |one: &str| {
+        let (key, value) = one.split_once('=').unwrap_or((one, ""));
+        let who = [
+            "user",
+            "username",
+            "password",
+            "application_name",
+            "appname",
+        ];
+        let own = who.iter().any(|who| key.eq_ignore_ascii_case(who));
+        key.contains('@') || value.contains('@') && !own
+    };
+    if query.split('&').any(torn) {
+        return Err(NoAddress::Ambiguous);
+    }
     let query = query.split('#').next().unwrap_or_default();
     let (hosts, database) = place.split_once('/').unwrap_or((place, ""));
     let (mut user, mut secret) = match enters {
@@ -102,7 +143,7 @@ pub fn parse_address(text: &str) -> Option<(Connection, Option<Secret>)> {
         // Several of one set: each with its own port.
         (hosts, None)
     } else {
-        split_port(&hosts)
+        split_port(&hosts).ok_or(NoAddress::Ambiguous)?
     };
     let (mut tls, mut insecure) = (None, false);
     for (key, value) in query.split('&').filter_map(|one| one.split_once('=')) {
@@ -153,7 +194,7 @@ pub fn parse_address(text: &str) -> Option<(Connection, Option<Secret>)> {
         (database, host) => format!("{database} · {host}"),
     };
     let secret = secret.filter(|secret| !secret.is_empty());
-    Some((to, secret.map(Secret::new)))
+    Ok((to, secret.map(Secret::new)))
 }
 
 /// Who enters, and the rest. A password may have written, as they are, letters
@@ -176,15 +217,20 @@ fn split_user(rest: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn split_port(host: &str) -> (String, Option<u16>) {
-    if let Some((inside, port)) = host.strip_prefix('[').and_then(|host| host.split_once(']')) {
-        let port = port.strip_prefix(':').and_then(|port| port.parse().ok());
-        return (inside.into(), port);
-    }
-    match host.rsplit_once(':') {
-        Some((name, port)) if !name.contains(':') => (name.into(), port.parse().ok()),
-        _ => (host.into(), None),
-    }
+/// None when what follows its `:` is no port: it may be a password.
+fn split_port(host: &str) -> Option<(String, Option<u16>)> {
+    let (name, port) = match host.strip_prefix('[').and_then(|host| host.split_once(']')) {
+        Some((inside, port)) => (inside, port.strip_prefix(':').unwrap_or(port)),
+        None => match host.rsplit_once(':') {
+            Some((name, port)) if !name.contains(':') => (name, port),
+            _ => (host, ""),
+        },
+    };
+    let port = match port {
+        "" => None,
+        port => Some(port.parse().ok()?),
+    };
+    Some((name.into(), port))
 }
 
 fn is_here(host: &str) -> bool {
@@ -197,16 +243,19 @@ fn is_here(host: &str) -> bool {
 }
 
 /// The path of a file, by its ending.
-fn file(text: &str) -> Option<(Connection, Option<Secret>)> {
+fn file(text: &str) -> Result<Parsed, NoAddress> {
     let small = text.to_ascii_lowercase();
     let known = [".db", ".db3", ".sqlite", ".sqlite3"];
     let own = known.iter().any(|end| small.ends_with(end)) && !small.contains("://");
-    own.then(|| of_file(text)).flatten()
+    match own {
+        true => of_file(text),
+        false => Err(NoAddress::Other),
+    }
 }
 
-fn of_file(path: &str) -> Option<(Connection, Option<Secret>)> {
+fn of_file(path: &str) -> Result<Parsed, NoAddress> {
     if path.is_empty() || path == ":memory:" {
-        return None;
+        return Err(NoAddress::Other);
     }
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let to = Connection {
@@ -216,7 +265,7 @@ fn of_file(path: &str) -> Option<(Connection, Option<Secret>)> {
         database: path.into(),
         ..Connection::default()
     };
-    Some((to, None))
+    Ok((to, None))
 }
 
 /// `%20` and the like, as the bytes they are.
@@ -241,8 +290,12 @@ mod tests {
     use super::*;
 
     fn parsed(text: &str) -> (Connection, Option<String>) {
-        let (to, secret) = parse_address(text).unwrap_or_else(|| panic!("{text}"));
+        let (to, secret) = parse_address(text).unwrap_or_else(|why| panic!("{text}: {why:?}"));
         (to, secret.map(|secret| secret.reveal().to_string()))
+    }
+
+    fn why(text: &str) -> Option<NoAddress> {
+        parse_address(text).err()
     }
 
     #[test]
@@ -311,6 +364,34 @@ mod tests {
         }
     }
 
+    /// Where it can't be told what is the password and what the server, a
+    /// piece of it would be kept as another thing.
+    #[test]
+    fn an_address_that_can_be_read_in_two_ways_is_none() {
+        for text in [
+            r"postgres://ana:*@\?&%@host.x",
+            "postgres://ana:p@ss?x@host.x/db",
+            "postgres://ana:123?x@host.x/db",
+            "postgres://ana:hunter2",
+            "postgres://ana%3Ahunter2%40host.x/db",
+            "postgres://ana%3Ahunter2@host.x/db",
+            "postgres://host.x/db?user=ana%3Ahunter2",
+            "postgres://ana:hunter2@host.x/db%3Fpassword=hunter2",
+            "mysql://ana:hun@ter 2/x@host x/db",
+            "mongodb://h1:27017,ana:hunter2/db",
+            "mongodb://h1/db?authSource=pwd%3Dhunter2",
+        ] {
+            assert_eq!(why(text), Some(NoAddress::Ambiguous), "{text}");
+        }
+        for text in [
+            "postgres://host.x/db?user=ana@server",
+            "postgres://ana@host.x/db?application_name=me@home&password=x",
+            "postgres://ana%40server:a%3Fb@host.x/db",
+        ] {
+            assert_eq!(why(text), None, "{text}");
+        }
+    }
+
     #[test]
     fn a_file_is_known_by_its_address_or_its_ending() {
         for (text, path) in [
@@ -332,7 +413,7 @@ mod tests {
             "redis://a",
             "postgres:x",
         ] {
-            assert!(parse_address(other).is_none(), "{other}");
+            assert_eq!(why(other), Some(NoAddress::Other), "{other}");
         }
     }
 

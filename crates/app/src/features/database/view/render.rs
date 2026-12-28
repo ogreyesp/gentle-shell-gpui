@@ -170,7 +170,10 @@ impl DatabaseView {
             .child(Icon::new(IconName::Lock).xsmall())
             .child(reads)
             .tooltip({
-                let why = language::text(cx, "database.readonly.why");
+                let why = match one.is_some() && self.could_write() {
+                    true => language::text(cx, "database.could_write"),
+                    false => language::text(cx, "database.readonly.why"),
+                };
                 move |window, cx| ui::tooltip(why.clone()).build(window, cx)
             });
         let button = |id, icon, label: String| match fit.labeled {
@@ -246,6 +249,12 @@ impl DatabaseView {
             )
     }
 
+    /// Whether the user that entered could write if the app let it.
+    fn could_write(&self) -> bool {
+        let catalog = self.now().and_then(|open| open.catalog.as_ref());
+        catalog.is_some_and(|catalog| catalog.could_write)
+    }
+
     /// The way to connect, or to leave.
     fn render_connecting(&self, fit: Fit, cx: &mut Context<Self>) -> Option<ActionButton> {
         let id = self.id()?.clone();
@@ -307,8 +316,7 @@ impl DatabaseView {
         if let State::Failed(problem) | State::Lost(problem) = &open.state {
             notes.push(problem_card(problem, None, cx).into_any_element());
         }
-        let could = open.catalog.as_ref().is_some_and(|it| it.could_write);
-        if could && !open.advised && open.state == State::On {
+        if self.could_write() && !open.advised && open.state == State::On {
             let text = language::text(cx, "database.could_write");
             notes.push(
                 self.render_note("database-could-write", "database-could-write-ok", text, cx)
@@ -329,6 +337,11 @@ impl DatabaseView {
         text: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let warns = id == "database-could-write";
+        let (icon, color) = match warns {
+            true => (IconName::TriangleAlert, ui::warning()),
+            false => (IconName::Info, ui::muted()),
+        };
         h_flex()
             .id(id)
             .debug_selector(move || id.into())
@@ -339,8 +352,8 @@ impl DatabaseView {
             .items_start()
             .gap_2()
             .text_size(rems(13. / 16.))
-            .text_color(ui::muted())
-            .child(Icon::new(IconName::Info).small().flex_none())
+            .text_color(if warns { ui::fg() } else { color })
+            .child(Icon::new(icon).small().flex_none().text_color(color))
             .child(div().flex_1().min_w_0().child(text))
             .child(
                 icon_action(ok, IconName::X, language::text(cx, "database.note.ok"))

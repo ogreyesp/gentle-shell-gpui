@@ -51,6 +51,8 @@ type Stamp = (u64, Option<SystemTime>);
 impl Sqlite {
     pub(super) fn open(to: &Connection) -> Result<Self, DbProblem> {
         let path = PathBuf::from(&to.database);
+        // The file itself, not a link to it: its log is beside it.
+        let path = fs::canonicalize(&path).map_or(path, plain);
         let there = fs::metadata(&path);
         // Asked first: SQLite says little, and would wait for a pipe.
         if !there.is_ok_and(|file| file.is_file()) {
@@ -142,6 +144,15 @@ impl File {
             db,
             still: still.filter(|_| address.is_some()),
         })
+    }
+}
+
+/// As it is written everywhere: Windows gives the long form, `\\?\C:\…`.
+fn plain(path: PathBuf) -> PathBuf {
+    let long = path.to_str().and_then(|path| path.strip_prefix(r"\\?\"));
+    match long.filter(|rest| rest.as_bytes().get(1) == Some(&b':')) {
+        Some(short) => short.into(),
+        None => path,
     }
 }
 

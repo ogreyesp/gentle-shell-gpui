@@ -3,6 +3,7 @@
 //! and nowhere else: what is mirrored of the fields leaves it out.
 
 use gentle_core::db::model::Tls;
+use gentle_core::db::places::{Part, Wrong, has_password, misplaced};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
@@ -11,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use super::render::{Fit, action};
 use super::words::{engine_name, problem_card};
 use super::*;
+use crate::features::database::secrets::NoAddress;
 use crate::shared::ui::ScrollArea as _;
 
 /// The fields there are.
@@ -36,6 +38,34 @@ impl What {
             Self::Database => "database",
             Self::Authority => "authority",
         }
+    }
+
+    /// What the screen calls it.
+    fn label(self, is_file: bool, cx: &App) -> String {
+        match self {
+            Self::Name => language::text(cx, "database.form.name"),
+            Self::Host => language::text(cx, "database.form.host"),
+            Self::Port => language::text(cx, "database.form.port"),
+            Self::User => language::text(cx, "database.form.user"),
+            Self::Password => language::text(cx, "database.form.password"),
+            Self::Database if is_file => language::text(cx, "database.form.file"),
+            Self::Database => language::text(cx, "database.form.database"),
+            Self::Authority => language::text(cx, "database.form.authority"),
+        }
+    }
+}
+
+/// Why it isn't saved nor tried.
+struct Refused {
+    said: String,
+    /// A password was in this field: it doesn't stay in sight.
+    empties: Option<What>,
+}
+
+impl From<String> for Refused {
+    fn from(said: String) -> Self {
+        let empties = None;
+        Self { said, empties }
     }
 }
 
@@ -116,32 +146,67 @@ impl Form {
         self.to.engine == Some(Engine::Sqlite)
     }
 
+    /// A field with what it can't have.
+    fn refused(&self, what: What, wrong: Wrong, cx: &App) -> Refused {
+        let field = what.label(self.is_file(), cx);
+        let values = [("field", field.as_str())];
+        let key = match wrong {
+            Wrong::Password => "database.form.has_password",
+            Wrong::Address => "database.form.has_address",
+            Wrong::Colon => "database.form.has_colon",
+            Wrong::Host => "database.form.odd_host",
+        };
+        Refused {
+            said: said(cx, key, &values),
+            empties: (wrong == Wrong::Password).then_some(what),
+        }
+    }
+
+    fn say(&mut self, refused: Refused) {
+        if let Some(what) = refused.empties {
+            self.set(what, String::new());
+            // Made again without it.
+            self.fields.insert(what, None);
+        }
+        self.said = Some(refused.said);
+    }
+
     /// What is wrong with it, or the connection as it is saved.
-    fn whole(&self, cx: &App) -> Result<Connection, String> {
+    fn whole(&self, cx: &App) -> Result<Connection, Refused> {
         let mut to = self.to.clone();
         for text in [&mut to.name, &mut to.host, &mut to.user, &mut to.database] {
             *text = text.trim().to_string();
         }
         if self.is_file() {
             if to.database.is_empty() {
-                return Err(language::text(cx, "database.form.no_file"));
+                return Err(language::text(cx, "database.form.no_file").into());
             }
             (to.host, to.user, to.port) = Default::default();
             to.authority = None;
         } else {
             if to.host.is_empty() {
-                return Err(language::text(cx, "database.form.no_host"));
+                return Err(language::text(cx, "database.form.no_host").into());
             }
             to.port = match self.port.trim() {
                 "" => None,
                 port => match port.parse::<u16>() {
                     Ok(port) if port > 0 => Some(port),
-                    _ => return Err(language::text(cx, "database.form.bad_port")),
+                    _ => return Err(language::text(cx, "database.form.bad_port").into()),
                 },
             };
             if to.tls != Tls::Verify {
                 to.authority = None;
             }
+        }
+        if let Some((part, wrong)) = misplaced(&to) {
+            let what = match part {
+                Part::Name => What::Name,
+                Part::Host => What::Host,
+                Part::User => What::User,
+                Part::Database | Part::Auth => What::Database,
+                Part::Authority => What::Authority,
+            };
+            return Err(self.refused(what, wrong, cx));
         }
         if to.name.is_empty() {
             let file = ui::split_path(std::path::Path::new(&to.database)).1;
@@ -235,17 +300,16 @@ impl DatabaseView {
 
     fn paste_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pasted = cx.read_from_clipboard().and_then(|item| item.text());
-        let taken = pasted.and_then(|text| (self.doors.address)(text.trim()));
-        match taken {
-            Some((to, secret)) => self.fill_form(to, secret, window, cx),
-            None => {
-                let none = language::text(cx, "database.form.no_address");
-                if let Some(form) = self.form() {
-                    form.said = Some(none);
-                }
-                cx.notify();
-            }
+        let taken = (self.doors.address)(pasted.unwrap_or_default().trim());
+        let none = match taken {
+            Ok((to, secret)) => return self.fill_form(to, secret, window, cx),
+            Err(NoAddress::Ambiguous) => language::text(cx, "database.form.ambiguous"),
+            Err(NoAddress::Other) => language::text(cx, "database.form.no_address"),
+        };
+        if let Some(form) = self.form() {
+            form.said = Some(none);
         }
+        cx.notify();
     }
 
     fn form_field(
@@ -288,18 +352,34 @@ impl DatabaseView {
     ) {
         match event {
             InputEvent::Change => {
-                // A whole address in the server's field would leave its
-                // password in sight.
-                let address = what == What::Host && value.contains("://");
-                let taken = address
-                    .then(|| (self.doors.address)(value.trim()))
-                    .flatten();
-                if let Some((to, secret)) = taken {
+                // A password, by itself or in a whole address, doesn't stay
+                // in sight in any other field.
+                let open = what != What::Password;
+                let has = open && has_password(&value);
+                let address = value.contains("://") && (has || what == What::Host);
+                let taken = match address {
+                    true => (self.doors.address)(value.trim()),
+                    false => Err(NoAddress::Other),
+                };
+                if taken.as_ref().err() != Some(&NoAddress::Other) {
+                    let said = language::text(cx, "database.form.ambiguous");
+                    let empties = Some(what);
                     if let Some(form) = self.form() {
-                        form.to.host = String::new();
-                        form.fields.insert(What::Host, None);
+                        form.say(Refused { said, empties });
                     }
-                    return self.fill_later(to, secret, cx);
+                    return match taken {
+                        // What it says then is the form's, filled again.
+                        Ok((to, secret)) => self.fill_later(to, secret, cx),
+                        Err(_) => cx.notify(),
+                    };
+                }
+                // An address may still be on its way in the server's.
+                if has && !(address && what == What::Host) {
+                    if let Some(form) = self.form() {
+                        let refused = form.refused(what, Wrong::Password, cx);
+                        form.say(refused);
+                    }
+                    return cx.notify();
                 }
                 if let Some(form) = self.form() {
                     form.set(what, value);
@@ -336,8 +416,8 @@ impl DatabaseView {
         (form.said, form.problem) = (None, None);
         let to = match form.whole(cx) {
             Ok(to) => to,
-            Err(wrong) => {
-                form.said = Some(wrong);
+            Err(refused) => {
+                form.say(refused);
                 return cx.notify();
             }
         };
@@ -379,8 +459,8 @@ impl DatabaseView {
         (form.said, form.problem) = (None, None);
         let to = match form.whole(cx) {
             Ok(to) => to,
-            Err(wrong) => {
-                form.said = Some(wrong);
+            Err(refused) => {
+                form.say(refused);
                 return cx.notify();
             }
         };
@@ -416,13 +496,26 @@ impl DatabaseView {
             return cx.notify();
         }
         let id = to.id.clone();
-        // It may go somewhere else now.
+        let place = |one: &Connection| {
+            let who = (one.user.clone(), one.auth.clone());
+            let there = (one.host.clone(), one.port, one.srv, one.database.clone());
+            (one.engine, there, who)
+        };
+        let mut elsewhere = true;
+        match self.connections.iter_mut().find(|one| one.id == id) {
+            Some(one) => {
+                elsewhere = place(one) != place(&to);
+                *one = to;
+            }
+            None => self.connections.push(to),
+        }
         if let Some(open) = self.open.get_mut(&id) {
             open.leave(State::Off);
-        }
-        match self.connections.iter_mut().find(|one| one.id == id) {
-            Some(one) => *one = to,
-            None => self.connections.push(to),
+            // What was read of the other place isn't of this one.
+            let windows = elsewhere.then(|| open.elsewhere());
+            for window in windows.into_iter().flatten() {
+                table_viewer::close_window(window, cx);
+            }
         }
         self.said = kept
             .is_err()

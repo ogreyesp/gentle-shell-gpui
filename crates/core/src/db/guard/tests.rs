@@ -361,12 +361,206 @@ fn functions_that_act_are_refused() {
 }
 
 #[test]
+fn a_return_ends_a_comment_of_postgres() {
+    let acts = Refusal::Function("pg_reload_conf".into());
+    for text in [
+        "SELECT 1 --\r, pg_reload_conf()\n, 2",
+        "SELECT 1 -- a\r\n, pg_reload_conf()",
+        "SELECT 1 +-- a\rpg_reload_conf()\n",
+        "-- a\rSELECT /* -- */ pg_reload_conf()",
+    ] {
+        assert_eq!(why(Postgres, text), acts, "{text:?}");
+    }
+    assert_eq!(
+        why(Postgres, "SELECT 1 --\r; DELETE FROM t"),
+        Refusal::Several
+    );
+    // For the others it goes on to the end of the line.
+    for engine in [MySql, Sqlite] {
+        passes(
+            engine,
+            "SELECT 1 -- a\r, load_file('x'), load_extension('x')\n, 2",
+        );
+    }
+}
+
+#[test]
+fn an_escaped_text_goes_on_escaped_in_the_next_line() {
+    for text in [
+        "SELECT E'a'\n'\\'', pg_reload_conf() -- '",
+        "SELECT e'a' -- x\n '\\'', pg_reload_conf() -- '",
+        "SELECT E'a'\r'\\'', pg_reload_conf() -- '",
+        "SELECT E'a'\t-- x 'y\r\n\n -- z\n\x0c'b'\n'\\'', pg_reload_conf() -- '",
+    ] {
+        assert_eq!(
+            why(Postgres, text),
+            Refusal::Function("pg_reload_conf".into()),
+            "{text:?}"
+        );
+    }
+    passes(Postgres, "SELECT E'a'\n'\\'; DELETE', 'b\\'");
+    // What isn't one text for the server either.
+    for text in [
+        "SELECT E'a' '\\'', pg_reload_conf() -- '",
+        "SELECT E'a' /* x\n */ '\\'', pg_reload_conf() -- '",
+    ] {
+        assert!(sql(Postgres, text).is_err(), "{text:?}");
+    }
+    // The other kinds keep their backslashes as letters.
+    for kind in ["", "N", "U&", "B", "X"] {
+        let text = format!("SELECT {kind}'a'\n'\\', pg_reload_conf(), '\\'");
+        assert_eq!(
+            why(Postgres, &text),
+            Refusal::Function("pg_reload_conf".into()),
+            "{text:?}"
+        );
+    }
+}
+
+/// One of a single argument is called as a column of it, without parentheses.
+#[test]
+fn a_function_after_a_dot_is_a_call_too() {
+    for (text, name) in [
+        ("SELECT (1234).pg_cancel_backend", "pg_cancel_backend"),
+        (
+            "SELECT (1234) . /* x */ \"PG_Terminate_Backend\"",
+            "pg_terminate_backend",
+        ),
+        (
+            "SELECT x.pg_read_file FROM unnest(ARRAY['/etc/passwd']) x",
+            "pg_read_file",
+        ),
+        (
+            "SELECT a[1].pg_log_backend_memory_contexts FROM t",
+            "pg_log_backend_memory_contexts",
+        ),
+        (
+            "SELECT ('i'::regclass).brin_summarize_new_values",
+            "brin_summarize_new_values",
+        ),
+        ("SELECT ('DELETE FROM t'::text).dblink_exec", "dblink_exec"),
+        (
+            "SELECT (t.a).pg_whatever_comes_next FROM t",
+            "pg_whatever_comes_next",
+        ),
+        ("SELECT (5).lo_unlink", "lo_unlink"),
+    ] {
+        assert_eq!(
+            why(Postgres, text),
+            Refusal::Function(name.into()),
+            "{text}"
+        );
+    }
+    for text in [
+        "SELECT * FROM pg_catalog.pg_stat_activity",
+        "SELECT a.pg_id, l.http_status, l.exec, l.random FROM pg_catalog.pg_class a, logs l",
+        "SELECT (0.1).pg_sleep, (t).name FROM t",
+        "SELECT * FROM public.pg_stat_statements s ORDER BY s.calls",
+    ] {
+        passes(Postgres, text);
+    }
+}
+
+#[test]
+fn what_tidies_an_index_or_leaves_the_server_is_refused() {
+    for name in [
+        "brin_summarize_new_values",
+        "brin_summarize_range",
+        "brin_desummarize_range",
+        "gin_clean_pending_list",
+        "lambda_sync",
+        "lambda_async",
+        "query_export_to_s3",
+        "table_import_from_s3",
+        "blob_put",
+    ] {
+        let text = format!("SELECT {name}('i')");
+        assert_eq!(why(Postgres, &text), Refusal::Function(name.into()));
+    }
+    for call in [
+        "azure_storage.blob_get('a')",
+        "azure_openai.create_embeddings('a')",
+        "aws_lambda.invoke('a')",
+        "aws_comprehend.detect_sentiment('a')",
+        "\"UTL_FILE\" . put_line('a')",
+        "utl_http.request('a')",
+        "dbms_pipe.send_message('a')",
+        "dbms_scheduler.run_job('a')",
+    ] {
+        let why = why(Postgres, &format!("SELECT {call}"));
+        assert!(matches!(why, Refusal::Function(_)), "{call}: {why:?}");
+    }
+}
+
+/// What the server says of itself counts, but for what is known not to act.
+#[test]
+fn a_volatile_function_of_the_server_is_refused() {
+    let long = "a_function_whose_name_is_as_long_as_a_name_can_be_for_the_server";
+    let volatile: HashSet<String> = [
+        "tidy_all",
+        "random",
+        "pg_sleep",
+        "currval",
+        "clock_timestamp",
+        "gen_random_uuid",
+        "pg_relation_size",
+        "pg_stat_get_xact_numscans",
+        &long[..63],
+    ]
+    .map(String::from)
+    .into();
+    let why = |text: &str| match sql_there(Postgres, text, &volatile) {
+        Err(refused) => refused.why,
+        Ok(_) => panic!("it goes through: {text}"),
+    };
+    let tidy = Refusal::Function("tidy_all".into());
+    for text in [
+        "SELECT tidy_all('t')",
+        "SELECT TIDY_all /* x */ -- y\r ('t')",
+        "SELECT \"tidy_all\"('t')",
+        "SELECT pg_catalog.tidy_all('t')",
+        "SELECT \"any\" . \"Tidy_All\"('t')",
+        "SELECT * FROM t WHERE a = tidy_all(b)",
+        "SELECT ('t'::regclass).tidy_all",
+        "SELECT x.tidy_all FROM t x",
+        "EXPLAIN SELECT tidy_all('t')",
+    ] {
+        assert_eq!(why(text), tidy, "{text:?}");
+    }
+    for text in [
+        r#"SELECT U&"t\0069dy_all"('t')"#,
+        r#"SELECT u&"!0074idy_all" UESCAPE '!' ('t')"#,
+    ] {
+        assert_eq!(why(text), Refusal::Word("U&\"\"".into()), "{text}");
+    }
+    assert!(matches!(
+        why(&format!("SELECT {long}()")),
+        Refusal::Function(_)
+    ));
+    for text in [
+        "SELECT random(), pg_sleep(0), currval('s'), clock_timestamp(), gen_random_uuid()",
+        "SELECT pg_relation_size('t'), pg_stat_get_xact_numscans(1), lower('A'), own('a')",
+        "SELECT tidy_all, 'tidy_all()' FROM tidy_all",
+    ] {
+        assert!(sql_there(Postgres, text, &volatile).is_ok(), "{text}");
+        // Without its answer, what is written here goes on.
+        passes(Postgres, text);
+    }
+    passes(
+        Postgres,
+        "SELECT tidy_all('t'), setseed(0.1), timeofday(), lastval()",
+    );
+}
+
+#[test]
 fn a_value_that_is_missing_has_its_place() {
     for (engine, text, at) in [
         (Postgres, "SELECT $1", 7),
         (MySql, "SELECT ?", 7),
         (Sqlite, "SELECT :a", 7),
         (Sqlite, "SELECT 1, @a", 10),
+        // It would be a name up to its parenthesis, with the quote inside.
+        (Sqlite, "SELECT #a('), '1', '", 7),
     ] {
         let refused = sql(engine, text).unwrap_err();
         assert_eq!(refused.why, Refusal::Parameter, "{text}");

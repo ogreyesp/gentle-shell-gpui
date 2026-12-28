@@ -2,7 +2,9 @@
 //! goes in a `BEGIN READ ONLY` that always ends in `ROLLBACK`, the server
 //! takes it as one statement (it is prepared first) and it runs inside of a
 //! cursor, where nothing but a query of rows can be. What gets through a
-//! read-only transaction (functions that act on the server) is the guard's.
+//! read-only transaction (functions that act on the server) is the guard's,
+//! with what the server tells of its own; what a view or a function of the
+//! user's does inside is only stopped by a user that can't write.
 
 use super::{
     COUNTED, Database, PATIENCE, PEEK, Secret,
@@ -30,7 +32,11 @@ use postgres::{
     error::{ErrorPosition, SqlState},
     types::{Kind as Made, Type},
 };
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 pub(super) struct Postgres {
@@ -39,6 +45,12 @@ pub(super) struct Postgres {
     tls: MakeRustlsConnect,
     stopper: Stopper,
     clean: Cleaner,
+    begin: String,
+    /// The functions that it says that can act, of its own and of its
+    /// extensions: none when it doesn't tell.
+    volatile: HashSet<String>,
+    /// Until then a stop of what ran before may still get to the server.
+    echo: Mutex<Option<Instant>>,
 }
 
 /// How the values are written, whatever the server's settings are.
@@ -47,7 +59,25 @@ const BEGIN: &str = "BEGIN READ ONLY; \
     SET LOCAL DateStyle = ISO; SET LOCAL IntervalStyle = postgres; \
     SET LOCAL extra_float_digits = 1";
 
+/// The server looks whether the app is still there while it runs something: if
+/// it went without saying so, nothing goes on for nobody. From PostgreSQL 14,
+/// and not in every system.
+const LOOKS: &str = "; SET LOCAL client_connection_check_interval = 2000";
+
+/// It ends, without the locks that a function of the database's may have left
+/// for the session: they are of no transaction.
+const END: &str = "ROLLBACK; SELECT pg_advisory_unlock_all()";
+
+const VOLATILE: &str = "SELECT DISTINCT lower(p.proname::text) FROM pg_catalog.pg_proc p \
+    WHERE p.provolatile = 'v' AND NOT 'internal'::regtype = ANY (p.proargtypes) \
+    AND (p.pronamespace = 'pg_catalog'::regnamespace OR EXISTS (\
+        SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_proc'::regclass \
+        AND d.objid = p.oid AND d.deptype = 'e'))";
+
 const CURSOR: &str = "DECLARE gentle_rows NO SCROLL CURSOR FOR ";
+
+/// A stop that takes longer than this to get there is lost.
+const LONGEST: Duration = Duration::from_secs(5);
 
 /// The text that is brought at once, more or less.
 const ENOUGH: usize = 2 << 20;
@@ -91,7 +121,7 @@ impl Postgres {
         };
         let tls = MakeRustlsConnect::new(tls);
         let mut first = config.clone();
-        first.options("-c default_transaction_read_only=on");
+        first.options("-c default_transaction_read_only=on -c standard_conforming_strings=on");
         let client = first.connect(tls.clone()).or_else(|error| {
             // A pooler of connections (PgBouncer) may take no settings: each
             // question is in a transaction that only reads all the same.
@@ -106,17 +136,26 @@ impl Postgres {
                 Err(error)
             }
         });
-        let client = client.map_err(|error| match problem(&clean, &error, "", 0) {
+        let mut client = client.map_err(|error| match problem(&clean, &error, "", 0) {
             DbProblem::Query { said, .. } => DbProblem::Unreachable(said),
             DbProblem::Lost(said) => DbProblem::Unreachable(said),
             other => other,
         })?;
-        let open = Self {
+        let looks = format!("{BEGIN}{LOOKS}");
+        let begin = match client.batch_execute(&looks) {
+            Ok(()) => looks,
+            Err(_) => BEGIN.into(),
+        };
+        let _ = client.batch_execute("ROLLBACK");
+        let mut open = Self {
             token: client.cancel_token(),
             client: Mutex::new(client),
             tls,
             stopper: Stopper::default(),
             clean,
+            begin,
+            volatile: HashSet::new(),
+            echo: Mutex::default(),
         };
         // Some speak as PostgreSQL and aren't it: the wall has to be there.
         let holds = open.reading(|client, _| {
@@ -127,6 +166,13 @@ impl Postgres {
                 "the server has no transactions that only read".into(),
             ));
         }
+        let told = open.reading(|client, _| client.query(VOLATILE, &[]));
+        open.volatile = match told {
+            Ok(rows) => rows.iter().filter_map(|row| row.try_get(0).ok()).collect(),
+            Err(lost @ DbProblem::Lost(_)) => return Err(lost),
+            // The guard has a list of its own.
+            Err(_) => HashSet::new(),
+        };
         Ok(open)
     }
 
@@ -139,16 +185,25 @@ impl Postgres {
         if client.is_closed() {
             return Err(DbProblem::Lost("the connection is closed".into()));
         }
+        let echo = locked(&self.echo).take();
+        while let Some(left) = echo.and_then(|until| until.checked_duration_since(Instant::now()))
+            && !client.is_closed()
+        {
+            // It falls on this, and only on this.
+            let left = left.min(LONGEST).as_secs_f32();
+            let _ = client.batch_execute(&format!("SELECT pg_sleep({left})"));
+        }
         let running = self.stopper.begin();
-        let begun = client.batch_execute(BEGIN);
+        let begun = client.batch_execute(&self.begin);
         let done = begun
             .map_err(|error| self.problem(&error))
             .and_then(|()| work(&mut client, &running));
         let asked = running.is_asked();
-        drop(running);
-        // A stop that comes late falls on this, and only on this.
+        let echo = running.echo(done.is_err());
+        let longest = Instant::now() + LONGEST;
+        *locked(&self.echo) = echo.map(|until| until.min(longest));
         for _ in 0..3 {
-            if client.is_closed() || client.batch_execute("ROLLBACK").is_ok() {
+            if client.is_closed() || client.batch_execute(END).is_ok() {
                 break;
             }
         }
@@ -551,7 +606,7 @@ impl Database for Postgres {
     }
 
     fn run(&self, text: &str, limit: usize, sink: &mut dyn RowSink) -> Result<Ran, DbProblem> {
-        let reading = guard::sql(Engine::Postgres, text)?;
+        let reading = guard::sql_there(Engine::Postgres, text, &self.volatile)?;
         self.go(reading.sql, reading.opens, limit, sink)
     }
 

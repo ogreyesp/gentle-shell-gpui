@@ -492,6 +492,33 @@ fn a_file_that_another_program_writes_is_read() {
     drop(db);
 }
 
+/// What is written meanwhile is beside the file, and not beside its links.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_file_that_is_written_is_that_file() {
+    let folder = Folder::new();
+    let path = folder.path("real.db");
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (a); INSERT INTO t VALUES (1)")
+        .unwrap();
+    writer
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    writer
+        .execute_batch("INSERT INTO t VALUES (2), (3)")
+        .unwrap();
+    let (link, other) = (folder.path("link.db"), Folder::new());
+    let far = other.path("far.db");
+    std::os::unix::fs::symlink("real.db", &link).unwrap();
+    std::os::unix::fs::symlink(&link, &far).unwrap();
+    for path in [&path, &link, &far] {
+        let db = connect(&to_file(path.clone()), None).unwrap();
+        assert_eq!(one(&*db, "SELECT count(*) FROM t"), "3", "{path:?}");
+    }
+    assert_eq!(other.names(), ["far.db"]);
+}
+
 #[test]
 fn what_is_no_database_says_so() {
     let folder = Folder::new();

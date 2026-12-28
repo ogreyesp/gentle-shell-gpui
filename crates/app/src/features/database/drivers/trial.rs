@@ -13,6 +13,7 @@ use std::time::Instant;
 mod mongo;
 mod mysql;
 mod postgres;
+mod walls;
 
 fn variable(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} isn't said: see trial/servers.sh"))

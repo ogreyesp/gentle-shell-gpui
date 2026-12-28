@@ -3,8 +3,9 @@
 //! looks at the text, and the connection itself, however it is asked, lets
 //! nothing be written (each driver says how in its own file).
 
-use gentle_core::db::model::{
-    Catalog, Connection, DbProblem, Engine, Ran, RowSink, TableId, TableInfo,
+use gentle_core::db::{
+    model::{Catalog, Connection, DbProblem, Engine, Ran, RowSink, TableId, TableInfo},
+    places::misplaced,
 };
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
@@ -79,10 +80,11 @@ pub fn connect(to: &Connection, secret: Option<&Secret>) -> Result<Arc<dyn Datab
     let Some(engine) = to.engine else {
         return Err(DbProblem::Other("the connection has no engine".into()));
     };
-    if engine != Engine::Sqlite && to.host.contains(['@', '/', '?']) && !to.host.starts_with('/') {
-        // A whole address, maybe with its password: it isn't said again.
+    if misplaced(to).is_some() {
+        // A whole address, maybe with its password: it isn't said again, and
+        // goes to no server.
         return Err(DbProblem::Unreachable(
-            "the host is only a name or a number, not an address".into(),
+            "one of its parts has an address or a password in it".into(),
         ));
     }
     if to.host.chars().chain(to.user.chars()).any(char::is_control) {

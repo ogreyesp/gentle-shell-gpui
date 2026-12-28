@@ -6,8 +6,9 @@ use super::{
     lex::{self, Kind, Token},
     model::{DbProblem, Engine},
 };
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
+mod acts;
 mod mongo;
 #[cfg(test)]
 mod tests;
@@ -170,6 +171,17 @@ pub fn pragma_reads(name: &str, argument: Option<&str>) -> bool {
 
 /// The statement of an engine that speaks SQL, if it only reads.
 pub fn sql(engine: Engine, text: &str) -> Result<Reading<'_>, Refused> {
+    sql_there(engine, text, &HashSet::new())
+}
+
+/// The same, for a PostgreSQL that told which functions of its own and of its
+/// extensions are `VOLATILE`, in small letters: only those can act, and one
+/// that isn't known here to be harmless is refused.
+pub fn sql_there<'a>(
+    engine: Engine,
+    text: &'a str,
+    volatile: &HashSet<String>,
+) -> Result<Reading<'a>, Refused> {
     let refused = |why, at| Err(Refused { why, at: Some(at) });
     if let Some(at) = text.find('\0') {
         return refused(Refusal::Unclosed, at);
@@ -201,7 +213,7 @@ pub fn sql(engine: Engine, text: &str) -> Result<Reading<'_>, Refused> {
     }
     let opens = opening(engine, &words)?;
     for (at, token) in words.iter().enumerate() {
-        if let Some(why) = wrong(engine, &words, at) {
+        if let Some(why) = wrong(engine, &words, at, volatile) {
             return refused(why, token.at);
         }
     }
@@ -344,7 +356,12 @@ fn opening(engine: Engine, words: &[Token<'_>]) -> Result<Opens, Refused> {
 }
 
 /// What is wrong with the word at that place, if anything is.
-fn wrong(engine: Engine, words: &[Token<'_>], at: usize) -> Option<Refusal> {
+fn wrong(
+    engine: Engine,
+    words: &[Token<'_>],
+    at: usize,
+    volatile: &HashSet<String>,
+) -> Option<Refusal> {
     let token = &words[at];
     let next = |by: usize| words.get(at + by);
     let before = at.checked_sub(1).map(|at| &words[at]);
@@ -356,7 +373,7 @@ fn wrong(engine: Engine, words: &[Token<'_>], at: usize) -> Option<Refusal> {
                 token.text == "$" && next(1).is_some_and(|next| next.kind == Kind::Number)
             }
             Engine::MySql => token.text == "?",
-            _ => matches!(token.text, "?" | ":" | "@" | "$"),
+            _ => matches!(token.text, "?" | ":" | "@" | "$" | "#"),
         };
         return parameter.then_some(Refusal::Parameter);
     }
@@ -391,174 +408,23 @@ fn wrong(engine: Engine, words: &[Token<'_>], at: usize) -> Option<Refusal> {
             return Some(Refusal::Function("NEXT VALUE FOR".into()));
         }
     }
-    if called && let Some(name) = token.name() {
-        let schema = before
-            .filter(|before| before.is_mark("."))
-            .and_then(|_| words[..at - 1].last())
-            .and_then(Token::name);
-        if acts(engine, schema.as_deref(), &name) {
+    let dot = at
+        .checked_sub(2)
+        .filter(|_| before.is_some_and(|before| before.is_mark(".")));
+    let owner = dot.map(|at| &words[at]);
+    // PostgreSQL calls one of a single argument as a column of it too:
+    // `(5).f`, `a[1].f`, and `x.f` where `x` is of a `FROM`.
+    let column = engine == Engine::Postgres && owner.is_some() && !called;
+    if (called || column)
+        && let Some(name) = token.name()
+    {
+        let schema = owner.filter(|_| called).and_then(Token::name);
+        // Of a name nobody knows whether it is a table's: only the functions
+        // that are known count there.
+        let known = column && owner.is_some_and(|owner| owner.name().is_some());
+        if acts::acts(engine, schema.as_deref(), &name, known, volatile) {
             return Some(Refusal::Function(name.chars().take(60).collect()));
         }
     }
     None
-}
-
-/// Whether a function does something that a read-only transaction lets
-/// through: it acts on the server, on other sessions, on files or on other
-/// machines, runs SQL it is given as a text, or moves a sequence.
-fn acts(engine: Engine, schema: Option<&str>, name: &str) -> bool {
-    let begins = |all: &[&str]| all.iter().any(|with| name.starts_with(with));
-    match engine {
-        Engine::Postgres => {
-            let schemas = [
-                "aws_s3",
-                "aws_lambda",
-                "aws_commons",
-                "net",
-                "cron",
-                "dblink",
-            ];
-            schema.is_some_and(|schema| schemas.contains(&schema))
-                || name.starts_with("pg_") && !postgres_tells(name)
-                || begins(&[
-                    "dblink",
-                    "lo_",
-                    "http",
-                    "query_to_xml",
-                    "cursor_to_xml",
-                    "crosstab",
-                    "connectby",
-                    "ts_stat",
-                    "ts_rewrite",
-                    "run_command_on_",
-                    "postgres_fdw_disconnect",
-                    "binary_upgrade_",
-                ])
-                || [
-                    "loread",
-                    "lowrite",
-                    "set_config",
-                    "setval",
-                    "nextval",
-                    "setseed",
-                    "txid_current",
-                    "nextval_internal",
-                    "system",
-                    "exec",
-                ]
-                .contains(&name)
-        }
-        Engine::MySql => {
-            begins(&[
-                "sys_",
-                "group_replication_",
-                "asynchronous_connection_failover_",
-                "audit_",
-                "keyring_",
-                "mysql_firewall_",
-                "firewall_",
-                "version_tokens_",
-                "service_",
-                "gen_dictionary_",
-                "masking_dictionary",
-                "mysql_query_attribute_set",
-                "http_",
-                "telemetry_",
-                "test_",
-                "wsrep_",
-                "spider_",
-            ]) || [
-                "get_lock",
-                "release_lock",
-                "release_all_locks",
-                "load_file",
-                "master_pos_wait",
-                "master_gtid_wait",
-                "source_pos_wait",
-                "wait_for_executed_gtid_set",
-                "wait_until_sql_thread_after_gtids",
-                "set_user_id",
-                "nextval",
-                "setval",
-                "flush_rewrite_rules",
-                "load_rewrite_rules",
-            ]
-            .contains(&name)
-        }
-        Engine::Sqlite => {
-            begins(&[
-                "fts3_tokenizer",
-                "writefile",
-                "edit",
-                "readfile",
-                "fsdir",
-                "shell",
-            ]) || name == "load_extension"
-        }
-        Engine::Mongo => true,
-    }
-}
-
-/// The functions of PostgreSQL's administration that only tell something: any
-/// other `pg_…` is refused, for the servers add some that act.
-fn postgres_tells(name: &str) -> bool {
-    [
-        "pg_get_",
-        "pg_size_",
-        "pg_stat_get_",
-        "pg_describe_",
-        "pg_identify_",
-        "pg_last_",
-        "pg_partition_",
-        "pg_tablespace_",
-        "pg_timezone_",
-        "pg_collation_",
-        "pg_input_",
-    ]
-    .iter()
-    .any(|with| name.starts_with(with))
-        || name.ends_with("_is_visible")
-        || [
-            "pg_typeof",
-            "pg_sleep",
-            "pg_sleep_for",
-            "pg_sleep_until",
-            "pg_backend_pid",
-            "pg_blocking_pids",
-            "pg_safe_snapshot_blocking_pids",
-            "pg_column_size",
-            "pg_column_compression",
-            "pg_column_toast_chunk_id",
-            "pg_database_size",
-            "pg_indexes_size",
-            "pg_relation_size",
-            "pg_relation_filenode",
-            "pg_relation_filepath",
-            "pg_table_size",
-            "pg_total_relation_size",
-            "pg_has_role",
-            "pg_is_in_recovery",
-            "pg_is_wal_replay_paused",
-            "pg_is_other_temp_schema",
-            "pg_my_temp_schema",
-            "pg_postmaster_start_time",
-            "pg_conf_load_time",
-            "pg_current_wal_lsn",
-            "pg_current_wal_insert_lsn",
-            "pg_current_wal_flush_lsn",
-            "pg_current_snapshot",
-            "pg_wal_lsn_diff",
-            "pg_walfile_name",
-            "pg_char_to_encoding",
-            "pg_encoding_to_char",
-            "pg_client_encoding",
-            "pg_index_column_has_property",
-            "pg_index_has_property",
-            "pg_indexam_has_property",
-            "pg_options_to_table",
-            "pg_basetype",
-            "pg_lock_status",
-            "pg_trigger_depth",
-        ]
-        .contains(&name)
 }

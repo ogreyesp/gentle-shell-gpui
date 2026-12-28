@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gentle_core::db::model::{Catalog, Connection, DbProblem, Engine, TableId, TableInfo};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -20,7 +20,7 @@ use gpui_kit::*;
 use super::diagram::{DiagramEvent, DiagramView};
 use super::drivers::{self, Database, Secret};
 use super::kept::{self, Kept, Section, Work};
-use super::link::Link;
+use super::link::{Leaving, Link};
 use super::{secrets, store};
 use crate::features::table_viewer;
 use crate::shared::{data_dir, language, ui};
@@ -40,6 +40,9 @@ pub(super) use words::problem_said;
 
 /// What changed is written once it has been still for this long.
 const STILL: Duration = Duration::from_millis(400);
+/// What quitting waits for the servers to stop what runs there: one far from
+/// here takes some round trips to hear it.
+const LEAVES: Duration = Duration::from_secs(2);
 
 /// What the screen asks of whoever holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +64,7 @@ pub enum Place {
 
 type Opens =
     dyn Fn(&Connection, Option<&Secret>) -> Result<Arc<dyn Database>, DbProblem> + Send + Sync;
-type Address = dyn Fn(&str) -> Option<(Connection, Option<Secret>)> + Send + Sync;
+type Address = dyn Fn(&str) -> Result<secrets::Parsed, secrets::NoAddress> + Send + Sync;
 type Keeps = dyn Fn(&str, &Secret) -> Result<(), DbProblem> + Send + Sync;
 type Reads = dyn Fn(&str) -> Result<Option<Secret>, DbProblem> + Send + Sync;
 type Forgets = dyn Fn(&str) -> Result<(), DbProblem> + Send + Sync;
@@ -185,17 +188,22 @@ impl DatabaseView {
     }
 
     pub(crate) fn with(doors: Doors, data: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        let connections = data.as_deref().map(store::connections).unwrap_or_default();
+        let read = data.as_deref().map(store::read).unwrap_or_default();
         let kept = data.as_deref().map(kept::read).unwrap_or_default();
+        let said = unread(&read, &kept, cx);
+        let connections = read.connections;
         let was = kept.shown.as_ref();
         let there = was.is_some_and(|id| connections.iter().any(|one| one.id == *id));
-        let _quit = cx.on_app_quit(|this, cx| {
+        let _quit = cx.on_app_quit(|this, _| {
             this.save();
-            let any = this.open.values().any(|open| open.link.is_some());
+            // What runs in a server has to stop before the app is gone. It
+            // waits here: GPUI gives much less to what is waited for later.
+            let until = Instant::now() + LEAVES;
+            let links = this.open.values_mut().filter_map(|open| open.link.take());
+            let leaving: Vec<Leaving> = links.map(Link::leave).collect();
+            leaving.iter().for_each(|one| one.wait(until));
             this.open.clear();
-            // What runs in a server is told to stop before the app is gone.
-            let wait = Duration::from_millis(if any { 120 } else { 0 });
-            cx.background_executor().timer(wait)
+            std::future::ready(())
         });
         cx.on_release(|this, cx| {
             let rows = this.open.values_mut().flat_map(Open::all_rows);
@@ -214,7 +222,7 @@ impl DatabaseView {
             open: HashMap::new(),
             kept,
             removing: None,
-            said: None,
+            said,
             drawer: false,
             tabs: ScrollHandle::new(),
             unsaved: false,
@@ -584,7 +592,44 @@ impl DatabaseView {
     }
 }
 
+/// What was saved and can't be read, which is still in its file.
+fn unread(read: &store::Read, kept: &Kept, cx: &App) -> Option<String> {
+    let mut notes = Vec::new();
+    if read.broken {
+        notes.push(language::text(cx, "database.unread.connections"));
+    }
+    match read.unknown {
+        0 => {}
+        1 => notes.push(language::text(cx, "database.unread.newer.one")),
+        n => {
+            let n = n.to_string();
+            notes.push(said(cx, "database.unread.newer.many", &[("n", &n)]));
+        }
+    }
+    if let Some(aside) = &kept.aside {
+        let name = aside.file_name().unwrap_or_default().to_string_lossy();
+        notes.push(said(cx, "database.unread.open", &[("file", &name)]));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 impl Open {
+    /// What is left when it goes to another server: nothing of what was read,
+    /// and all that was written. The windows of its rows, to be closed.
+    fn elsewhere(&mut self) -> Vec<AnyWindowHandle> {
+        let windows = self.all_rows().filter_map(|rows| rows.window.take());
+        let windows = windows.collect();
+        let mut queries = std::mem::take(&mut self.queries);
+        for query in queries.values_mut() {
+            query.rows = None;
+        }
+        *self = Self {
+            queries,
+            ..Self::default()
+        };
+        windows
+    }
+
     /// The connection goes, and with it all that was on its way.
     fn leave(&mut self, state: State) {
         self.state = state;

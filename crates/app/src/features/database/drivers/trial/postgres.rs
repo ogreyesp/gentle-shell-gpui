@@ -170,7 +170,7 @@ fn postgres_tells_all_it_holds() {
             detailed.rows = table.rows;
             assert_eq!(&detailed, table);
             let (taken, ran) = ask(&*db, &db.peek(&table.id)).unwrap();
-            assert!(ran.rows <= 100);
+            assert!(ran.rows <= PEEK as u64);
             assert_eq!(taken.columns.len(), table.fields.len());
         }
     }

@@ -512,6 +512,43 @@ fn lets_nothing_be_written(here: &str) {
     }
 }
 
+/// What a query sets or leaves in the session isn't of what comes after it.
+fn leaves_nothing_in_the_session(here: &str) {
+    let mut other = other(here);
+    for sql in [
+        "DROP FUNCTION IF EXISTS crm.leaves",
+        "CREATE FUNCTION crm.leaves() RETURNS int DETERMINISTIC NO SQL BEGIN \
+         SET SESSION sql_select_limit = 3; SET SESSION sql_mode = 'ANSI_QUOTES'; \
+         SET NAMES latin1; RETURN 1; END",
+    ] {
+        other.query_drop(sql).unwrap();
+    }
+    let mut kept = || -> u64 {
+        let sql = "SHOW GLOBAL STATUS LIKE 'Prepared_stmt_count'";
+        let (_, many): (String, u64) = other.query_first(sql).unwrap().unwrap();
+        many
+    };
+    let db = all_of(here, "admin");
+    let before = db.catalog().unwrap();
+    let statements = kept();
+    let first = db.peek(&id("trial", "event"));
+    for text in [
+        &*first,
+        "SELECT crm.leaves()",
+        "SELECT nothing",
+        "SHOW TABLES",
+    ] {
+        let _ = db.run(text, 20, &mut Taken::default());
+        assert_eq!(db.catalog().unwrap(), before, "after {text}");
+        assert_eq!(one(&*db, "SELECT \"a;b\""), "a;b", "after {text}");
+        assert_eq!(one(&*db, "SELECT 'ñandú 🦤'"), "ñandú 🦤", "after {text}");
+    }
+    let details = db.details(&id("many300", "t299")).unwrap();
+    assert_eq!(&details.fields, &find(&before, "many300", "t299").fields);
+    assert_eq!(kept(), statements, "statements were left in the server");
+    other.query_drop("DROP FUNCTION crm.leaves").unwrap();
+}
+
 macro_rules! both {
     ($($name:ident: $what:ident, $here:expr;)*) => {
         $(#[test]
@@ -528,9 +565,11 @@ both! {
     mysql_brings_the_rows_as_they_come_and_stops: brings_the_rows_as_they_come_and_stops, MYSQL;
     mysql_says_what_is_wrong_and_where: says_what_is_wrong_and_where, MYSQL;
     mysql_lets_nothing_be_written: lets_nothing_be_written, MYSQL;
+    mysql_leaves_nothing_in_the_session: leaves_nothing_in_the_session, MYSQL;
     mariadb_tells_all_it_holds: tells_all_it_holds, MARIADB;
     mariadb_gives_every_value_whole: gives_every_value_whole, MARIADB;
     mariadb_brings_the_rows_as_they_come_and_stops: brings_the_rows_as_they_come_and_stops, MARIADB;
     mariadb_says_what_is_wrong_and_where: says_what_is_wrong_and_where, MARIADB;
     mariadb_lets_nothing_be_written: lets_nothing_be_written, MARIADB;
+    mariadb_leaves_nothing_in_the_session: leaves_nothing_in_the_session, MARIADB;
 }

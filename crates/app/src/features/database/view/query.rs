@@ -767,6 +767,10 @@ impl DatabaseView {
         let values = [("rows", came.as_str()), ("time", time.as_str())];
         let mut text = said(cx, "database.query.ended", &values);
         let cut = end.cut.map(|limit| {
+            if end.rows < limit as u64 {
+                // What they take up cut them before the limit did.
+                return language::text(cx, "database.query.cut_size");
+            }
             let n = figures(cx).count(limit as u64);
             said(cx, "database.query.cut", &[("n", &n)])
         });

@@ -40,6 +40,14 @@ fn that_it_only_reads_is_always_in_sight(cx: &mut TestAppContext) {
         assert!(s.shows("database-readonly"), "{width}");
     }
     assert!(!s.shows("database-could-write"));
+    // It doesn't promise what a view of the database's own can break.
+    let texts = s.cx.update(|_, cx| {
+        ["database.readonly.why", "database.could_write"].map(|key| language::text(cx, key))
+    });
+    for text in texts {
+        assert!(text.contains("vista o una función"), "{text}");
+        assert!(text.contains("un usuario que solo pueda leer"), "{text}");
+    }
 }
 
 #[gpui_kit::test]
@@ -150,6 +158,97 @@ fn an_address_in_the_servers_field_is_taken_apart(cx: &mut TestAppContext) {
     let tree = s.tree().to_string();
     assert!(!tree.contains(PASSWORD), "its password was in sight");
     assert!(tree.contains("casa.example"));
+}
+
+/// A password where it isn't its place is taken from sight at once, is said,
+/// and gets to no file.
+#[gpui_kit::test]
+fn a_password_in_any_field_is_said_and_never_saved(cx: &mut TestAppContext) {
+    let mut s = screen(cx);
+    s.click("database-new");
+    s.fill("host", "casa.example");
+    let before = s.files();
+    let names = [
+        ("name", "Nombre"),
+        ("host", "Servidor"),
+        ("user", "Usuario"),
+        ("database", "Base de datos"),
+        ("authority", "Archivo de la autoridad (opcional)"),
+    ];
+    for text in [
+        format!("host=db.example user=ana password={PASSWORD}"),
+        format!("ana:{PASSWORD}@casa.example/libros"),
+    ] {
+        for (field, name) in names {
+            s.fill(field, &text);
+            let said = s.says("database-form-said");
+            assert!(
+                said.contains(name) && said.contains("contraseña"),
+                "{field}: {said}"
+            );
+            let tree = s.tree().to_string();
+            assert!(!tree.contains(PASSWORD), "in sight in {field}");
+        }
+    }
+    // Told by what else it may be: it stays to be put right.
+    for (field, text, name) in [
+        ("user", "ana:secreta", "Usuario"),
+        ("host", "casa example", "Servidor"),
+        ("database", "libros?sslmode=require", "Base de datos"),
+        ("name", "mysql://casa/libros", "Nombre"),
+    ] {
+        s.fill("host", "casa.example");
+        s.fill(field, text);
+        for button in ["database-save", "database-try"] {
+            s.click(button);
+            let said = s.says("database-form-said");
+            assert!(said.contains(name), "{field}, {button}: {said}");
+        }
+        s.fill(field, "libros");
+    }
+    s.wait(1_000);
+    assert_eq!(s.files(), before);
+    assert_eq!(store::connections(&s.dir.0).len(), 1);
+    assert!(s.fake.connects.lock().unwrap().is_empty());
+}
+
+/// Whose password can't be told apart: nothing of it is taken.
+#[gpui_kit::test]
+fn an_ambiguous_address_is_said(cx: &mut TestAppContext) {
+    let mut s = screen(cx);
+    s.click("database-new");
+    let address = format!("postgres://ana:{PASSWORD}?x@casa.example/libros");
+    s.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address.clone()));
+    s.click("database-paste");
+    assert!(s.says("database-form-said").contains("%40"));
+    s.fill("host", &address);
+    assert!(s.says("database-form-said").contains("%40"));
+    assert!(!s.tree().to_string().contains(PASSWORD));
+}
+
+/// What a newer version left, or somebody broke, isn't taken for nothing.
+#[gpui_kit::test]
+fn connections_that_cant_be_read_are_said(cx: &mut TestAppContext) {
+    let s = screen(cx);
+    let file = s.dir.0.join("database/connections.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let newer = text.replacen('[', r#"[{"id": "x", "engine": "oracle"},"#, 1);
+    std::fs::write(&file, newer).unwrap();
+    let mut s = s.again(cx);
+    assert!(s.shows("database-connection-c-1"));
+    let said = s.says("database-said");
+    assert!(
+        said.contains("1 conexión") && said.contains("más nueva"),
+        "{said}"
+    );
+    std::fs::write(&file, "{").unwrap();
+    std::fs::write(s.dir.0.join("database/open.json"), b"\xff").unwrap();
+    let mut s = s.again(cx);
+    let said = s.says("database-said");
+    assert!(
+        said.contains("connections.json") && said.contains("open.json"),
+        "{said}"
+    );
 }
 
 #[gpui_kit::test]
