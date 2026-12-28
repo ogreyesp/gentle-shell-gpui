@@ -278,17 +278,23 @@ impl Workspace {
             }
         });
         let (Some(tree), Some(&focused)) = (tree, reopened.first()) else {
-            // A project's screen opened again since is the one it has.
-            let project = closed
+            // A project's screen, or its library, opened again since is the
+            // one it has.
+            let one = closed
                 .layout
                 .leaves()
                 .into_iter()
                 .find_map(|slot| match slot {
-                    Slot::Closed(saved) => (saved.kind == PaneKind::Project).then_some(saved.cwd),
+                    Slot::Closed(saved) => {
+                        let kinds = [PaneKind::Project, PaneKind::Artifacts];
+                        (kinds.contains(&saved.kind)).then_some((saved.kind, saved.cwd))
+                    }
                     _ => None,
                 });
-            if let Some(folder) = project {
-                self.open_project(folder, window, cx);
+            match one {
+                Some((PaneKind::Project, folder)) => self.open_project(folder, window, cx),
+                Some((_, folder)) => self.open_library(folder, window, cx),
+                None => {}
             }
             return;
         };
@@ -589,6 +595,7 @@ mod tests {
                     _lifecycle: Vec::new(),
                     shell_check: Default::default(),
                     projects: Default::default(),
+                    libraries: Default::default(),
                     tables: Default::default(),
                     notices: cx.new(|_| Notices::default()),
                     renaming: None,

@@ -93,9 +93,10 @@ impl Workspace {
                     .is_some_and(|(a, b)| same_file(a, b))
         });
         let pane = self.register_surface_pane(view, cwd, window, cx);
-        if let Some((id, _)) = waiting
+        if let Some((id, before)) = waiting
             && let Some(new) = self.panes.remove(&pane)
         {
+            before.update(cx, |before, cx| before.give_way(view, cx));
             self.panes.insert(id, new);
             self.reveal_pane(id, window, cx);
             return;
@@ -106,21 +107,23 @@ impl Workspace {
         }
     }
 
-    fn register_surface_pane(
+    pub(super) fn register_surface_pane(
         &mut self,
         view: &Entity<SurfacePane>,
         cwd: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneId {
-        let shown = view.clone();
+        view.update(cx, |view, _| view.set_folder(cwd.clone()));
+        let (shown, probed) = (view.clone(), view.clone());
         let item = PaneItem {
             kind: PaneKind::Surface,
             view: view.clone().into(),
             focus: view.read(cx).focus_handle(),
             title: Rc::new(move |cx: &App| shown.read(cx).title(cx)),
-            // What isn't sent stays with the surface's session.
-            unsaved: None,
+            // What isn't sent stays with the surface's session, or in the
+            // library, but for a form's answers there.
+            unsaved: Some(Rc::new(move |cx: &App| probed.read(cx).unsaved(cx))),
         };
         let id = self.register_built_pane(item, cwd, None, cx);
         let events = cx.subscribe_in(view, window, Self::on_surface_pane_event);
@@ -148,7 +151,23 @@ impl Workspace {
         match event {
             SurfacePaneEvent::Gone => self.take_pane_out(id, window, cx),
             SurfacePaneEvent::Reveal => self.reveal_pane(id, window, cx),
-            SurfacePaneEvent::Open => self.open_surface_conversation(id, view, window, cx),
+            SurfacePaneEvent::Open => {
+                if let Some(file) = view.read(cx).file().cloned() {
+                    let cwd = self.panes[&id].cwd.clone();
+                    self.go_to_conversation(file, cwd, Some(id), window, cx);
+                }
+            }
+            SurfacePaneEvent::ToWindow => self.surface_to_window(view, window, cx),
+            SurfacePaneEvent::ToPane => {}
+            SurfacePaneEvent::Say(result) => {
+                window.push_notification(super::artifacts::note_of(result), cx)
+            }
+            SurfacePaneEvent::Table(rows) => {
+                self.open_table_of(view, rows, Some(id), window, cx);
+            }
+            SurfacePaneEvent::Web(url) => {
+                self.open_web(url.clone(), Some(id), true, window, cx);
+            }
             SurfacePaneEvent::Changed => {
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
@@ -175,7 +194,7 @@ impl Workspace {
     }
 
     /// The pane whose agent has the conversation `file`.
-    fn conversation_pane(&self, file: &Path, cx: &App) -> Option<PaneId> {
+    pub(super) fn conversation_pane(&self, file: &Path, cx: &App) -> Option<PaneId> {
         let listed = listed_session(file, cx);
         self.panes.keys().copied().find(|id| {
             self.pane_agent(*id, cx).is_some_and(|agent| {
@@ -265,22 +284,16 @@ impl Workspace {
     /// Each pane that waits gets its surface from the tab that has its
     /// conversation loaded.
     pub(super) fn fill_surface_panes(&self, cx: &mut App) {
-        for (_, view) in self.waiting_panes(cx) {
-            let file = view.read(cx).file();
-            let agent = file
-                .and_then(|file| self.conversation_pane(file, cx))
-                .and_then(|pane| self.pane_agent(pane, cx));
-            if let Some(agent) = agent {
-                agent.update(cx, |agent, cx| agent.fill_surface_pane(&view, cx));
-            } else {
-                view.update(cx, |view, cx| view.unloaded(cx));
-            }
+        let panes = self.waiting_panes(cx).into_iter().map(|(_, view)| view);
+        for view in panes.chain(self.waiting_windows(cx)) {
+            self.fill_surface(&view, cx);
         }
     }
 
-    /// The pane `saved` describes, waiting for its conversation unless a tab
-    /// has it loaded; `None` when it names no surface of a conversation that
-    /// is still there.
+    /// The pane `saved` describes, with what the library keeps of it or
+    /// waiting for its conversation, unless a tab has it loaded; `None` when
+    /// it names no surface of the library nor of a conversation that is still
+    /// there.
     pub(super) fn restore_surface_pane(
         &mut self,
         saved: &SavedPane,
@@ -292,30 +305,34 @@ impl Workspace {
             .clone()
             .filter(|id| genui::is_surface_id(id))?;
         let file = saved.session.clone();
-        let file = file.filter(|file| panes::may_resume(file, &saved.cwd))?;
+        let there = (file.as_ref()).is_some_and(|file| panes::may_resume(file, &saved.cwd));
         let title = saved.title.clone().unwrap_or_default();
-        let view = cx.new(|cx| SurfacePane::new(id, Some(file), title, cx));
+        let view = cx.new(|cx| {
+            let mut view = SurfacePane::new(id, file, title, cx);
+            view.set_folder(saved.cwd.clone());
+            view
+        });
+        if !view.update(cx, |view, cx| view.show_saved(cx)) && !there {
+            return None;
+        }
         // Once it is in its tab.
         cx.defer_in(window, |this, _, cx| this.fill_surface_panes(cx));
         Some(self.register_surface_pane(&view, saved.cwd.clone(), window, cx))
     }
 
-    /// The button of a pane that waits: what has its conversation, or a new
-    /// tab for it beside the pane.
-    fn open_surface_conversation(
+    /// Show the conversation `file`, of the project `cwd`: what has it, or a
+    /// new tab for it beside the pane `from`, one with its surface.
+    pub(super) fn go_to_conversation(
         &mut self,
-        id: PaneId,
-        view: &Entity<SurfacePane>,
+        file: PathBuf,
+        cwd: PathBuf,
+        from: Option<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(file) = view.read(cx).file().cloned() else {
-            return;
-        };
         if let Some(pane) = self.holder(&file, true, window, cx) {
             return self.show_holder(pane, file, window, cx);
         }
-        let cwd = self.panes[&id].cwd.clone();
         if !panes::may_resume(&file, &cwd) {
             let gone = language::text(cx, "workspace.surface.no_conversation");
             window.push_notification(Notification::warning(gone), cx);
@@ -334,9 +351,12 @@ impl Workspace {
         if let Some(agent) = self.pane_agent(agent, cx) {
             agent.update(cx, |agent, _| agent.follow_served(follow));
         }
-        self.reveal_pane(id, window, cx);
-        match self.room_beside(id, window) {
-            Some(axis) => self.split_built_pane(id, agent, axis, true, window, cx),
+        if let Some(from) = from {
+            self.reveal_pane(from, window, cx);
+        }
+        let room = from.and_then(|from| Some((from, self.room_beside(from, window)?)));
+        match room {
+            Some((from, axis)) => self.split_built_pane(from, agent, axis, true, window, cx),
             None => self.push_pane_tab(agent, window, cx),
         }
         self.start_shown(window, cx);

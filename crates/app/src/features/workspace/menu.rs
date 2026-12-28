@@ -34,6 +34,7 @@ pub(super) enum SpaceMenuItem {
     NewTerminalTab,
     NewCanvasTab,
     NewTowerTab,
+    Library,
     Project,
     NewWorkspace,
     Delete,
@@ -52,6 +53,7 @@ impl SpaceMenuItem {
             Self::NewTerminalTab => ("workspace.menu.new_terminal_tab", IconName::SquareTerminal),
             Self::NewCanvasTab => ("workspace.menu.new_canvas_tab", IconName::PenTool),
             Self::NewTowerTab => ("workspace.menu.new_tower_tab", IconName::Building2),
+            Self::Library => ("workspace.menu.library", PaneKind::Artifacts.icon()),
             Self::Project => ("workspace.menu.project", PaneKind::Project.icon()),
             Self::NewWorkspace => ("workspace.menu.new_workspace", IconName::FolderPlus),
             Self::Delete => ("workspace.menu.delete", IconName::Trash),
@@ -85,12 +87,13 @@ pub(super) fn deferred_item(
 
 /// The items of a workspace's `+` menu ([`Workspace::open_add_menu`]):
 /// without `terminal` New terminal isn't offered; without `resume`,
-/// Continue last session shows greyed; without `project` (another machine's)
-/// its screen isn't offered.
+/// Continue last session shows greyed; without `library` and `project`
+/// (another machine's) their screens aren't offered.
 pub(super) struct AddMenu {
     pub agent: AddMenuAction,
     pub terminal: Option<AddMenuAction>,
     pub resume: Option<AddMenuAction>,
+    pub library: Option<AddMenuAction>,
     pub project: Option<AddMenuAction>,
 }
 
@@ -222,6 +225,11 @@ impl Workspace {
                     this.continue_last_session_in(index, window, cx);
                 }
             })),
+            library: Some(Rc::new(move |this, window, cx| {
+                if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
+                    this.open_space_library(index, window, cx);
+                }
+            })),
             project: Some(Rc::new(move |this, window, cx| {
                 if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
                     this.open_space_project(index, window, cx);
@@ -233,8 +241,9 @@ impl Workspace {
 
     /// A workspace's `+` menu, local or on another machine: New agent, New
     /// terminal (when `actions` has one), Continue last session (greyed
-    /// without one) and what its project loads (when `actions` has it). An item closes the menu, then acts once the popup's
-    /// event dispatch is left (it may construct a session and its backend).
+    /// without one), its library and what its project loads (when `actions`
+    /// has them). An item closes the menu, then acts once the popup's event
+    /// dispatch is left (it may construct a session and its backend).
     pub(super) fn open_add_menu(
         &mut self,
         key: &'static str,
@@ -256,6 +265,7 @@ impl Workspace {
                     agent,
                     terminal,
                     resume,
+                    library,
                     project,
                 } = actions;
                 let new_agent = item(
@@ -282,13 +292,16 @@ impl Workspace {
                     menu = menu.item(new_terminal);
                 }
                 menu = menu.item(resume);
-                match project {
-                    Some(project) => {
-                        let item = SpaceMenuItem::Project.item(cx);
-                        menu.item(deferred_item(item, &weak, Some(project)))
+                let screens = [
+                    (SpaceMenuItem::Library, library),
+                    (SpaceMenuItem::Project, project),
+                ];
+                for (item, action) in screens {
+                    if action.is_some() {
+                        menu = menu.item(deferred_item(item.item(cx), &weak, action));
                     }
-                    None => menu,
                 }
+                menu
             },
             window,
             cx,
@@ -333,7 +346,7 @@ impl Workspace {
         let terminal = weak.clone();
         let canvas = weak.clone();
         let tower = weak.clone();
-        let project = weak.clone();
+        let (library, project) = (weak.clone(), weak.clone());
         let new_space = weak.clone();
         let delete = weak;
         let menu = menu
@@ -431,6 +444,14 @@ impl Workspace {
                         }
                         this.open_tower(window, cx);
                     });
+                }),
+        )
+        .item(
+            SpaceMenuItem::Library
+                .item(cx)
+                .on_click(move |_, window, cx| {
+                    let _ =
+                        library.update(cx, |this, cx| this.open_space_library(index, window, cx));
                 }),
         )
         .item(

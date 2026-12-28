@@ -14,7 +14,8 @@
 //! the conversation's side panel ([`GenUi::pin`]), that panel's width
 //! (`pinned.rs`), which are in a window of their own or in a pane
 //! (`apart.rs`), the edits not sent yet ([`unsent::Unsent`]) and saved
-//! templates (`store.rs`).
+//! templates (`store.rs`). What the project's library keeps of a surface is
+//! drawn by the same views, without its conversation (`saved.rs`).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -49,6 +50,7 @@ pub mod pinned;
 mod pointer;
 mod refs;
 mod review;
+mod saved;
 mod sequence;
 mod share;
 mod states;
@@ -61,7 +63,7 @@ mod timeline;
 mod unsent;
 mod view;
 
-pub use apart::{close as close_window, open as open_window};
+pub use apart::{close as close_window, open as open_window, open_pane as open_pane_window};
 pub use diagram::{DiagramEvent, DiagramView};
 pub use extension::install;
 pub(crate) use extension::write_if_changed;

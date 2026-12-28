@@ -8,6 +8,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
+use crate::features::artifacts;
 use crate::features::canvas::CanvasView;
 use crate::features::files::FileView;
 use crate::features::history::HistoryView;
@@ -140,6 +141,8 @@ pub fn register(cx: &mut App) {
             let view = cx.new(|cx| ProjectView::new(cwd, cx));
             project::pane_item(view, cx)
         });
+    let library: crate::shared::pane::PaneFactory =
+        Rc::new(|cwd: PathBuf, _: &mut Window, cx: &mut App| artifacts::open(cwd, cx));
     let table: crate::shared::pane::PaneFactory =
         Rc::new(|path: PathBuf, _: &mut Window, cx: &mut App| {
             table_viewer::open(path, table_viewer::engine::open, cx)
@@ -153,6 +156,7 @@ pub fn register(cx: &mut App) {
         canvas: Some(canvas),
         tower: Some(tower),
         project: Some(project),
+        artifacts: Some(library),
         table: Some(table),
     });
 }
