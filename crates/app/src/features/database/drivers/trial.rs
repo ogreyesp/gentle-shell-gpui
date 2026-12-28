@@ -9,7 +9,7 @@ use super::{
     *,
 };
 use gentle_core::db::model::{TableKind, Tls};
-use std::time::Instant;
+use std::{process::Command, time::Instant};
 
 mod chance;
 mod mongo;
@@ -63,6 +63,31 @@ fn find<'a>(all: &'a Catalog, schema: &str, name: &str) -> &'a TableInfo {
     let id = id(schema, name);
     let found = all.tables.iter().find(|table| table.id == id);
     found.unwrap_or_else(|| panic!("{schema}.{name} isn't told"))
+}
+
+/// All that the app asks by itself of who opens a connection, looks at each
+/// table and closes it. The tables of `many…` are all alike.
+fn looks_at_all(to: &Connection, secret: &Secret) {
+    let db = connect(to, Some(secret)).unwrap();
+    for table in db.catalog().unwrap().tables {
+        if !table.id.schema.starts_with("many") {
+            db.details(&table.id).unwrap();
+            ask(&*db, &db.peek(&table.id)).unwrap();
+        }
+    }
+}
+
+/// What the container of this variable writes: `docker <first> <it> <then>`.
+fn docker(first: &str, name: &str, then: &[&str]) -> String {
+    let it = name.to_lowercase().replace('_', "-");
+    let told = Command::new("docker")
+        .args([first, &it])
+        .args(then)
+        .output();
+    let told = told.unwrap();
+    assert!(told.status.success(), "{told:?}");
+    let all = [told.stdout, told.stderr].concat();
+    String::from_utf8_lossy(&all).into_owned()
 }
 
 fn short(text: &str) -> String {

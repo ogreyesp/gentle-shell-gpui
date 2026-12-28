@@ -185,6 +185,89 @@ fn postgres_tells_all_it_holds() {
 
 #[test]
 #[ignore = "needs GS_TRIAL_POSTGRES"]
+fn postgres_counts_what_nobody_counted() {
+    let mut other = other();
+    other
+        .batch_execute(
+            "DROP TABLE IF EXISTS shop.never, shop.since; \
+             CREATE TABLE shop.never WITH (autovacuum_enabled = off) AS \
+                 SELECT n FROM generate_series(1, 7) n; \
+             CREATE TABLE shop.since WITH (autovacuum_enabled = off) AS \
+                 SELECT n FROM generate_series(1, 5) n; \
+             ANALYZE shop.since; \
+             INSERT INTO shop.since SELECT n FROM generate_series(6, 11) n",
+        )
+        .unwrap();
+    let db = open(Engine::Postgres, HERE, "admin");
+    let all = db.catalog().unwrap();
+    let told = ["never", "since"].map(|name| {
+        (
+            find(&all, "shop", name).rows,
+            db.details(&id("shop", name)).unwrap().rows,
+        )
+    });
+    // Who can't read it is told the rest, and goes on.
+    let reader = open(Engine::Postgres, HERE, "reader");
+    let since = reader.details(&id("shop", "since")).unwrap();
+    assert_eq!((since.rows, since.fields.len()), (Some(5), 1));
+    assert_eq!(
+        reader.details(&id("shop", "country")).unwrap().rows,
+        Some(3)
+    );
+    other
+        .batch_execute("DROP TABLE shop.never, shop.since")
+        .unwrap();
+    assert_eq!(told, [(None, Some(7)), (Some(5), Some(11))]);
+}
+
+/// What the server's log says is wrong while this is done.
+fn wrong_in_the_log(what: impl FnOnce()) -> Vec<String> {
+    let mut other = other();
+    let mut mark = || {
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+        let mark = format!("gs-mark {}.", now.as_nanos());
+        let sql = format!("DO $$ BEGIN RAISE LOG '{mark}'; END $$");
+        other.batch_execute(&sql).unwrap();
+        mark
+    };
+    let from = mark();
+    what();
+    let to = mark();
+    let start = Instant::now();
+    loop {
+        let log = docker("logs", HERE, &[]);
+        let after = log.split_once(&from).map(|(_, after)| after);
+        if let Some((between, _)) = after.and_then(|after| after.split_once(&to)) {
+            let bad = [" WARNING: ", " ERROR: ", " FATAL: ", " STATEMENT: "];
+            let lines = between.lines();
+            return lines
+                .filter(|line| bad.iter().any(|bad| line.contains(bad)))
+                .filter(|line| !line.contains("gs-mark"))
+                .map(Into::into)
+                .collect();
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "it has no log");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+#[ignore = "needs GS_TRIAL_POSTGRES"]
+fn postgres_is_asked_nothing_wrong() {
+    let wrong = wrong_in_the_log(|| {
+        let db = open(Engine::Postgres, HERE, "admin");
+        assert!(ask(&*db, "SELECT nothing").is_err());
+    });
+    assert_eq!(wrong.len(), 2, "the log tells the errors: {wrong:#?}");
+    for user in ["admin", "reader"] {
+        let to = to(Engine::Postgres, HERE, user);
+        let wrong = wrong_in_the_log(|| looks_at_all(&to, &password(user)));
+        assert!(wrong.is_empty(), "{user}: {wrong:#?}");
+    }
+}
+
+#[test]
+#[ignore = "needs GS_TRIAL_POSTGRES"]
 fn postgres_gives_every_value_whole() {
     let db = open(Engine::Postgres, HERE, "reader");
     let one = |text| one(&*db, text);

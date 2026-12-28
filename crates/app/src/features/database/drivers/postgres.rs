@@ -615,7 +615,7 @@ impl Database for Postgres {
                 // server says about it stays.
                 let sql = format!(
                     "SET LOCAL statement_timeout = 3000; \
-                     SELECT count(*) FROM (SELECT 1 FROM {} LIMIT {}) AS some",
+                     SELECT count(*) FROM (SELECT 1 FROM {} LIMIT {}) AS counted",
                     quoted_table(id, '"'),
                     COUNTED + 1
                 );

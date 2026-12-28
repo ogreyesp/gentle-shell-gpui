@@ -431,10 +431,11 @@ impl MySql {
 }
 
 /// Whether what a user was given lets it write.
-fn could_write(conn: &mut Conn) -> Result<bool, Error> {
+fn could_write(conn: &mut Conn, maria: bool) -> Result<bool, Error> {
     let mut grants: Vec<String> = conn.query("SHOW GRANTS")?;
-    // What a role gives is told apart in MySQL, and among them in MariaDB.
-    if grants.iter().any(|grant| !grant.contains(" ON ")) {
+    // What a role gives is told apart in MySQL, and among them in MariaDB,
+    // where that question is an error and no role is a `NULL`.
+    if !maria && grants.iter().any(|grant| !grant.contains(" ON ")) {
         let role: Option<String> = conn
             .query_first("SELECT CURRENT_ROLE()")
             .unwrap_or_default();
@@ -698,7 +699,7 @@ impl Database for MySql {
                 engine: Engine::MySql,
                 version: format!("{} {number}", if maria { "MariaDB" } else { "MySQL" }),
                 tables: self.tables(conn, None)?,
-                could_write: could_write(conn).unwrap_or(true),
+                could_write: could_write(conn, maria).unwrap_or(true),
             })
         })
     }

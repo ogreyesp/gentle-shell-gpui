@@ -173,6 +173,79 @@ fn tells_all_it_holds(here: &str) {
     assert!(reader.tables.iter().all(|table| table.id.schema == "trial"));
 }
 
+/// What the server took for an error while this was done. MySQL keeps the last
+/// 10,000 statements when it is told to; MariaDB writes the wrong ones.
+fn wrong_there(here: &str, what: impl FnOnce()) -> Vec<String> {
+    let mut other = other(here);
+    if here == MARIADB {
+        let log = "INSTALL PLUGIN IF NOT EXISTS SQL_ERROR_LOG SONAME 'sql_errlog'";
+        other.query_drop(log).unwrap();
+        other.query_drop("SELECT nothing").unwrap_err();
+        let all = || docker("exec", here, &["cat", "/gs/data/sql_errors.log"]);
+        let before = all().len();
+        what();
+        let after = all().split_off(before);
+        return after.lines().map(Into::into).collect();
+    }
+    for sql in [
+        "UPDATE performance_schema.setup_consumers SET ENABLED = 'YES' \
+         WHERE NAME = 'events_statements_history_long'",
+        "TRUNCATE performance_schema.events_statements_history_long",
+    ] {
+        other.query_drop(sql).unwrap();
+    }
+    what();
+    other
+        .query(
+            "SELECT concat(coalesce(MESSAGE_TEXT, ''), ': ', coalesce(SQL_TEXT, EVENT_NAME)) \
+             FROM performance_schema.events_statements_history_long WHERE ERRORS > 0",
+        )
+        .unwrap()
+}
+
+fn is_asked_nothing_wrong(here: &str) {
+    let mut other = other(here);
+    let maria = here == MARIADB;
+    let secret = password("admin");
+    for sql in [
+        "DROP USER IF EXISTS holder, idle",
+        "DROP ROLE IF EXISTS looker",
+        "CREATE ROLE looker",
+        "GRANT SELECT, SHOW VIEW ON trial.* TO looker",
+        &format!("CREATE USER holder IDENTIFIED BY '{}'", secret.reveal()),
+        &format!("CREATE USER idle IDENTIFIED BY '{}'", secret.reveal()),
+        // It has it, and doesn't use it.
+        "GRANT looker TO holder, idle",
+        match maria {
+            true => "SET DEFAULT ROLE looker FOR holder",
+            false => "SET DEFAULT ROLE looker TO holder",
+        },
+    ] {
+        other.query_drop(sql).unwrap();
+    }
+    let wrong = wrong_there(here, || {
+        let db = open(Engine::MySql, here, "admin");
+        assert!(ask(&*db, "SELECT nothing").is_err());
+    });
+    let told = wrong.iter().any(|one| one.contains("'nothing'"));
+    assert!(told, "it tells the errors: {wrong:#?}");
+    for user in ["admin", "reader", "holder", "idle"] {
+        let to = Connection {
+            database: if user == "reader" { "trial" } else { "" }.into(),
+            ..to(Engine::MySql, here, user)
+        };
+        let mut wrong = wrong_there(here, || looks_at_all(&to, &password(user)));
+        if maria {
+            // Asked once, to know whether it has it.
+            wrong.retain(|one| !one.contains("information_schema_stats_expiry"));
+        }
+        assert!(wrong.is_empty(), "{user}: {wrong:#?}");
+    }
+    for sql in ["DROP USER holder, idle", "DROP ROLE looker"] {
+        other.query_drop(sql).unwrap();
+    }
+}
+
 fn gives_every_value_whole(here: &str) {
     let db = open(Engine::MySql, here, "reader");
     let maria = here == MARIADB;
@@ -664,6 +737,7 @@ macro_rules! both {
 
 both! {
     mysql_tells_all_it_holds: tells_all_it_holds, MYSQL;
+    mysql_is_asked_nothing_wrong: is_asked_nothing_wrong, MYSQL;
     mysql_gives_every_value_whole: gives_every_value_whole, MYSQL;
     mysql_brings_the_rows_as_they_come_and_stops: brings_the_rows_as_they_come_and_stops, MYSQL;
     mysql_says_what_is_wrong_and_where: says_what_is_wrong_and_where, MYSQL;
@@ -672,6 +746,7 @@ both! {
     mysql_runs_what_is_ordinary: runs_what_is_ordinary, MYSQL;
     mariadb_runs_what_is_ordinary: runs_what_is_ordinary, MARIADB;
     mariadb_tells_all_it_holds: tells_all_it_holds, MARIADB;
+    mariadb_is_asked_nothing_wrong: is_asked_nothing_wrong, MARIADB;
     mariadb_gives_every_value_whole: gives_every_value_whole, MARIADB;
     mariadb_brings_the_rows_as_they_come_and_stops: brings_the_rows_as_they_come_and_stops, MARIADB;
     mariadb_says_what_is_wrong_and_where: says_what_is_wrong_and_where, MARIADB;
