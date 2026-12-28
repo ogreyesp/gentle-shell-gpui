@@ -580,7 +580,7 @@ impl PanelView {
                             .text_color(ui::fg())
                             .child(value),
                     )
-                    .child(
+                    .children(self.asks().then(|| {
                         h_flex().gap_1().child(
                             div().debug_selector(|| "genui-chart-ask".into()).child(
                                 ActionButton::new("genui-chart-ask")
@@ -590,8 +590,8 @@ impl PanelView {
                                     .label(ask_label)
                                     .on_click(cx.listener(|this, _, _, cx| this.ask_point(cx))),
                             ),
-                        ),
-                    ),
+                        )
+                    })),
             )
         });
 

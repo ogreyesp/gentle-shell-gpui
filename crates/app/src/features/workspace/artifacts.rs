@@ -2,7 +2,7 @@
 //! a window of its own, as the project's screen. The window finds it wherever
 //! it is, moves it from one to the other and opens what is asked of it: a
 //! table in its viewer (`tables.rs`), anything else as a surface without its
-//! conversation (`genui/saved.rs`), in a pane (`surface_pane.rs`) or in a
+//! conversation, to look at it (`genui/saved.rs`), in a pane (`surface_pane.rs`) or in a
 //! window of its own.
 
 use gentle_core::artifacts::{Artifact, Key, TABLE};
@@ -424,10 +424,7 @@ impl Workspace {
     fn opened_before(&self, cx: &App) -> Option<PaneId> {
         let leaves = self.tab()?.leaves().into_iter();
         let mut leaves = leaves.filter_map(|id| Some((id, self.surface_pane(id)?)));
-        leaves.find_map(|(id, view)| {
-            let view = view.read(cx);
-            (view.is_saved() && !view.unsaved(cx)).then_some(id)
-        })
+        leaves.find_map(|(id, view)| view.read(cx).is_saved().then_some(id))
     }
 
     /// Go to the pane or the window that has the surface `which`, moved when
@@ -510,12 +507,6 @@ impl Workspace {
     pub(super) fn waiting_windows(&self, cx: &App) -> Vec<Entity<SurfacePane>> {
         let apart = self.libraries.apart.iter().map(|it| it.view.clone());
         apart.filter(|view| view.read(cx).waits()).collect()
-    }
-
-    /// Those whose window would lose a form's answers by closing.
-    pub(super) fn unsaved_surface_windows(&self, cx: &App) -> usize {
-        let apart = self.libraries.apart.iter();
-        apart.filter(|it| it.view.read(cx).unsaved(cx)).count()
     }
 
     pub(super) fn surface_to_window(

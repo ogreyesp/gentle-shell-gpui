@@ -1970,11 +1970,9 @@ impl Workspace {
                 names(&unsaved),
                 language::text(cx, "workspace.close.unsaved.lost"),
             );
-            // The project's switches are applied, and a form of the library
-            // is sent: neither is saved with a key.
+            // The project's switches are applied, not saved with a key.
             let saves = |pane: &Pane| {
-                let kept = [PaneKind::Project, PaneKind::Surface].contains(&pane.item.kind);
-                !kept && unsaved.contains(&(pane.item.title)(cx))
+                pane.item.kind != PaneKind::Project && unsaved.contains(&(pane.item.title)(cx))
             };
             if self.panes.values().any(saves) {
                 line.push_str(&format!(

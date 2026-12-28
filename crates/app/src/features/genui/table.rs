@@ -15,7 +15,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -225,6 +225,9 @@ impl PanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.locked() {
+            return;
+        }
         let Some(s) = self.table() else { return };
         let table = s.edits.working();
         if !table.editable {
@@ -365,6 +368,7 @@ impl PanelView {
         let visible = s.visible();
         let scroll = s.scroll.clone();
         let wrapped = s.wrapped.clone();
+        let locked = self.locked();
         let selectable = table.selectable;
         let flexible = !table.columns.iter().any(|c| c.kind == ColumnType::Text);
         let all_selected = !visible.is_empty()
@@ -428,6 +432,7 @@ impl PanelView {
                         Checkbox::new("genui-table-all")
                             .xsmall()
                             .checked(all_selected)
+                            .disabled(locked)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
                     ),
                 )
@@ -555,6 +560,7 @@ impl PanelView {
             return div().into_any_element();
         };
         let table = s.edits.working();
+        let locked = self.locked();
         let row = &table.rows[ix];
         let selected = table.selection.contains(&row.id);
         let flexible = !table.columns.iter().any(|c| c.kind == ColumnType::Text);
@@ -581,14 +587,14 @@ impl PanelView {
             .text_size(rems(12.5 / 16.))
             // In an editable table a click belongs to the cell (double-click
             // edits); rows are selected with their checkbox.
-            .when(table.selectable && !table.editable, |d| {
+            .when(table.selectable && !table.editable && !locked, |d| {
                 d.role(Role::ListBoxOption)
                     .aria_label(table.row_label(&row.id))
                     .aria_selected(selected)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(&id, cx)))
             })
-            .hover(|d| d.bg(ui::surface_hover()));
+            .when(!locked, |d| d.hover(|d| d.bg(ui::surface_hover())));
         if selected {
             element = element.bg(ui::accent().opacity(0.10));
         }
@@ -605,6 +611,7 @@ impl PanelView {
                         Checkbox::new(SharedString::from(format!("genui-check-{}", row.id)))
                             .xsmall()
                             .checked(selected)
+                            .disabled(locked)
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(&id, cx))),
                     ),
             );
@@ -638,7 +645,7 @@ impl PanelView {
                     .when(column.align == Align::Right, |d| d.justify_end())
                     .when(column.align == Align::Center, |d| d.justify_center())
                     .child(cell)
-                    .when(table.editable, |d| {
+                    .when(table.editable && !locked, |d| {
                         d.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             if event.click_count() >= 2 {
                                 cx.stop_propagation();
@@ -657,28 +664,35 @@ impl PanelView {
         }
         let label = table.row_label(&row.id);
         let ask_tip = language::text(cx, "genui.table.ask_row");
+        let ask = |d: Stateful<Div>| {
+            d.debug_selector({
+                let selector = format!("genui-ask-{}", row.id);
+                move || selector
+            })
+            .flex()
+            .justify_center()
+            .opacity(0.)
+            .group_hover("genui-row", |d| d.opacity(1.))
+            .cursor_pointer()
+            .text_color(ui::muted())
+            .hover(|d| d.text_color(ui::fg()))
+            .child(Icon::new(IconName::MessageSquare).xsmall())
+            .role(Role::Button)
+            .aria_label(language::text(cx, "genui.table.ask_row_named").replace("{}", &label))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(ask_tip.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.ask(&format!("the row “{label}” ({ask_id})"), cx);
+            }))
+        };
         element = element.child(
             div()
                 .id(SharedString::from(format!("genui-ask-{}", row.id)))
                 .w(rems(22. / 16.))
                 .flex_shrink_0()
-                .flex()
-                .justify_center()
-                .opacity(0.)
-                .group_hover("genui-row", |d| d.opacity(1.))
-                .cursor_pointer()
-                .text_color(ui::muted())
-                .hover(|d| d.text_color(ui::fg()))
-                .child(Icon::new(IconName::MessageSquare).xsmall())
-                .role(Role::Button)
-                .aria_label(language::text(cx, "genui.table.ask_row_named").replace("{}", &label))
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(ask_tip.clone()).build(window, cx)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.ask(&format!("the row “{label}” ({ask_id})"), cx);
-                }))
+                .when(self.asks(), ask)
                 .test_support(),
         );
         let place = self.glides.at(&row.id);

@@ -321,10 +321,14 @@ impl SessionView {
         // and a launch shows the conversation it resumes before that.
         let resuming = self.launching_session().cloned();
         let session = resuming.or_else(|| self.session_file());
+        let conversation = self.conversation();
+        if (self.genui.kept).is_left_for(conversation, session.as_deref()) {
+            self.leave_library(cx);
+        }
         let items = &self.transcript.items;
         self.genui.keep_edits_for(session.as_deref(), items, cx);
-        self.place_library(session.as_deref());
         self.genui.leave_others(cx);
+        self.place_library(session.as_deref(), cx);
         let (file, _) = self.conversation_there();
         self.genui.name_panes(file.as_deref(), cx);
         let dirty = self.transcript.take_dirty();
@@ -387,12 +391,12 @@ impl SessionView {
             self.genui.restore_pins(session.as_deref(), cx);
         }
         self.watch_surfaces(cx);
-        self.sync_library(cx);
         if self.genui.take_news() {
             cx.emit(super::SessionEvent::SurfacesChanged);
         }
         self.genui.restore_edits(&self.transcript.items, cx);
         self.keep_edits(cx);
+        self.sync_library(cx);
         // A new step joins the run before it, and a turn that starts or
         // settles changes the last one: restate every run from the one
         // around the first change (earlier items can sit in it) on.

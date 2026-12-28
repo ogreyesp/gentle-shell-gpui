@@ -593,6 +593,7 @@ impl PanelView {
             return div().into_any_element();
         };
         let picked = s.selected.as_deref() == Some(&format!("t:{}", t.id));
+        let locked = self.locked();
         let (x, y) = s.canvas.at(bar.x, bar.y, rem);
         let press = |grip: Grip| {
             let id = t.id.clone();
@@ -625,6 +626,7 @@ impl PanelView {
                     this.press_link(&link_id, event, window, cx)
                 }),
             );
+        let link = (!locked).then_some(link);
         let grip = |end: Grip, name: &'static str| {
             div()
                 .id((name, ix))
@@ -658,10 +660,10 @@ impl PanelView {
             .top(y)
             .w(px(bar.w * scale))
             .h(px(bar.h * scale))
-            .cursor(CursorStyle::OpenHand)
+            .cursor(self.grab_cursor())
             .on_mouse_down(MouseButton::Left, press(Grip::Move));
         if t.milestone {
-            return base.rounded_full().child(link).into_any_element();
+            return base.rounded_full().children(link).into_any_element();
         }
         let progress = t.progress.map(|p| f32::from(p) / 100.);
         // The bar keeps its tone; the critical path shows as a heavier
@@ -716,9 +718,11 @@ impl PanelView {
                         .child(format!("{}%", (p * 100.).round())),
                 )
             })
-            .child(grip(Grip::Start, "genui-tl-start"))
-            .child(grip(Grip::End, "genui-tl-end"))
-            .child(link)
+            .when(!locked, |d| {
+                d.child(grip(Grip::Start, "genui-tl-start"))
+                    .child(grip(Grip::End, "genui-tl-end"))
+            })
+            .children(link)
             .into_any_element()
     }
 
@@ -793,7 +797,7 @@ impl PanelView {
                     ui::accent(),
                 ));
             }
-            rows.push(canvas::actions(vec![
+            rows.extend(self.actions(vec![
                 rename,
                 canvas::action("genui-tl-ask", IconName::MessageSquare, ask_label.clone())
                     .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
@@ -825,28 +829,29 @@ impl PanelView {
         // language, the prompt's subject stays English.
         let title = timeline::dependency_line(&first, &second, &|key| language::text(cx, key));
         let subject = timeline::dependency_subject(&first, &second);
+        let actions = self.actions(vec![
+            canvas::action(
+                "genui-tl-unlink",
+                IconName::Unlink,
+                language::text(cx, "genui.timeline.remove"),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.timeline_remove(
+                    Change::RemoveDependency {
+                        task: task.clone(),
+                        on: on.clone(),
+                    },
+                    cx,
+                )
+            })),
+            canvas::action("genui-tl-ask", IconName::MessageSquare, ask_label.clone())
+                .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
+        ]);
         Some(canvas::details(
             IconName::Link,
             ui::info(),
             title,
-            vec![canvas::actions(vec![
-                canvas::action(
-                    "genui-tl-unlink",
-                    IconName::Unlink,
-                    language::text(cx, "genui.timeline.remove"),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.timeline_remove(
-                        Change::RemoveDependency {
-                            task: task.clone(),
-                            on: on.clone(),
-                        },
-                        cx,
-                    )
-                })),
-                canvas::action("genui-tl-ask", IconName::MessageSquare, ask_label.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
-            ])],
+            actions.into_iter().collect(),
             cx,
         ))
     }
@@ -882,6 +887,9 @@ impl PanelView {
         if event.click_count >= 2 {
             self.timeline_rename(&key, window, cx);
             return;
+        }
+        if self.locked() {
+            return self.canvas_select(Some(key), cx);
         }
         let rem = window.rem_size();
         if let Some(s) = state(self) {

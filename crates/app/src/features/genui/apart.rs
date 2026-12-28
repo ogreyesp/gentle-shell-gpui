@@ -6,7 +6,6 @@
 
 use std::path::Path;
 
-use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{TitleBar, WindowExt as _, v_flex};
@@ -18,7 +17,7 @@ use super::panel::Body;
 use super::share::PAGE_WINDOWS;
 use super::{DiagramView, GenUi, HtmlView, MERMAID, PanelView, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::features::workspace::{self, ClosePane, CloseTab};
-use crate::shared::{language, themes, ui};
+use crate::shared::{themes, ui};
 
 /// The window's size when the screen has room for it, its smallest, and how
 /// far it opens from the main window's corner (px).
@@ -106,11 +105,6 @@ impl Held {
             Self::Pane(pane) => pane.clone().into(),
         }
     }
-
-    /// See [`SurfacePane::unsaved`].
-    fn unsaved(&self, cx: &App) -> bool {
-        matches!(self, Self::Pane(pane) if pane.read(cx).unsaved(cx))
-    }
 }
 
 /// Open `surface` in a window near `main`. `opened` runs as it is made,
@@ -172,19 +166,10 @@ fn open_held(
         }
         let handle = window.window_handle();
         let id = handle.window_id();
-        let pane = match &held {
-            Held::Pane(pane) => Some(pane.downgrade()),
-            Held::Surface(_) => None,
-        };
         // However it is closed, it goes by [`close`].
-        window.on_window_should_close(cx, move |window, cx| {
-            let pane = pane.as_ref().and_then(WeakEntity::upgrade);
-            if pane.is_some_and(|pane| pane.read(cx).unsaved(cx)) {
-                ask_to_close(window, cx);
-            } else {
-                cx.spawn(async move |cx| cx.update(|cx| close(handle, cx)))
-                    .detach();
-            }
+        window.on_window_should_close(cx, move |_, cx| {
+            cx.spawn(async move |cx| cx.update(|cx| close(handle, cx)))
+                .detach();
             false
         });
         ui::set_side_window(id, true, cx);
@@ -227,35 +212,6 @@ pub struct SurfaceWindow {
     title: String,
 }
 
-/// Close this window, asking first when a form's answers would be lost.
-fn ask_or_close(host: &Entity<SurfaceWindow>, window: &mut Window, cx: &mut App) {
-    if host.read(cx).held.unsaved(cx) {
-        ask_to_close(window, cx);
-    } else {
-        close(window.window_handle(), cx);
-    }
-}
-
-fn ask_to_close(window: &mut Window, cx: &mut App) {
-    if window.has_active_dialog(cx) {
-        return;
-    }
-    let handle = window.window_handle();
-    window.open_alert_dialog(cx, move |alert, _, cx| {
-        alert
-            .bg(ui::popover_bg())
-            .title(language::text(cx, "genui.saved.close.title"))
-            .description(language::text(cx, "genui.saved.close.note"))
-            .ok_text(language::text(cx, "genui.saved.close.ok"))
-            .ok_variant(ButtonVariant::Danger)
-            .show_cancel(true)
-            .on_ok(move |_, _, cx| {
-                close(handle, cx);
-                true
-            })
-    });
-}
-
 impl Render for SurfaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.held.title(cx);
@@ -269,7 +225,6 @@ impl Render for SurfaceWindow {
         if let Some(page) = self.held.page(cx) {
             page.update(cx, |page, cx| page.set_obscured(covered, cx));
         }
-        let (pane, tab) = (cx.entity(), cx.entity());
         let content = v_flex()
             .size_full()
             .bg(ui::screen_bg())
@@ -277,8 +232,8 @@ impl Render for SurfaceWindow {
             .capture_any_mouse_down(|_, window, _| {
                 crate::features::browser::reclaim_keyboard(window)
             })
-            .on_action(move |_: &ClosePane, window, cx| ask_or_close(&pane, window, cx))
-            .on_action(move |_: &CloseTab, window, cx| ask_or_close(&tab, window, cx))
+            .on_action(|_: &ClosePane, window, cx| close(window.window_handle(), cx))
+            .on_action(|_: &CloseTab, window, cx| close(window.window_handle(), cx))
             .child(TitleBar::new().bg(gpui_kit::transparent_black()))
             .child(
                 div()
@@ -503,9 +458,10 @@ impl GenUi {
     /// The conversation of `id` leaves this tab: its window closes, and its
     /// pane waits for it.
     fn leave(&mut self, id: &str, cx: &mut App) {
+        let in_library = self.kept.has(id) || self.kept.is_looking();
         match self.apart.remove(id).map(|apart| apart.host) {
             Some(Host::Pane(pane)) => {
-                let _ = pane.update(cx, |pane, cx| pane.wait(cx));
+                let _ = pane.update(cx, |pane, cx| pane.wait(in_library, cx));
             }
             Some(host) => host.dismiss(cx),
             None => {}
@@ -525,8 +481,6 @@ impl GenUi {
     /// Every surface away leaves with its conversation, and the pages kept out
     /// of sight go: the session's tab is closed, or its folder changes.
     pub fn close_windows(&mut self, cx: &mut App) {
-        // What a pane draws from now on starts from what is kept.
-        self.save_edits(cx);
         for id in self.apart.keys().cloned().collect::<Vec<_>>() {
             self.leave(&id, cx);
         }
@@ -563,7 +517,7 @@ impl GenUi {
 
     /// `pane` waits for a surface of this conversation, which is loaded: give
     /// it, or say why not. Closed by the agent, or in another place by now,
-    /// the pane goes, but for one the library keeps that the agent closed.
+    /// the pane goes, but for one of the library that the agent closed.
     pub fn fill_pane(&mut self, pane: &Entity<SurfacePane>, left: Left, cx: &mut App) {
         let id = pane.read(cx).id().to_string();
         match id.as_str() {
@@ -571,14 +525,11 @@ impl GenUi {
             TODO_BOARD => self.open_todo_board(cx),
             _ => {}
         }
-        let elsewhere = self.surface(&id).filter(|_| self.is_apart(&id)).cloned();
-        if let Some(surface) = elsewhere {
-            pane.update(cx, |pane, cx| pane.hand_over(&surface, cx));
+        let ended = self.ended.contains(&id) && !self.is_apart(&id);
+        if ended && pane.read(cx).is_saved() {
+            return;
         }
-        if self.ended.contains(&id) && !self.is_apart(&id) && pane.read(cx).is_saved() {
-            // The agent closed it, and the library keeps it.
-            pane.update(cx, |pane, cx| pane.ended(cx));
-        } else if self.bring_forward(&id, cx) || self.ended.contains(&id) {
+        if self.bring_forward(&id, cx) || self.ended.contains(&id) {
             pane.update(cx, |pane, cx| pane.gone(cx));
         // An answer says the same in an older page: no later one changes it.
         } else if (!self.older || id.starts_with(MERMAID))

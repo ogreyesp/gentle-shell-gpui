@@ -35,6 +35,10 @@ pub struct Env {
     pub pinned: bool,
     /// In the project's library.
     pub kept: bool,
+    /// Opened from there: it is only looked at, with nothing in it that would
+    /// change it or tell the agent. Whoever draws a surface asks
+    /// [`PanelView::locked`](super::PanelView::locked), or here.
+    pub saved: bool,
     /// In a window of its own, or in a pane.
     pub apart: bool,
     /// Of the two, in a pane.
@@ -348,7 +352,8 @@ const PANE: Place = ("genui-pane", IconName::Columns2, "genui.share.pane", || {
 });
 
 /// The toolbar's buttons that take view `V` to a window of its own and to a
-/// pane, without the one it is in, which has the one that brings it back.
+/// pane, without the one it is in, which has the one that brings it back,
+/// unless it is the library's.
 pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Vec<AnyElement> {
     let back: Place = (
         "genui-window-back",
@@ -361,7 +366,11 @@ pub fn places<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> 
         (true, true) => [WINDOW, back],
         (true, false) => [PANE, back],
     };
-    let can = |place: &Place| env.over.is_none() || PAGE_WINDOWS || place.0 != WINDOW.0;
+    let can = |place: &Place| match place.0 {
+        "genui-window" => env.over.is_none() || PAGE_WINDOWS,
+        "genui-window-back" => !env.saved,
+        _ => true,
+    };
     let button = |(id, icon, tip, event): Place| {
         let button = bare(id, icon)
             // A field being typed in keeps the keyboard: it goes along.
@@ -392,7 +401,8 @@ pub fn named<E: IntoElement>(
 /// The toolbar's library button, pin button (not away from the conversation)
 /// and Export menu for view `V`; `source` reads what the view shows when a menu entry is
 /// picked. A diagram of an answer, only seen away from it, has a button for
-/// its source, and is nobody's template.
+/// its source, and is nobody's template. One of the library is there already,
+/// and doesn't ask the agent for its docs.
 pub fn tools<V: EventEmitter<DiagramEvent>>(
     env: &Env,
     kind: &str,
@@ -401,7 +411,7 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
 ) -> impl IntoElement + use<V> {
     let weak = cx.entity().downgrade();
     let formats = formats(kind);
-    let has_docs = export::docs_format(kind).is_some();
+    let has_docs = export::docs_format(kind).is_some() && !env.saved;
     let of_answer = kind == "mermaid";
     let export = bare("genui-export", IconName::Share2);
     let export_tip = language::text(cx, "genui.share.export");
@@ -423,7 +433,7 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
     h_flex()
         .flex_shrink_0()
         .gap_0p5()
-        .child(library(env, cx))
+        .children((!env.saved).then(|| library(env, cx)))
         .children((!env.apart).then(|| pin(env, cx)))
         .children(of_answer.then(|| {
             tool(

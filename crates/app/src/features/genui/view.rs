@@ -292,49 +292,51 @@ impl DiagramView {
                     .flex_shrink_0()
                     .ml_auto()
                     .when(!tight, |d| d.gap_0p5())
-                    .child(
-                        tool(
-                            "genui-add",
-                            IconName::Plus,
-                            language::text(cx, "genui.diagram.add_node"),
-                        )
-                        .disabled(self.locked)
-                        .on_click(cx.listener(|this, _, window, cx| this.add_node(window, cx))),
-                    )
-                    .child(
-                        tool(
-                            "genui-group",
-                            IconName::Group,
-                            language::text(cx, "genui.diagram.group"),
-                        )
-                        .disabled(self.locked || !has_nodes)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.group_selection(window, cx)),
-                        ),
-                    )
-                    .child(
-                        tool("genui-direction", direction_icon, direction_tip)
+                    .when(!self.env.saved, |d| {
+                        d.child(
+                            tool(
+                                "genui-add",
+                                IconName::Plus,
+                                language::text(cx, "genui.diagram.add_node"),
+                            )
                             .disabled(self.locked)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_direction(cx))),
-                    )
-                    .child(
-                        tool(
-                            "genui-undo",
-                            IconName::Undo2,
-                            language::text(cx, "genui.diagram.undo"),
+                            .on_click(cx.listener(|this, _, window, cx| this.add_node(window, cx))),
                         )
-                        .disabled(!self.can_undo())
-                        .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
-                    )
-                    .child(
-                        tool(
-                            "genui-redo",
-                            IconName::Redo2,
-                            language::text(cx, "genui.diagram.redo"),
+                        .child(
+                            tool(
+                                "genui-group",
+                                IconName::Group,
+                                language::text(cx, "genui.diagram.group"),
+                            )
+                            .disabled(self.locked || !has_nodes)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.group_selection(window, cx)),
+                            ),
                         )
-                        .disabled(!self.can_redo())
-                        .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
-                    )
+                        .child(
+                            tool("genui-direction", direction_icon, direction_tip)
+                                .disabled(self.locked)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_direction(cx))),
+                        )
+                        .child(
+                            tool(
+                                "genui-undo",
+                                IconName::Undo2,
+                                language::text(cx, "genui.diagram.undo"),
+                            )
+                            .disabled(!self.can_undo())
+                            .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                        )
+                        .child(
+                            tool(
+                                "genui-redo",
+                                IconName::Redo2,
+                                language::text(cx, "genui.diagram.redo"),
+                            )
+                            .disabled(!self.can_redo())
+                            .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
+                        )
+                    })
                     .child(super::share::tools(
                         &self.env,
                         "diagram",
@@ -844,10 +846,14 @@ impl DiagramView {
             })
             .when_some(node.code_ref.clone().filter(|_| s >= 0.5), |d, code_ref| {
                 let selector = format!("genui-node-ref-{}", node.id);
-                let found = matches!(
-                    self.env.ref_state(&code_ref),
-                    super::share::RefState::Found(_) | super::share::RefState::Unknown
-                );
+                // One of the library leads nowhere: it only says that there
+                // is one.
+                let opens = !self.env.saved;
+                let found = opens
+                    && matches!(
+                        self.env.ref_state(&code_ref),
+                        super::share::RefState::Found(_) | super::share::RefState::Unknown
+                    );
                 d.child(
                     div()
                         .id(("genui-node-ref", ix))
@@ -860,29 +866,32 @@ impl DiagramView {
                         .items_center()
                         .justify_center()
                         .rounded(px(5. * s))
-                        .cursor_pointer()
                         .text_color(if found { ui::accent() } else { ui::faint() })
-                        .hover(|d| d.bg(ui::surface_hover()))
                         .child(
-                            Icon::new(if found {
+                            Icon::new(if found || !opens {
                                 IconName::FileCode
                             } else {
                                 IconName::FileX
                             })
                             .size(px(12. * s)),
                         )
-                        .role(Role::Link)
                         .aria_label(code_ref.text())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(DiagramEvent::OpenRef(code_ref.clone()));
-                        }))
+                        .when(opens, |d| {
+                            d.role(Role::Link)
+                                .cursor_pointer()
+                                .hover(|d| d.bg(ui::surface_hover()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(DiagramEvent::OpenRef(code_ref.clone()));
+                                }))
+                        })
                         .test_support(),
                 )
             })
-            .child(handle(false))
-            .child(handle(true));
+            .when(!self.env.saved, |d| {
+                d.child(handle(false)).child(handle(true))
+            });
         card.into_any_element()
     }
 
@@ -942,7 +951,7 @@ impl DiagramView {
                     cx.notify();
                 })),
             )
-            .child(
+            .children((!self.env.saved).then(|| {
                 control(
                     "genui-lock",
                     if self.locked {
@@ -957,8 +966,8 @@ impl DiagramView {
                     },
                 )
                 .when(self.locked, |b| b.text_color(ui::accent()))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_lock(cx))),
-            )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_lock(cx)))
+            }))
     }
 
     /// The minimap, bottom-right: press or drag to move the view there.
@@ -1136,11 +1145,14 @@ impl DiagramView {
                 .child(language::text(cx, "genui.diagram.sent")),
             _ => footer
                 .text_color(ui::faint())
-                .child(div().flex_1().min_w_0().truncate().child(if self.locked {
-                    language::text(cx, "genui.diagram.guide_locked")
-                } else {
-                    language::text(cx, "genui.diagram.guide")
-                })),
+                .child(div().flex_1().min_w_0().truncate().child(language::text(
+                    cx,
+                    match (self.env.saved, self.locked) {
+                        (true, _) => "genui.saved.hint",
+                        (false, true) => "genui.diagram.guide_locked",
+                        (false, false) => "genui.diagram.guide",
+                    },
+                ))),
         }
     }
 }

@@ -43,8 +43,10 @@ impl DiagramView {
                 }
             },
         ));
-        let ask = action("genui-ask", IconName::MessageSquare, ask_label)
-            .on_click(cx.listener(|this, _, _, cx| this.ask(cx)));
+        let ask = (!self.env.saved).then(|| {
+            action("genui-ask", IconName::MessageSquare, ask_label)
+                .on_click(cx.listener(|this, _, _, cx| this.ask(cx)))
+        });
         let delete = action("genui-delete", IconName::Trash, delete_label)
             .on_click(cx.listener(|this, _, _, cx| this.delete_selection(cx)));
         let text = |text: String| {
@@ -288,7 +290,7 @@ impl DiagramView {
                 );
                 actions = actions
                     .when(editable, |d| d.child(rename))
-                    .child(ask)
+                    .children(ask)
                     .when(editable, |d| d.child(delete));
             }
             Selection::Nodes(ids) => {
@@ -322,7 +324,7 @@ impl DiagramView {
                                 })),
                         )
                     })
-                    .child(ask)
+                    .children(ask)
                     .when(editable, |d| d.child(delete));
             }
             Selection::Edge(id) => {
@@ -382,7 +384,7 @@ impl DiagramView {
                 panel = panel.when_some(edge.label.clone(), |d, label| d.child(text(label)));
                 actions = actions
                     .when(editable, |d| d.child(rename))
-                    .child(ask)
+                    .children(ask)
                     .when(editable, |d| d.child(delete));
             }
             Selection::Group(id) => {
@@ -416,17 +418,15 @@ impl DiagramView {
                     }
                 }
                 let ungroup_action = language::text(cx, "genui.details.ungroup");
-                actions =
-                    actions
-                        .when(editable, |d| d.child(rename))
-                        .child(ask)
-                        .when(editable, |d| {
-                            d.child(
-                                action("genui-delete", IconName::Ungroup, ungroup_action).on_click(
-                                    cx.listener(|this, _, _, cx| this.delete_selection(cx)),
-                                ),
-                            )
-                        });
+                actions = actions
+                    .when(editable, |d| d.child(rename))
+                    .children(ask)
+                    .when(editable, |d| {
+                        d.child(
+                            action("genui-delete", IconName::Ungroup, ungroup_action)
+                                .on_click(cx.listener(|this, _, _, cx| this.delete_selection(cx))),
+                        )
+                    });
             }
         }
         Some(

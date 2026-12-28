@@ -1,5 +1,6 @@
 //! What a project's library keeps of a surface or a table of a conversation,
-//! so that it can be opened without it.
+//! so that it can be looked at without it: a copy, which goes only from the
+//! conversation to here.
 
 use std::path::PathBuf;
 
@@ -52,12 +53,13 @@ pub struct Artifact {
     pub title: String,
     /// The surface's version it has.
     pub version: u64,
-    /// As the agent wrote it, without the user's edits. A table of an answer
-    /// is its CSV, a Mermaid diagram its source.
+    /// As its conversation shows it: what the agent wrote, with the user's
+    /// changes that weren't sent and the conversation keeps. A table of an
+    /// answer is its CSV, a Mermaid diagram its source.
     pub spec: Value,
-    /// The user's edits, once its conversation can't keep them.
+    /// Whether there are such changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edits: Option<Value>,
+    pub unsent: Option<Unsent>,
     /// The project's folder.
     pub folder: PathBuf,
     /// Its conversation's file, while it had one here.
@@ -72,6 +74,16 @@ pub struct Artifact {
     /// Seconds since 1970.
     pub created: u64,
     pub updated: u64,
+}
+
+/// Where the changes the user didn't send are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Unsent {
+    /// In what is kept.
+    Here,
+    /// Only in the conversation: with them it is over [`MAX_BYTES`].
+    LeftOut,
 }
 
 /// Another machine, by its key, and what the user called it.
@@ -136,7 +148,7 @@ mod tests {
             title: String::new(),
             version: 1,
             spec: Value::Null,
-            edits: None,
+            unsent: None,
             folder: "/w".into(),
             session: session.map(Into::into),
             machine: None,
@@ -148,5 +160,19 @@ mod tests {
         assert_eq!(key.file, "one.jsonl");
         assert_eq!(key, artifact(Some("/b/one.jsonl")).key());
         assert_eq!(artifact(None).key().file, "");
+    }
+
+    /// How it is written, which another version of the app reads.
+    #[test]
+    fn a_record_says_whether_there_are_changes_not_sent() {
+        let mut record = serde_json::json!({"schema": 1, "id": "plan", "kind": "kanban",
+            "title": "Plan", "version": 1, "spec": {}, "folder": "/w", "created": 1, "updated": 1});
+        let read = |record: &Value| serde_json::from_value::<Artifact>(record.clone()).unwrap();
+        assert_eq!(read(&record).unsent, None);
+        for (text, unsent) in [("here", Unsent::Here), ("left-out", Unsent::LeftOut)] {
+            record["unsent"] = text.into();
+            assert_eq!(read(&record).unsent, Some(unsent));
+            assert_eq!(serde_json::to_value(read(&record)).unwrap()["unsent"], text);
+        }
     }
 }

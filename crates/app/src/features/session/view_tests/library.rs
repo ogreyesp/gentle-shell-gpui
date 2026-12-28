@@ -1,12 +1,13 @@
 //! The library of the project, from a conversation: what goes in it, by
-//! pinning or with its button, and how it follows the agent. Seen through
-//! what is pressed and what is on disk.
+//! pinning or with its button, and how it follows what the conversation shows.
+//! Seen through what is pressed and what is on disk.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gentle_core::artifacts::{Artifact, MAX_BYTES, MERMAID, Machine, TABLE};
+use gentle_core::artifacts::{Artifact, MAX_BYTES, MERMAID, Machine, TABLE, Unsent};
+use gentle_core::genui::Outcome;
 use gentle_core::tabular::Plain;
 use gentle_core::tools::TodoTask;
 use gentle_core::transcript::Item;
@@ -19,9 +20,9 @@ use serde_json::{Value, json};
 use super::super::{SessionEvent, SessionView};
 use super::{click, drawn};
 use crate::TestDir;
-use crate::features::artifacts::store::desk::{self, Mark};
 use crate::features::artifacts::store::tests::{checklist, conversation, files};
 use crate::features::artifacts::store::{self, Changed};
+use crate::features::genui::probe::{self, Act};
 use crate::features::genui::{DiagramEvent, StoreDir, SurfacePane};
 
 const SAVE: &str = "genui-library-save";
@@ -266,16 +267,236 @@ fn its_button_keeps_one_without_pinning_it(cx: &mut TestAppContext) {
     assert!(!t.drawn("genui-pinned"));
 }
 
-/// What it has is the agent's, without the edits not sent.
-#[gpui::test]
-fn the_users_edits_are_not_in_it(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    let mut list = plan(1);
+/// The first item of the list `plan`: whether it is done in the record, and
+/// what that says of changes that weren't sent.
+fn done(t: &mut Test) -> (bool, Option<Unsent>) {
+    let kept = t.kept().remove(0);
+    (kept.spec["items"][0]["done"] == true, kept.unsent)
+}
+
+fn one_item(version: u64) -> Value {
+    let mut list = plan(version);
     list["spec"] = json!({"items": [{"id": "one", "label": "One"}]});
-    t.show(std::slice::from_ref(&list));
+    list
+}
+
+/// It has what the conversation shows: with the changes not sent, as long as
+/// they aren't, before it was kept and after.
+#[gpui::test]
+fn the_changes_not_sent_are_in_it(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[one_item(1)]);
     t.click("genui-item-check-one");
     t.click(SAVE);
-    assert_eq!(t.kept()[0].spec, list["spec"]);
+    assert_eq!(done(&mut t), (true, Some(Unsent::Here)));
+    let live = t.view.read_with(t.cx, |view, _| view.surface_panel("plan"));
+    live.update(t.cx, |panel, cx| panel.discard(cx));
+    assert_eq!(done(&mut t), (false, None));
+    assert_eq!(
+        t.kept()[0].spec,
+        one_item(1)["spec"],
+        "as the agent wrote it"
+    );
+    // Changed again: the agent goes on, and then takes it.
+    t.click("genui-item-check-one");
+    assert_eq!(done(&mut t), (true, Some(Unsent::Here)));
+    t.show(&[one_item(2)]);
+    let kept = t.kept().remove(0);
+    assert_eq!((kept.version, kept.unsent), (2, Some(Unsent::Here)));
+    let live = t.view.read_with(t.cx, |view, _| view.surface_panel("plan"));
+    live.update(t.cx, |panel, cx| {
+        panel.send(cx);
+        let taken = Outcome {
+            id: "plan".into(),
+            version: 2,
+            result: Ok(3),
+        };
+        panel.outcome(&taken, cx);
+    });
+    let mut taken = one_item(3);
+    taken["spec"]["items"][0]["done"] = json!(true);
+    t.show(&[taken]);
+    assert_eq!(done(&mut t), (true, None));
+    assert_eq!(t.kept()[0].version, 3);
+}
+
+/// The conversation doesn't keep a diagram's changes: the record hasn't them.
+#[gpui::test]
+fn a_diagrams_changes_are_not_in_it(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let spec = json!({"nodes": [{"id": "a", "label": "A"}]});
+    t.show(&[json!({"id": "arch", "version": 1, "kind": "diagram", "title": "A", "spec": spec})]);
+    t.click("genui-add");
+    t.cx.simulate_keystrokes("enter");
+    t.click(SAVE);
+    let kept = t.kept().remove(0);
+    assert_eq!((kept.spec, kept.unsent), (spec, None));
+}
+
+/// Changed right after it is kept, before that is written.
+#[gpui::test]
+fn a_change_right_after_keeping_it_is_in_it(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[one_item(1)]);
+    t.view.update(t.cx, |view, cx| {
+        let surface = view.surface_of("plan").unwrap();
+        view.keep_surface(&surface, true, cx);
+    });
+    let live = t.view.read_with(t.cx, |view, _| view.surface_of("plan"));
+    let act = Act::Put("one".into(), "true".into());
+    assert!(t.cx.update(|_, cx| probe::act(&live.unwrap(), &act, cx)));
+    assert_eq!(done(&mut t), (true, Some(Unsent::Here)));
+}
+
+/// Many changes in no time are written once.
+#[gpui::test]
+fn a_burst_of_changes_is_written_once(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[one_item(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    let before = t.changes();
+    for _ in 0..5 {
+        click(t.cx, "genui-item-check-one");
+    }
+    assert_eq!(done(&mut t), (true, Some(Unsent::Here)));
+    assert_eq!(t.changes() - before, 1);
+}
+
+/// The user's changes are what makes it too big: it is there without them,
+/// which it says and is told once, and with them again when they fit.
+#[gpui::test]
+fn changes_that_do_not_fit_are_left_out(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    // As the agent writes it, without the keys of each cell, it fits.
+    let table = |version: u64, letters: usize| {
+        let columns: Vec<_> = (0..30)
+            .map(|at| format!("{at}-{}", "k".repeat(50)))
+            .collect();
+        let cells = vec!["x".repeat(letters); 30];
+        let rows = (0..500).map(|at| json!({"id": format!("r{at}"), "cells": cells}));
+        json!({"id": "big", "version": version, "kind": "table", "title": "Big",
+            "spec": {"columns": columns, "rows": rows.collect::<Vec<_>>(), "editable": true}})
+    };
+    t.show(&[table(1, 100)]);
+    t.emit("big", DiagramEvent::Keep);
+    let one = t.kept().remove(0);
+    t.cx.update(|window, cx| window.clear_notifications(cx));
+    let change = |t: &mut Test, to: &str| {
+        let live = t.view.read_with(t.cx, |view, _| view.surface_of("big"));
+        let act = Act::Put(format!("r0.0-{}", "k".repeat(50)), to.into());
+        assert!(t.cx.update(|_, cx| probe::act(&live.unwrap(), &act, cx)));
+        t.kept().remove(0)
+    };
+    let kept = change(&mut t, "5");
+    assert_eq!(
+        (kept.unsent, &kept.spec),
+        (Some(Unsent::LeftOut), &one.spec)
+    );
+    assert_eq!(t.notes(), 1, "it is told");
+    let kept = change(&mut t, "6");
+    assert_eq!((kept.unsent, t.notes()), (Some(Unsent::LeftOut), 1), "once");
+    t.show(&[table(2, 10)]);
+    let kept = t.kept().remove(0);
+    assert_eq!((kept.version, kept.unsent), (2, Some(Unsent::Here)));
+}
+
+/// What was changed goes with the conversation it is of: the record of the
+/// one the tab leaves right after has it, and another's hasn't.
+#[gpui::test]
+fn a_change_just_made_is_in_it_when_the_tab_goes_on(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[one_item(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    t.later();
+    click(t.cx, "genui-item-check-one");
+    let b = t.dir.0.join("b.jsonl");
+    t.view.update(t.cx, |view, cx| view.turn_to(Some(b), cx));
+    t.show(&[one_item(1)]);
+    assert_eq!(done(&mut t), (true, Some(Unsent::Here)));
+}
+
+/// The agent closes it with changes that weren't sent: they go from the
+/// conversation, and the record stays as it was, whatever is read again.
+#[gpui::test]
+fn one_the_agent_closes_stays_with_its_changes(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[one_item(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    t.later();
+    click(t.cx, "genui-item-check-one");
+    // With a version before it in the same batch.
+    let closed = json!({"id": "plan", "version": 3, "kind": "checklist", "closed": true});
+    t.show(&[one_item(2), closed.clone()]);
+    t.show(&[checklist("map", 1)]);
+    let kept = t.kept().remove(0);
+    assert_eq!((kept.version, kept.unsent), (2, Some(Unsent::Here)));
+    assert_eq!(kept.spec["items"][0]["done"], true);
+    // Read again, by another tab: the conversation has nothing to add.
+    let file = t.dir.0.join("a.jsonl");
+    let dir = t.dir;
+    let mut t = again(t.cx, dir);
+    t.show(&[one_item(1), one_item(2), closed]);
+    t.saved_in(&file);
+    assert_eq!(t.kept(), [kept]);
+}
+
+/// Changed while older pages are on screen: the record is as the conversation
+/// would show it at its end.
+#[gpui::test]
+fn a_change_over_older_pages_is_in_it(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let mut later = one_item(2);
+    let items = later["spec"]["items"].as_array_mut().unwrap();
+    items.push(json!({"id": "two", "label": "Two"}));
+    t.show(&[one_item(1), later]);
+    t.emit("plan", DiagramEvent::Keep);
+    t.later();
+    let read = |t: &mut Test, page: Option<Value>| {
+        t.view.update(t.cx, |view, cx| view.read_older(page, cx));
+        t.settle();
+    };
+    let mut page = one_item(1);
+    page["inserted"] = json!(true);
+    read(&mut t, Some(page));
+    click(t.cx, "genui-item-check-one");
+    let there = |t: &mut Test| {
+        let kept = t.kept().remove(0);
+        let items = kept.spec["items"].as_array().unwrap().clone();
+        (kept.version, items.len(), items[0]["done"] == true)
+    };
+    assert_eq!(there(&mut t), (2, 2, true));
+    read(&mut t, None);
+    assert_eq!(there(&mut t), (2, 2, true));
+}
+
+/// A record that couldn't be written is, with the next thing that changes.
+#[cfg(unix)]
+#[gpui::test]
+fn what_could_not_be_written_is_the_next_time(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut t = start(cx);
+    t.show(&[one_item(1), checklist("map", 1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    t.emit("map", DiagramEvent::Keep);
+    assert_eq!(t.kept().len(), 2);
+    let root = t.dir.0.join("artifacts");
+    let mut shelf = files(&root)
+        .into_iter()
+        .map(|it| it.parent().unwrap().to_path_buf());
+    let shelf = shelf.rfind(|it| *it != root).unwrap();
+    let allow =
+        |mode| std::fs::set_permissions(&shelf, std::fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    t.show(&[one_item(2)]);
+    let version = |t: &mut Test| {
+        let kept = t.kept();
+        kept.iter().find(|it| it.id == "plan").unwrap().version
+    };
+    let refused = version(&mut t) == 1;
+    allow(0o755);
+    assert!(refused, "the folder is only to read");
+    t.show(&[checklist("map", 2)]);
+    assert_eq!(version(&mut t), 2);
 }
 
 /// Away from its conversation, in a pane or in a window of its own, it has
@@ -601,106 +822,6 @@ fn a_conversation_that_moves_keeps_its_record(cx: &mut TestAppContext) {
     assert!(t.drawn(KEPT));
     t.show(&[plan(2)]);
     assert_eq!(t.versions(), [("plan".to_string(), 2)]);
-}
-
-/// What the user did in the library to the list `plan`, as its pane leaves it:
-/// `done` of its first item, from the agent's version 1.
-fn left_in_the_library(t: &mut Test, done: bool, mark: &Mark) {
-    let item = |done: bool| json!({"items": [{"id": "one", "label": "One", "done": done}]});
-    let mut edits = json!({"kind": "checklist", "version": 1, "base": item(false),
-        "working": item(done)});
-    mark.write_in(&mut edits);
-    let name = store::record_name("a.jsonl", "plan");
-    t.cx.update(|_, cx| desk::leave(&name, "Plan", Some(edits), mark, cx));
-}
-
-fn one_item(version: u64) -> Value {
-    let mut list = plan(version);
-    list["spec"] = json!({"items": [{"id": "one", "label": "One"}]});
-    list
-}
-
-impl Test<'_> {
-    /// The changes to be sent of the live list, and whether the record has
-    /// any.
-    fn unsent(&mut self) -> (usize, bool) {
-        self.later();
-        let live = self
-            .view
-            .read_with(self.cx, |view, _| view.surface_panel("plan"));
-        let pending = live.read_with(self.cx, |panel, _| panel.pending());
-        (pending, self.kept()[0].edits.is_some())
-    }
-}
-
-/// Done in the library while older pages of the conversation are on screen:
-/// it waits in the record until they aren't.
-#[gpui::test]
-fn what_was_done_over_older_pages_is_taken_later(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    t.show(&[one_item(1)]);
-    t.emit("plan", DiagramEvent::Keep);
-    let older = |t: &mut Test, older: bool| {
-        t.view.update(t.cx, |view, cx| {
-            let page = Item::Custom {
-                kind: gentle_core::genui::EVENT_MESSAGE.into(),
-                text: String::new(),
-                details: one_item(1),
-            };
-            view.genui.set_older(older);
-            view.genui.sync(&[page], 0, true, cx);
-            view.sync_library(cx);
-        })
-    };
-    older(&mut t, true);
-    left_in_the_library(&mut t, true, &Mark::new());
-    assert_eq!(t.unsent(), (0, true));
-    older(&mut t, false);
-    assert_eq!(t.unsent(), (1, false));
-}
-
-/// The agent closes the list and shows another by its name: what was done to
-/// the first isn't done to it, and is still in the library.
-fn shown_anew(label: &str, cx: &mut TestAppContext) -> (usize, bool) {
-    let mut t = start(cx);
-    t.show(&[one_item(1)]);
-    t.emit("plan", DiagramEvent::Keep);
-    t.show(&[json!({"id": "plan", "version": 2, "kind": "checklist", "closed": true})]);
-    left_in_the_library(&mut t, true, &Mark::new().next());
-    let mut anew = one_item(3);
-    anew["spec"]["items"][0]["label"] = json!(label);
-    t.show(&[anew]);
-    t.unsent()
-}
-
-#[gpui::test]
-fn what_was_done_to_one_that_was_closed_is_not_done_to_another(cx: &mut TestAppContext) {
-    assert_eq!(shown_anew("Something else", cx), (0, true));
-}
-
-#[gpui::test]
-fn what_was_done_to_one_that_comes_back_is(cx: &mut TestAppContext) {
-    assert_eq!(shown_anew("One", cx), (1, false));
-}
-
-/// What was taken once isn't again, whoever says it; what goes on from it is.
-#[gpui::test]
-fn what_was_taken_is_not_taken_again(cx: &mut TestAppContext) {
-    let mut t = start(cx);
-    t.show(&[one_item(1)]);
-    t.emit("plan", DiagramEvent::Keep);
-    let first = Mark::new().next();
-    left_in_the_library(&mut t, true, &first);
-    assert_eq!(t.unsent(), (1, false));
-    let live = t.view.read_with(t.cx, |view, _| view.surface_panel("plan"));
-    live.update(t.cx, |panel, cx| panel.discard(cx));
-    left_in_the_library(&mut t, true, &first);
-    assert_eq!(t.unsent().0, 0, "discarded here");
-    // Undone in the library after it was taken: undone here.
-    let next = first.next();
-    left_in_the_library(&mut t, true, &next);
-    left_in_the_library(&mut t, false, &next.next());
-    assert_eq!(t.unsent(), (0, false));
 }
 
 /// The agent goes on with it many times in no time: it is written once.

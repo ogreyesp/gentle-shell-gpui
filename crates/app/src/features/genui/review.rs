@@ -191,6 +191,9 @@ impl PanelView {
     }
 
     pub(super) fn start_comment(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locked() {
+            return;
+        }
         let Some(hunk) = self.review().and_then(|s| s.edits.working().hunk(id)) else {
             return;
         };
@@ -352,6 +355,10 @@ impl PanelView {
         if m.control || m.alt || m.platform || m.function {
             return false;
         }
+        let edits = matches!(keystroke.key.as_str(), "a" | "r" | "c");
+        if edits && self.locked() {
+            return false;
+        }
         let current = s.current.clone();
         let file = current.as_ref().and_then(|id| {
             s.edits
@@ -493,8 +500,8 @@ impl PanelView {
                 .map(|f| (f.path.clone(), (f.decided(), f.hunks.len())))
                 .collect(),
         );
-        let bar_view = weak.clone();
-        let file_view = weak.clone();
+        let bar_view = (!self.locked()).then(|| weak.clone());
+        let file_view = bar_view.clone();
         let bar_text = BarText::read(cx);
         let accept_all = language::text(cx, "genui.review.accept_all");
         let reject_all = language::text(cx, "genui.review.reject_all");
@@ -505,7 +512,7 @@ impl PanelView {
             .annotations(annotations)
             .render_annotation(move |annotation, _, _| {
                 match annotation.position().and_then(|p| bars.get(p)) {
-                    Some(bar) => hunk_bar(bar, &bar_view, &bar_text),
+                    Some(bar) => hunk_bar(bar, bar_view.as_ref(), &bar_text),
                     None => div().into_any_element(),
                 }
             })
@@ -513,7 +520,8 @@ impl PanelView {
             .render_header_suffix(move |file, _, _| {
                 let path = file.path().to_string();
                 let (decided, total) = counts.get(&path).copied().unwrap_or_default();
-                file_tools(&path, decided, total, &file_view, &accept_all, &reject_all)
+                let view = file_view.as_ref();
+                file_tools(&path, decided, total, view, &accept_all, &reject_all)
             })
             .size_full();
 
@@ -679,16 +687,17 @@ fn on_panel(
     }
 }
 
-/// A file header's tools: its progress, Accept all and Reject all.
+/// A file header's tools: its progress and, with a `view` that can be
+/// changed, Accept all and Reject all.
 fn file_tools(
     path: &str,
     decided: usize,
     total: usize,
-    view: &WeakEntity<PanelView>,
+    view: Option<&WeakEntity<PanelView>>,
     accept_all: &str,
     reject_all: &str,
 ) -> AnyElement {
-    let tool = |name: &str, label: &str, decision: Decision| {
+    let tool = |view, name: &str, label: &str, decision: Decision| {
         let id = format!("genui-review-{name}-file-{path}");
         let selector = id.clone();
         let path = path.to_string();
@@ -712,8 +721,8 @@ fn file_tools(
                 .text_color(ui::faint())
                 .child(format!("{decided}/{total}")),
         )
-        .child(tool("accept", accept_all, Decision::Accepted))
-        .child(tool("reject", reject_all, Decision::Rejected))
+        .children(view.map(|view| tool(view, "accept", accept_all, Decision::Accepted)))
+        .children(view.map(|view| tool(view, "reject", reject_all, Decision::Rejected)))
         .into_any_element()
 }
 
@@ -743,8 +752,8 @@ impl BarText {
 }
 
 /// The bar under a hunk: its state, the agent's note and the user's
-/// comment, and Accept / Reject / Comment.
-fn hunk_bar(bar: &HunkBar, view: &WeakEntity<PanelView>, text: &BarText) -> AnyElement {
+/// comment and, with a `view` that can be changed, Accept / Reject / Comment.
+fn hunk_bar(bar: &HunkBar, view: Option<&WeakEntity<PanelView>>, text: &BarText) -> AnyElement {
     let id = bar.id.clone();
     let state = match (bar.applied, bar.decision) {
         (true, _) => ui::chip(text.applied.clone(), ui::info()).into_any_element(),
@@ -759,48 +768,50 @@ fn hunk_bar(bar: &HunkBar, view: &WeakEntity<PanelView>, text: &BarText) -> AnyE
             .child(text.undecided.clone())
             .into_any_element(),
     };
-    let action =
-        |name: &str, icon: IconName, label: &str, on: bool, tone: Hsla, click: PanelAction| {
-            let selector = format!("genui-hunk-{name}-{id}");
-            div().debug_selector(move || selector).child(
-                ActionButton::new(SharedString::from(format!("genui-hunk-{name}-{id}")))
-                    .secondary()
-                    .xsmall()
-                    .selected(on)
-                    .when(on, |b| b.text_color(tone))
-                    .icon(Icon::new(icon))
-                    .label(label)
-                    .on_click(on_panel(view, click)),
-            )
-        };
-    let (accept_id, reject_id, comment_id) = (id.clone(), id.clone(), id.clone());
-    let actions = h_flex()
-        .flex_shrink_0()
-        .gap_1()
-        .child(action(
-            "accept",
-            IconName::Check,
-            text.accept.as_str(),
-            bar.decision == Some(Decision::Accepted),
-            ui::success(),
-            Box::new(move |this, _, cx| this.decide_hunk(&accept_id, Decision::Accepted, cx)),
-        ))
-        .child(action(
-            "reject",
-            IconName::X,
-            text.reject.as_str(),
-            bar.decision == Some(Decision::Rejected),
-            ui::danger(),
-            Box::new(move |this, _, cx| this.decide_hunk(&reject_id, Decision::Rejected, cx)),
-        ))
-        .child(action(
-            "comment",
-            IconName::MessageSquare,
-            text.comment.as_str(),
-            bar.comment.is_some(),
-            ui::accent(),
-            Box::new(move |this, window, cx| this.start_comment(&comment_id, window, cx)),
-        ));
+    let actions = view.filter(|_| !bar.applied).map(|view| {
+        let action =
+            |name: &str, icon: IconName, label: &str, on: bool, tone: Hsla, click: PanelAction| {
+                let selector = format!("genui-hunk-{name}-{id}");
+                div().debug_selector(move || selector).child(
+                    ActionButton::new(SharedString::from(format!("genui-hunk-{name}-{id}")))
+                        .secondary()
+                        .xsmall()
+                        .selected(on)
+                        .when(on, |b| b.text_color(tone))
+                        .icon(Icon::new(icon))
+                        .label(label)
+                        .on_click(on_panel(view, click)),
+                )
+            };
+        let (accept_id, reject_id, comment_id) = (id.clone(), id.clone(), id.clone());
+        h_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .child(action(
+                "accept",
+                IconName::Check,
+                text.accept.as_str(),
+                bar.decision == Some(Decision::Accepted),
+                ui::success(),
+                Box::new(move |this, _, cx| this.decide_hunk(&accept_id, Decision::Accepted, cx)),
+            ))
+            .child(action(
+                "reject",
+                IconName::X,
+                text.reject.as_str(),
+                bar.decision == Some(Decision::Rejected),
+                ui::danger(),
+                Box::new(move |this, _, cx| this.decide_hunk(&reject_id, Decision::Rejected, cx)),
+            ))
+            .child(action(
+                "comment",
+                IconName::MessageSquare,
+                text.comment.as_str(),
+                bar.comment.is_some(),
+                ui::accent(),
+                Box::new(move |this, window, cx| this.start_comment(&comment_id, window, cx)),
+            ))
+    });
     let comment: Option<AnyElement> = match (&bar.commenting, &bar.comment) {
         (Some(input), _) => Some(
             ui::field()
@@ -858,7 +869,7 @@ fn hunk_bar(bar: &HunkBar, view: &WeakEntity<PanelView>, text: &BarText) -> AnyE
                         .text_color(ui::muted())
                         .children(bar.note.clone()),
                 )
-                .when(!bar.applied, |d| d.child(actions)),
+                .children(actions),
         )
         .children(comment)
         .into_any_element()

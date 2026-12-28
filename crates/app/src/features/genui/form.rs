@@ -1,6 +1,7 @@
 //! The form panel: the agent's questions as native controls, validated
 //! here before Submit sends every answer as one change. A submitted form
-//! shows its answers read-only until the agent updates it.
+//! shows its answers read-only until the agent updates it, and one of the
+//! project's library its questions, with nothing to answer in.
 
 use crate::shared::button::ActionButton;
 use std::collections::HashMap;
@@ -8,10 +9,11 @@ use std::collections::HashMap;
 use gentle_core::genui::edits::Edits;
 use gentle_core::genui::form::{Change, Field, FieldType, Form};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Map, Value, json};
@@ -181,6 +183,9 @@ impl PanelView {
     }
 
     pub(super) fn ensure_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locked() {
+            return;
+        }
         self.ensure_customs(window, cx);
         let Some(s) = self.form() else { return };
         let form = s.edits.working();
@@ -428,7 +433,18 @@ impl PanelView {
             .map(|(_, message)| message.clone());
         let choice = s.choices.get(&field.id).cloned().unwrap_or(Value::Null);
         let selector = format!("genui-field-{}", field.id);
+        let locked = self.locked();
+        let value = s.edits.working().value(&field.id);
         let control: AnyElement = match field.kind {
+            FieldType::Text
+            | FieldType::Number
+            | FieldType::Date
+            | FieldType::Textarea
+            | FieldType::Slider
+                if locked =>
+            {
+                written(field.display(&value))
+            }
             FieldType::Text | FieldType::Number | FieldType::Date => match s.texts.get(&field.id) {
                 Some(TextField::Line(input)) => ui::field()
                     .debug_selector({
@@ -488,6 +504,7 @@ impl PanelView {
                                 )))
                                 .small()
                                 .checked(checked)
+                                .disabled(locked)
                                 .label(field.label.clone())
                                 .on_click(cx.listener(
                                     move |this, checked: &bool, _, cx| {
@@ -522,8 +539,6 @@ impl PanelView {
                         .py_0p5()
                         .px_1()
                         .rounded_md()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(ui::surface_hover()))
                         .child(
                             Icon::new(if on {
                                 IconName::CircleCheck
@@ -546,10 +561,15 @@ impl PanelView {
                                 .text_color(if on { ui::fg() } else { ui::muted() })
                                 .child(option.label.clone()),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.pick_option(&id, json!(value), window, cx)
-                        }))
+                        .when(!locked, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(ui::surface_hover()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pick_option(&id, json!(value), window, cx)
+                                }))
+                        })
                         .test_support()
+                        .a11y_disabled(locked)
                 }))
                 .into_any_element(),
             FieldType::Select | FieldType::Multiselect => {
@@ -590,7 +610,6 @@ impl PanelView {
                             .max_w_full()
                             .rounded_lg()
                             .border_1()
-                            .cursor_pointer()
                             .text_size(rems(12. / 16.))
                             .when(on, |d| {
                                 d.bg(ui::accent().opacity(0.14))
@@ -600,7 +619,9 @@ impl PanelView {
                             .when(!on, |d| {
                                 d.border_color(ui::border_strong())
                                     .text_color(ui::muted())
-                                    .hover(|d| d.text_color(ui::fg()).bg(ui::surface_hover()))
+                                    .when(!locked, |d| {
+                                        d.hover(|d| d.text_color(ui::fg()).bg(ui::surface_hover()))
+                                    })
                             })
                             .when(multiple && on, |d| {
                                 d.child(
@@ -613,14 +634,19 @@ impl PanelView {
                                     .whitespace_normal()
                                     .child(option.label.clone()),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if multiple {
-                                    this.toggle_option(&id, &value, cx)
-                                } else {
-                                    this.pick_option(&id, json!(value), window, cx)
-                                }
-                            }))
+                            .when(!locked, |d| {
+                                d.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        if multiple {
+                                            this.toggle_option(&id, &value, cx)
+                                        } else {
+                                            this.pick_option(&id, json!(value), window, cx)
+                                        }
+                                    },
+                                ))
+                            })
                             .test_support()
+                            .a11y_disabled(locked)
                     }))
                     .into_any_element()
             }
@@ -647,6 +673,11 @@ impl PanelView {
             )
             .children(field.help.clone().map(help))
             .child(control)
+            .children(
+                Some(field.split_custom(&value).1)
+                    .filter(|own| locked && field.custom && !own.is_empty())
+                    .map(written),
+            )
             .children(s.customs.get(&field.id).map(|input| {
                 ui::field()
                     .debug_selector({
@@ -762,6 +793,17 @@ impl PanelView {
                 ),
             )
     }
+}
+
+/// What a field that can't be written in has.
+fn written(text: String) -> AnyElement {
+    let empty = text.trim().is_empty();
+    div()
+        .text_size(rems(12.5 / 16.))
+        .text_color(if empty { ui::faint() } else { ui::fg() })
+        .whitespace_normal()
+        .child(if empty { "—".into() } else { text })
+        .into_any_element()
 }
 
 fn help(text: String) -> Div {

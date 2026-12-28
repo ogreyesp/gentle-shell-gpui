@@ -94,10 +94,9 @@ impl Workspace {
                 }
         });
         let pane = self.register_surface_pane(view, cwd, window, cx);
-        if let Some((id, before)) = waiting
+        if let Some((id, _)) = waiting
             && let Some(new) = self.panes.remove(&pane)
         {
-            before.update(cx, |before, cx| before.give_way(view, cx));
             self.panes.insert(id, new);
             self.reveal_pane(id, window, cx);
             return;
@@ -116,15 +115,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> PaneId {
         view.update(cx, |view, _| view.set_folder(cwd.clone()));
-        let (shown, probed) = (view.clone(), view.clone());
+        let shown = view.clone();
         let item = PaneItem {
             kind: PaneKind::Surface,
             view: view.clone().into(),
             focus: view.read(cx).focus_handle(),
             title: Rc::new(move |cx: &App| shown.read(cx).title(cx)),
-            // What isn't sent stays with the surface's session, or in the
-            // library, but for a form's answers there.
-            unsaved: Some(Rc::new(move |cx: &App| probed.read(cx).unsaved(cx))),
+            // What isn't sent stays with the surface's session.
+            unsaved: None,
         };
         let id = self.register_built_pane(item, cwd, None, cx);
         let events = cx.subscribe_in(view, window, Self::on_surface_pane_event);

@@ -355,7 +355,9 @@ impl PanelView {
         }
 
         // Lifeline grips (under everything else): drag one to another.
-        for (lane, (p, head)) in shown.participants.iter().zip(&l.heads).enumerate() {
+        let locked = self.locked();
+        let grips = shown.participants.iter().zip(&l.heads).enumerate();
+        for (lane, (p, head)) in grips.filter(|_| !locked) {
             let x = head.x + head.w / 2.;
             let (left, top) = c.at(x - 9., HEAD_H, rem);
             let id = p.id.clone();
@@ -469,7 +471,7 @@ impl PanelView {
                     .w(px(band.w * scale))
                     .h(px(band.h * scale))
                     .rounded(px(6. * scale))
-                    .cursor(CursorStyle::OpenHand)
+                    .cursor(self.grab_cursor())
                     .when(picked, |d| d.bg(ui::accent().opacity(0.06)))
                     .when(dragging, |d| d.bg(ui::accent().opacity(0.1)))
                     .hover(|d| d.bg(ui::accent().opacity(0.06)))
@@ -536,7 +538,7 @@ impl PanelView {
                     .gap(px(8. * scale))
                     .px(px(10. * scale))
                     .when(picked, |d| d.border_color(ui::accent()))
-                    .cursor(CursorStyle::OpenHand)
+                    .cursor(self.grab_cursor())
                     .hover(|d| d.bg(look::hover_fill(tone)))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -622,33 +624,32 @@ impl PanelView {
             let p = shown.participant(&id)?;
             let subject = format!("participant “{}”", p.label);
             let pid = id.clone();
+            let kinds = self.pills(
+                "genui-seq-kind",
+                &ParticipantKind::ALL.map(ParticipantKind::name),
+                p.kind.name(),
+                move |this, kind, cx| {
+                    this.sequence_edit(
+                        Change::UpdateParticipant {
+                            participant: pid.clone(),
+                            label: None,
+                            kind: ParticipantKind::parse(kind),
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            );
+            let actions = self.actions(vec![
+                rename,
+                canvas::action("genui-seq-ask", IconName::MessageSquare, ask_label.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
+            ]);
             return Some(canvas::details(
                 participant_icon(p),
                 participant_tone(p),
                 p.label.clone(),
-                vec![
-                    canvas::pills(
-                        "genui-seq-kind",
-                        &ParticipantKind::ALL.map(ParticipantKind::name),
-                        p.kind.name(),
-                        move |this, kind, cx| {
-                            this.sequence_edit(
-                                Change::UpdateParticipant {
-                                    participant: pid.clone(),
-                                    label: None,
-                                    kind: ParticipantKind::parse(kind),
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    canvas::actions(vec![
-                        rename,
-                        canvas::action("genui-seq-ask", IconName::MessageSquare, ask_label.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
-                    ]),
-                ],
+                [Some(kinds), actions].into_iter().flatten().collect(),
                 cx,
             ));
         }
@@ -679,7 +680,7 @@ impl PanelView {
         ];
         if m.from != m.to {
             let mid = id.clone();
-            rows.push(canvas::pills(
+            rows.push(self.pills(
                 "genui-seq-message-kind",
                 &["sync", "async", "return"],
                 m.kind.name(),
@@ -700,7 +701,7 @@ impl PanelView {
                 .into_any_element()
         }));
         let gone = id.clone();
-        rows.push(canvas::actions(vec![
+        rows.extend(self.actions(vec![
             rename,
             canvas::action("genui-seq-ask", IconName::MessageSquare, ask_label.clone())
                 .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
@@ -732,6 +733,9 @@ impl PanelView {
             return;
         }
         let rem = window.rem_size();
+        if self.locked() {
+            return self.canvas_select(Some(key), cx);
+        }
         if let Some(s) = state(self) {
             s.selected = Some(key);
             let x = s.canvas.to_world(event.position, rem).x;
@@ -761,6 +765,9 @@ impl PanelView {
             return;
         }
         let rem = window.rem_size();
+        if self.locked() {
+            return self.canvas_select(Some(key), cx);
+        }
         if let Some(s) = state(self) {
             s.selected = Some(key);
             let y = s.canvas.to_world(event.position, rem).y;

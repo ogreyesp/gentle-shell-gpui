@@ -221,6 +221,7 @@ impl SessionView {
 
     /// Restart the backend in another folder; the conversation starts fresh.
     pub fn change_cwd(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_library(cx);
         self.paths = std::sync::Arc::new(super::view::PathLookup::new(cwd.clone()));
         self.cwd = cwd;
         // A conversation still waiting to be resumed belongs to the old folder.
@@ -1140,7 +1141,6 @@ impl SessionView {
     pub(super) fn reset_conversation(&mut self) {
         self.history.clear();
         self.genui.turn_to(self.conversation());
-        self.genui.kept.turn_to(self.conversation());
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
         self.markdown.clear();

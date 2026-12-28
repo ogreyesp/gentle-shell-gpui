@@ -20,7 +20,7 @@ impl Workspace {
     /// What quitting now would interrupt or lose, in every workspace.
     fn running_work(&self, cx: &App) -> Running {
         let mut running = Running {
-            unsaved: self.unsaved_project_windows(cx) + self.unsaved_surface_windows(cx),
+            unsaved: self.unsaved_project_windows(cx),
             ..Running::default()
         };
         if self

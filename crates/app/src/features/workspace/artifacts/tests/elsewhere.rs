@@ -59,15 +59,7 @@ fn one_of_another_machine_says_whose_it_is(cx: &mut TestAppContext) {
     let said = t.said();
     assert!(said.contains("studio"), "{said}");
     assert!(!said.contains("ya no está"), "{said}");
-    assert!(!t.drawn(GO));
-    t.move_card();
-    t.click(SEND);
-    t.cx.simulate_accessibility_activation();
-    t.settle();
-    let tree = t.cx.update(|window, _| window.debug_a11y_tree_json());
-    let tree = tree.expect("a tree");
-    assert!(t.drawn("genui-panel-send-error"));
-    assert!(!tree.contains("no hay ningún agente"));
+    assert!(!t.drawn(GO) && t.drawn(CARD));
 }
 
 /// Taking it out doesn't say that it is the only copy left.
@@ -89,29 +81,26 @@ fn taking_out_one_of_another_machine_says_what_is_known(cx: &mut TestAppContext)
     assert!(tree.contains("studio"));
 }
 
-/// Its tab gives it the live one, with what was changed, and leaves it the
-/// saved one again as it closes.
+/// Its tab gives it the live one, and leaves it the saved one again as it
+/// closes, with what was changed there.
 #[gpui_kit::test]
 fn the_tab_of_another_machine_gives_the_live_one(cx: &mut TestAppContext) {
     let mut t = start(cx);
     let which = t.remote_board();
     t.open(&which, None);
-    t.move_card();
-    t.wait();
     let (tab, session) = t.follow_remote();
     let pane = t.surface();
     t.ws.update_in(&mut t.cx, |ws, window, cx| ws.reveal_pane(pane, window, cx));
-    assert!(!t.drawn(SAVED) && t.drawn(SEND));
-    let live = session.read_with(&t.cx, |view, _| view.surface_panel("plan"));
-    assert_eq!(live.read_with(&t.cx, |panel, _| panel.pending()), 1);
+    assert!(!t.drawn(SAVED));
+    t.move_card();
     // Asked for in the library, it is that one.
     t.open(&which, None);
     assert_eq!(t.surface(), pane);
-    drop(live);
     drop(session);
     t.close(tab);
     t.ws.update_in(&mut t.cx, |ws, window, cx| ws.reveal_pane(pane, window, cx));
-    assert!(t.drawn(SAVED) && t.drawn(SEND));
+    assert!(t.drawn(SAVED) && !t.drawn(SEND));
+    assert_eq!(t.record(&which).unsent, Some(Unsent::Here));
     // And with its tab open first, there is one editor too.
     t.close(pane);
     let (_, session) = t.follow_remote();
@@ -121,8 +110,7 @@ fn the_tab_of_another_machine_gives_the_live_one(cx: &mut TestAppContext) {
     drop(session);
 }
 
-/// The conversation goes on in another folder: what is open of it, and what
-/// was changed in it, go along.
+/// The conversation goes on in another folder: what is open of it goes along.
 #[gpui_kit::test]
 fn a_pane_follows_its_record_to_another_folder(cx: &mut TestAppContext) {
     let mut t = start(cx);
@@ -132,12 +120,9 @@ fn a_pane_follows_its_record_to_another_folder(cx: &mut TestAppContext) {
     moved.folder = t.dir.0.join("worktree");
     std::fs::create_dir(&moved.folder).unwrap();
     store::save(&t.data(), &moved).unwrap();
-    t.move_card();
-    t.wait();
-    assert_eq!(t.edits(&moved.key()), (true, false));
     let pane = t.surface();
     t.open(&moved.key(), None);
     assert_eq!(t.surface(), pane);
     t.restart();
-    assert!(t.drawn(SAVED) && t.drawn(SEND));
+    assert!(t.drawn(SAVED) && t.drawn(CARD));
 }

@@ -683,6 +683,16 @@ impl HtmlView {
                 }
                 self.deliver_result(cx);
             }
+            // Of the library, nothing it says goes to the agent.
+            Some(Ask::Message { id, .. }) if self.env.saved => {
+                let denied = "This page is only looked at: it can't write to the agent";
+                self.post(&apps::error(&id, apps::DENIED, denied), cx);
+                self.send = SendState::Failed(language::text(cx, "genui.saved.page"));
+                cx.notify();
+            }
+            Some(Ask::Context { id, .. }) if self.env.saved => {
+                self.post(&apps::reply(&id, json!({})), cx);
+            }
             Some(Ask::Message { id, text }) => {
                 if self.in_flight.is_some() || self.unsent.is_some() {
                     let busy = "Another message to the agent is still being sent";

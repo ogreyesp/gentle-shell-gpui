@@ -448,6 +448,7 @@ impl PanelView {
         let (x, y) = s.canvas.at(rect.x, rect.y, rem);
         let id = st.id.clone();
         let handle_id = st.id.clone();
+        let locked = self.locked();
         let handle = div()
             .id(("genui-state-handle", ix))
             .debug_selector({
@@ -472,6 +473,7 @@ impl PanelView {
                     this.press_state_handle(&handle_id, event, window, cx)
                 }),
             );
+        let handle = (!locked).then_some(handle);
         let tone = state_tone(st, current);
         // Pseudo-states are painted under a bare hit box; a state is a card.
         let frame = if st.kind.pseudo() {
@@ -491,7 +493,7 @@ impl PanelView {
             .top(y)
             .w(px(rect.w * scale))
             .h(px(rect.h * scale))
-            .cursor(CursorStyle::OpenHand)
+            .cursor(self.grab_cursor())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -502,7 +504,7 @@ impl PanelView {
             // The painted shape shows; a label sits under a choice.
             return base
                 .rounded_full()
-                .child(handle)
+                .children(handle)
                 .when(st.kind == StateKind::Choice, |d| {
                     d.child(
                         div()
@@ -593,7 +595,7 @@ impl PanelView {
                         .border_color(ui::accent().opacity(0.35)),
                 ))
             })
-            .child(handle)
+            .children(handle)
             .into_any_element()
     }
 
@@ -617,7 +619,7 @@ impl PanelView {
             let st = shown.state(id)?;
             let subject = format!("state “{}”", st.label);
             let (kind_id, gone) = (st.id.clone(), st.id.clone());
-            let mut rows = vec![canvas::pills(
+            let mut rows = vec![self.pills(
                 "genui-state-kind",
                 &StateKind::ALL.map(StateKind::name),
                 kind_name(st.kind),
@@ -643,7 +645,7 @@ impl PanelView {
                     .child(d)
                     .into_any_element()
             }));
-            rows.push(canvas::actions(vec![
+            rows.extend(self.actions(vec![
                 rename,
                 canvas::action(
                     "genui-state-ask",
@@ -679,11 +681,8 @@ impl PanelView {
             format!("the transition “{label}” ({title})")
         };
         let gone = t.id.clone();
-        Some(canvas::details(
-            IconName::ArrowRight,
-            ui::info(),
-            title,
-            vec![
+        let rows = [
+            Some(
                 div()
                     .text_color(ui::muted())
                     .child(if label.is_empty() {
@@ -692,25 +691,31 @@ impl PanelView {
                         label
                     })
                     .into_any_element(),
-                canvas::actions(vec![
-                    rename,
-                    canvas::action(
-                        "genui-state-ask",
-                        IconName::MessageSquare,
-                        ask_label.clone(),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
-                    canvas::action("genui-state-delete", IconName::Trash, delete_label.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state_remove(
-                                Change::RemoveTransition {
-                                    transition: gone.clone(),
-                                },
-                                cx,
-                            )
-                        })),
-                ]),
-            ],
+            ),
+            self.actions(vec![
+                rename,
+                canvas::action(
+                    "genui-state-ask",
+                    IconName::MessageSquare,
+                    ask_label.clone(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.ask(&subject, cx))),
+                canvas::action("genui-state-delete", IconName::Trash, delete_label.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state_remove(
+                            Change::RemoveTransition {
+                                transition: gone.clone(),
+                            },
+                            cx,
+                        )
+                    })),
+            ]),
+        ];
+        Some(canvas::details(
+            IconName::ArrowRight,
+            ui::info(),
+            title,
+            rows.into_iter().flatten().collect(),
             cx,
         ))
     }
@@ -745,6 +750,9 @@ impl PanelView {
         if event.click_count >= 2 {
             self.state_rename(&key, window, cx);
             return;
+        }
+        if self.locked() {
+            return self.canvas_select(Some(key), cx);
         }
         let rem = window.rem_size();
         let start = self.machine().and_then(|s| {

@@ -8,26 +8,26 @@
 //! There is one record for each surface of a conversation, whatever folder it
 //! goes on in: it moves to the one it is saved or followed from.
 //!
-//! These block: they are for a thread that isn't the interface's.
+//! Only the conversation writes one: what is open from the library is looked
+//! at. These block: they are for a thread that isn't the interface's.
 //! [`Kept`] is what the library has of one conversation, and [`bring_pins`]
 //! the pins there were before it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gentle_core::artifacts::{Artifact, Key, MAX_BYTES, Machine, SCHEMA};
 use gentle_core::genui::Snapshot;
 use gpui_kit::{App, Global};
-use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::features::{genui, workspaces};
 
-pub mod desk;
 mod kept;
 mod pins;
 #[cfg(test)]
@@ -38,9 +38,13 @@ pub use pins::adopt;
 #[cfg(test)]
 use pins::bring as bring_pins;
 
-/// How long one waits for another that is writing: a copy of the app that
-/// was stopped halfway must not stop this one.
+/// How long all of them wait for another that is writing: a copy of the app
+/// that was stopped halfway must not stop this one, nor keep it from quitting.
 const PATIENCE: Duration = Duration::from_secs(2);
+
+/// Since when each library is somebody else's: who comes later waits only for
+/// what is left, until it is free again.
+static BUSY: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
 
 /// Why one isn't kept.
 #[derive(Debug)]
@@ -183,25 +187,28 @@ fn turn(data: &Path) -> io::Result<File> {
         .truncate(false)
         .write(true)
         .open(root.join("lock"))?;
-    let step = Duration::from_millis(5);
-    let mut waited = Duration::ZERO;
+    let from = Instant::now();
     // Where files can't be locked, a record is still written whole.
     while let Err(TryLockError::WouldBlock) = lock.try_lock() {
-        if waited >= PATIENCE {
-            break;
+        let since = *kept::hold(&BUSY)
+            .get_or_insert_default()
+            .entry(root.clone())
+            .or_insert(from);
+        if since.min(from).elapsed() >= PATIENCE {
+            return Ok(lock);
         }
-        std::thread::sleep(step);
-        waited += step;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(busy) = kept::hold(&BUSY).as_mut() {
+        busy.remove(&root);
     }
     Ok(lock)
 }
 
-/// Write `artifact` in `path`, whole or not at all. The user's changes don't
-/// count for the most one takes: they are the last thing to refuse.
+/// Write `artifact` in `path`, whole or not at all.
 fn write(path: &Path, artifact: &Artifact) -> Result<(), Refusal> {
     let text = serde_json::to_string(artifact).map_err(io::Error::from)?;
-    let edits = artifact.edits.as_ref().map_or(0, |it| it.to_string().len());
-    let size = (text.len() - edits) as u64;
+    let size = text.len() as u64;
     if size > MAX_BYTES {
         return Err(Refusal::TooBig { size });
     }
@@ -271,8 +278,8 @@ pub enum Put {
     There,
 }
 
-/// Keep `artifact`, in the place of the one there was, whose `created` and,
-/// with none in `artifact`, edits it has.
+/// Keep `artifact`, in the place of the one there was, whose `created` it
+/// has.
 pub fn save(data: &Path, artifact: &Artifact) -> Result<(), Refusal> {
     let _turn = turn(data)?;
     let there = copies(data, &name_of(&artifact.key()))?;
@@ -324,7 +331,6 @@ fn place(data: &Path, artifact: &Artifact, there: Vec<(PathBuf, Artifact)>) -> R
     };
     if let Some((_, was)) = there.first() {
         new.created = was.created;
-        new.edits = new.edits.or_else(|| was.edits.clone());
     }
     write(&path, &new)?;
     Ok(leave_only(&path, &there)?)
@@ -345,44 +351,6 @@ pub fn remove(data: &Path, key: &Key) -> io::Result<()> {
         std::fs::remove_file(path)?;
     }
     Ok(())
-}
-
-/// Keep `edits` as the user's ones of the record called `name` (none: they
-/// are gone).
-pub fn keep_edits(data: &Path, name: &str, edits: Option<Value>) -> io::Result<()> {
-    change_edits(data, name, |_| Some(edits))
-}
-
-/// Take away those of the record called `name` if they are `mark`'s.
-fn settle_edits(data: &Path, name: &str, mark: &desk::Mark) -> io::Result<()> {
-    change_edits(data, name, |edits| {
-        let its = edits.as_ref().and_then(desk::Mark::of);
-        its.is_some_and(|its| its.is_in(mark)).then_some(None)
-    })
-}
-
-/// `change` says what the user's changes of a record are from now on, or that
-/// they stay.
-fn change_edits(
-    data: &Path,
-    name: &str,
-    change: impl FnOnce(&Option<Value>) -> Option<Option<Value>>,
-) -> io::Result<()> {
-    let _turn = turn(data)?;
-    let there = copies(data, name)?;
-    let (path, mut artifact) = there.first().cloned().ok_or(io::ErrorKind::NotFound)?;
-    let Some(edits) = change(&artifact.edits) else {
-        return Ok(());
-    };
-    if artifact.edits == edits {
-        return Ok(());
-    }
-    artifact.edits = edits;
-    write(&path, &artifact).map_err(|refusal| match refusal {
-        Refusal::Io(error) => error,
-        Refusal::TooBig { .. } => io::ErrorKind::FileTooLarge.into(),
-    })?;
-    leave_only(&path, &there)
 }
 
 /// The names of every record there is, of any project.
@@ -415,46 +383,55 @@ pub struct Origin {
     pub title: String,
 }
 
-/// The record called `name` has what `seen` says from now on, when it is
-/// there: one taken out stays out.
-fn follow(
-    data: &Path,
-    name: &str,
-    seen: &Snapshot,
-    from: &Origin,
-    when: u64,
-) -> Result<Followed, Refusal> {
+impl Origin {
+    /// The record of `seen`, as it is `when`.
+    pub fn record(&self, seen: &Snapshot, when: u64) -> Artifact {
+        Artifact {
+            schema: SCHEMA,
+            id: seen.id.clone(),
+            kind: seen.kind.clone(),
+            title: seen.title.clone(),
+            version: seen.version,
+            spec: seen.spec.clone(),
+            unsent: None,
+            folder: self.folder.clone(),
+            session: Some(self.session.clone()),
+            machine: self.machine.clone(),
+            conversation: self.title.clone(),
+            created: when,
+            updated: when,
+        }
+    }
+}
+
+/// The record of `now` is that from now on, when it is there: one taken out
+/// stays out. With `closed` (`Told::closed`), nobody may have the changes that
+/// weren't sent any more, so those the record has stay.
+fn follow(data: &Path, now: &Artifact, closed: bool) -> Result<Followed, Refusal> {
     let _turn = turn(data)?;
-    let there = copies(data, name)?;
-    let Some((path, artifact)) = there.first() else {
+    let there = copies(data, &name_of(&now.key()))?;
+    let Some((_, was)) = there.first() else {
         return Ok(Followed::Gone);
     };
-    let here = is_on(path, &shelves(data, &from.folder));
-    if shows(artifact, seen) && here {
+    let gone = closed && was.version == now.version && now.unsent.is_none();
+    if gone || shows(was, now) {
         return Ok(Followed::Same);
     }
-    let mut artifact = artifact.clone();
-    artifact.folder = from.folder.clone();
-    artifact.version = seen.version;
-    artifact.kind = seen.kind.clone();
-    artifact.title = seen.title.clone();
-    artifact.spec = seen.spec.clone();
-    artifact.session = Some(from.session.clone());
-    artifact.machine = from.machine.clone();
-    if !from.title.is_empty() {
-        artifact.conversation = from.title.clone();
+    let mut now = now.clone();
+    if now.conversation.is_empty() {
+        now.conversation = was.conversation.clone();
     }
-    artifact.updated = when;
-    place(data, &artifact, there)?;
+    place(data, &now, there)?;
     Ok(Followed::Written)
 }
 
-/// Whether `artifact` is what `seen` says.
-fn shows(artifact: &Artifact, seen: &Snapshot) -> bool {
-    artifact.version == seen.version
-        && artifact.kind == seen.kind
-        && artifact.title == seen.title
-        && artifact.spec == seen.spec
+/// Whether `was` has what `now` shows.
+fn shows(was: &Artifact, now: &Artifact) -> bool {
+    let shown = |it: &Artifact| (it.version, it.unsent);
+    shown(was) == shown(now)
+        && was.kind == now.kind
+        && was.title == now.title
+        && was.spec == now.spec
 }
 
 /// The conversation of the record called `name` is where `from` says now,

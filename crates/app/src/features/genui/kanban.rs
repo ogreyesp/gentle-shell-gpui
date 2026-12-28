@@ -834,7 +834,8 @@ impl PanelView {
                                     .text_color(ui::fg())
                                     .child(column.label.clone()),
                             )
-                            .when(column.starts, |d| {
+                            // What a card dropped there would do.
+                            .when(column.starts && !self.env.saved, |d| {
                                 let tip = starts_tip.clone();
                                 d.child(
                                     div()
@@ -1273,7 +1274,7 @@ impl PanelView {
                                 },
                             ))
                         }))
-                        .child(
+                        .children(self.asks().then(|| {
                             button(
                                 "genui-card-ask",
                                 IconName::MessageSquare,
@@ -1284,8 +1285,8 @@ impl PanelView {
                                 move |this, _, _, cx| {
                                     this.ask(&format!("the card “{title}” ({ask_id})"), cx)
                                 },
-                            )),
-                        )
+                            ))
+                        }))
                         .children((!self.locked()).then(|| {
                             button(
                                 "genui-card-delete",
