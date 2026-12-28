@@ -2,6 +2,7 @@
 //! them and says the variables that these tests read. Without them they are
 //! ignored: `eval "$(…/servers.sh env)"` and then
 //! `cargo test -p gentle-shell-gpui trial -- --ignored --nocapture --test-threads 1`.
+//! The ones of `chance` make as many texts as `GS_TRIAL_MANY` says.
 
 use super::{
     tests::{Taken, ask, assert_clean, one},
@@ -10,9 +11,11 @@ use super::{
 use gentle_core::db::model::{TableKind, Tls};
 use std::time::Instant;
 
+mod chance;
 mod mongo;
 mod mysql;
 mod postgres;
+mod sqlite;
 mod walls;
 
 fn variable(name: &str) -> String {

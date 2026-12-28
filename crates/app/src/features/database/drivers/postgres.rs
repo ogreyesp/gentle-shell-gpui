@@ -81,7 +81,7 @@ const DIRECT: &str = "SELECT source = 'client' AND setting = 'on' \
 /// The functions that can act, of its own, of its extensions and the ones in
 /// C that somebody made without one, and whether each can be called with one
 /// argument: with a single one, or with values of its own for the others.
-const VOLATILE: &str = "SELECT lower(p.proname::text), \
+pub(super) const VOLATILE: &str = "SELECT lower(p.proname::text), \
         bool_or(p.pronargs > 0 AND p.pronargs - p.pronargdefaults <= 1) \
     FROM pg_catalog.pg_proc p \
     WHERE p.provolatile = 'v' AND NOT 'internal'::regtype = ANY (p.proargtypes) \

@@ -591,6 +591,10 @@ fn each_problem_has_words_of_its_own_and_the_servers_below(cx: &mut TestAppConte
         DbProblem::Tls(own()),
         DbProblem::NotReading(own()),
         DbProblem::Console(own()),
+        DbProblem::Json {
+            so: own(),
+            at: None,
+        },
         DbProblem::Query {
             said: own(),
             at: None,

@@ -145,6 +145,11 @@ pub enum DbProblem {
     NotReading(String),
     /// It is written for the engine's own console. A query to begin with.
     Console(String),
+    /// A query of MongoDB that isn't JSON there: how that goes, and where.
+    Json {
+        so: String,
+        at: Option<usize>,
+    },
     /// The database's own words, and where in the text, from 0 in bytes.
     Query {
         said: String,

@@ -17,7 +17,7 @@ use super::*;
 use crate::features::database::drivers::PEEK;
 use crate::features::database::editor;
 use crate::features::database::fill::fill;
-use crate::features::database::kept::{LIMITS, Written, limit};
+use crate::features::database::kept::{LIMITS, Written, limit, now};
 use crate::features::database::link::Run;
 use crate::features::table_viewer::{self as tables, TableEvent, TableView, settings};
 use crate::shared::ui::ScrollArea as _;
@@ -102,12 +102,6 @@ pub(super) struct History {
     query: String,
 }
 
-/// Unix seconds.
-fn now() -> u64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.map_or(0, |now| now.as_secs())
-}
-
 impl DatabaseView {
     // ── Queries ─────────────────────────────────────────────────────────────
 
@@ -128,16 +122,8 @@ impl DatabaseView {
             let first = first.as_ref().and_then(|catalog| catalog.tables.first());
             complete::starter(self.engine(), self.table().or(first))
         });
-        let work = self.work();
-        let last = work.and_then(|work| work.queries.iter().map(|one| one.number).max());
-        let number = last.unwrap_or(0) + 1;
-        self.keep(cx, |work| {
-            work.queries.push(Written {
-                number,
-                text,
-                limit: limit(),
-            })
-        });
+        let number = self.work().map_or(1, |work| work.next_number());
+        self.keep(cx, |work| work.queries.push(Written::new(number, text)));
         self.go(Section::Query(number), cx);
         self.write_on(number, window, cx);
     }
@@ -187,6 +173,41 @@ impl DatabaseView {
                 work.section = next.unwrap_or_default();
             }
         });
+    }
+
+    /// What another copy of the app wrote or closed since `before` is so here
+    /// too: an editor left with the old text would write it again.
+    pub(super) fn follow(&mut self, before: &BTreeMap<String, Work>, cx: &mut Context<Self>) {
+        let find = |work: Option<&Work>, number: u32| {
+            let mut queries = work.into_iter().flat_map(|work| &work.queries);
+            let one = queries.find(|one| one.number == number);
+            one.map(|one| one.text.clone())
+        };
+        let mut windows = Vec::new();
+        for (id, open) in &mut self.open {
+            let (was, is) = (before.get(id), self.kept.work.get(id));
+            open.queries.retain(|number, query| {
+                let now = find(is, *number);
+                if now != find(was, *number) {
+                    query.writing = None;
+                }
+                if now.is_none() {
+                    let rows = query.rows.take();
+                    windows.extend(rows.and_then(|rows| rows.window));
+                }
+                now.is_some()
+            });
+            // Nobody would see what it brings.
+            if let (Some(running), Some(link)) = (&open.running, &open.link)
+                && let Of::Query(number) = running.of
+                && find(is, number).is_none()
+            {
+                link.stop(&running.run);
+            }
+        }
+        for window in windows {
+            tables::close_window(window, cx);
+        }
     }
 
     fn writing(
@@ -1235,8 +1256,10 @@ fn is_lost(problem: &DbProblem) -> bool {
 /// Where in its text an error is, marking it there while the text is the one
 /// that ran.
 fn place(query: &Query, end: &End, statement: &Statement, cx: &mut App) -> Option<(usize, usize)> {
-    let Some(DbProblem::Query { said, at: Some(at) }) = &end.problem else {
-        return None;
+    let (said, at) = match &end.problem {
+        Some(DbProblem::Query { said, at: Some(at) }) => (said, at),
+        Some(DbProblem::Json { so, at: Some(at) }) => (so, at),
+        _ => return None,
     };
     let text = &statement.whole;
     let from = statement.from + (*at).min(statement.text.len());

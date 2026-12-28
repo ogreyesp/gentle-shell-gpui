@@ -304,6 +304,91 @@ fn what_is_written_is_there_the_next_time_and_nothing_runs(cx: &mut TestAppConte
     assert_eq!(s.says("database-past-0"), "SELECT dos");
 }
 
+/// Another copy of the app, in the same folder, does `what` and saves.
+fn elsewhere(s: &Screen, what: impl FnOnce(&mut kept::Work)) {
+    let mut there = kept::read(&s.dir.0);
+    let mut was = there.work.clone();
+    what(there.work.get_mut("c-1").unwrap());
+    kept::save(&s.dir.0, &mut there, &mut was).unwrap();
+}
+
+#[gpui_kit::test]
+fn what_another_copy_writes_or_closes_is_so_here(cx: &mut TestAppContext) {
+    let mut s = connected(cx);
+    s.new_query("SELECT uno");
+    s.run("secondary-enter");
+    s.new_query("SELECT dos");
+    s.wait(1_000);
+    elsewhere(&s, |work| {
+        assert_eq!(work.queries.len(), 2);
+        work.queries.remove(0);
+        work.queries[0].text = "SELECT dos, tres".into();
+        work.queries
+            .push(kept::Written::new(3, "SELECT de otra".into()));
+    });
+    // Something of here, and it is saved.
+    s.click("database-row-1");
+    s.wait(1_000);
+    assert!(!s.shows("database-tab-query-1"));
+    s.click("database-tab-query-3");
+    assert_eq!(s.text(), "SELECT de otra");
+    s.click("database-tab-query-2");
+    assert_eq!(s.text(), "SELECT dos, tres", "the editor has it too");
+    s.click("database-editor");
+    s.write("9");
+    s.wait(1_000);
+    let there = kept::read(&s.dir.0);
+    let texts: Vec<_> = there.work["c-1"]
+        .queries
+        .iter()
+        .map(|one| &*one.text)
+        .collect();
+    assert_eq!(texts.len(), 2);
+    assert!(
+        texts[0].contains('9') && texts[0].contains("dos, tres"),
+        "{texts:?}"
+    );
+    // One that takes the number of the closed one has nothing of its own.
+    s.click("database-query-close-3");
+    s.click("database-query-close-2");
+    s.new_query("SELECT nueva");
+    assert!(s.shows("database-tab-query-1"));
+    assert_eq!(s.text(), "SELECT nueva");
+    assert!(s.cells().is_empty(), "the rows of another");
+}
+
+/// The editor is where it was while nobody else writes in it.
+#[gpui_kit::test]
+fn saving_leaves_the_keyboard_where_it_was(cx: &mut TestAppContext) {
+    let mut s = connected(cx);
+    s.new_query("SELECT ");
+    for letter in ["u", "n", "o"] {
+        s.write(letter);
+        s.wait(1_000);
+        elsewhere(&s, |work| work.remember(letter, 5));
+    }
+    assert_eq!(s.text(), "SELECT uno");
+}
+
+/// A query of MongoDB as its console takes it says how it goes here, and
+/// where.
+#[gpui_kit::test]
+fn what_isnt_json_says_how_to_write_it(cx: &mut TestAppContext) {
+    let mut s = connected(cx);
+    let at = 1;
+    let so = "\"collection\":".to_string();
+    *s.fake.fails.lock().unwrap() = Some(DbProblem::Json { so, at: Some(at) });
+    s.new_query("{collection: \"a\"}");
+    s.run("secondary-enter");
+    s.until("why", |s| s.shows("database-problem"));
+    let told = s.says("database-problem");
+    assert!(
+        told.contains("es JSON") && told.contains("\"collection\":"),
+        "{told}"
+    );
+    assert_eq!(s.view.read_with(&s.cx, marks), ["collection"]);
+}
+
 /// Pasted by mistake where the queries go, or inside of one.
 #[gpui_kit::test]
 fn the_password_of_an_address_in_a_query_gets_to_no_file(cx: &mut TestAppContext) {

@@ -44,6 +44,8 @@ pub enum Refusal {
     Operator(String),
     /// What isn't the form of a query, said in full.
     Form(String),
+    /// It isn't JSON there. The same, written as JSON.
+    Json(String),
     /// An order of the engine's own console. How something like it is asked
     /// here, as a query.
     Console(String),
@@ -64,6 +66,7 @@ impl fmt::Display for Refusal {
             Self::Stage(name) => write!(to, "the stage {name} isn't a reading one"),
             Self::Operator(name) => write!(to, "{name} writes, or runs code in the server"),
             Self::Form(said) => write!(to, "{said}"),
+            Self::Json(so) => write!(to, "it isn't JSON there: write {so}"),
             Self::Console(_) => write!(to, "it is of the database's console, not a query"),
         }
     }
@@ -86,6 +89,7 @@ impl From<Refused> for DbProblem {
                 at: refused.at,
             },
             Refusal::Console(as_query) => Self::Console(as_query),
+            Refusal::Json(so) => Self::Json { so, at: refused.at },
             _ => Self::NotReading(said),
         }
     }
@@ -96,7 +100,7 @@ impl From<Refused> for DbProblem {
 pub enum Opens {
     /// SELECT, WITH, VALUES or TABLE.
     Rows,
-    /// SHOW, DESCRIBE, EXPLAIN or a PRAGMA.
+    /// SHOW, DESCRIBE, EXPLAIN, CHECKSUM or a PRAGMA.
     Told,
 }
 
@@ -122,9 +126,11 @@ pub fn opens(engine: Engine, text: &str) -> Opens {
     let all = lex::tokens(engine, text).unwrap_or_default();
     let mut words = all.iter().filter(|token| token.kind != Kind::Comment);
     let told = words.next().is_some_and(|first| {
-        ["SHOW", "DESCRIBE", "DESC", "EXPLAIN", "ANALYZE", "PRAGMA"]
-            .iter()
-            .any(|word| first.is(word))
+        [
+            "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "ANALYZE", "CHECKSUM", "PRAGMA",
+        ]
+        .iter()
+        .any(|word| first.is(word))
     });
     if told { Opens::Told } else { Opens::Rows }
 }
@@ -241,6 +247,16 @@ pub fn sql_there<'a>(
     for token in all {
         if token.kind != Kind::Comment {
             words.push(token);
+        } else if engine == Engine::MySql
+            && token.text == "/*!40001 SQL_NO_CACHE */"
+            && words.last().is_some_and(|last| last.is("SELECT"))
+        {
+            // What the dumps of a table have: for the server it is a word, and
+            // so it is here.
+            words.push(Token {
+                kind: Kind::Word,
+                ..token
+            });
         } else if engine == Engine::MySql && is_run(token.text) {
             return refused(Refusal::Comment, token.at);
         }
@@ -259,7 +275,7 @@ pub fn sql_there<'a>(
         return refused(Refusal::Several, cut.at);
     }
     let opens = opening(engine, &words)?;
-    let places = shape::places(&words);
+    let places = shape::places(engine, &words);
     for (at, token) in words.iter().enumerate() {
         if let Some(why) = wrong(engine, &words, at, places[at], volatile) {
             return refused(why, token.at);
@@ -325,6 +341,22 @@ fn opening(engine: Engine, words: &[Token<'_>]) -> Result<Opens, Refused> {
             if options {
                 let end = words.iter().position(|token| token.is_mark(")"));
                 from = end.map_or(words.len(), |end| end + 1);
+            } else if second.is_some_and(|second| second.is_mark("(")) {
+                // `EXPLAIN (values, analyze) DELETE …`: an option called so.
+                let goes_on = [
+                    "UNION",
+                    "INTERSECT",
+                    "EXCEPT",
+                    "ORDER",
+                    "LIMIT",
+                    "OFFSET",
+                    "FETCH",
+                    "FOR",
+                ];
+                let next = words.get(closing(words, 1) + 1);
+                if next.is_some_and(|next| !goes_on.iter().any(|word| next.is(word))) {
+                    return Err(begins(next));
+                }
             } else {
                 while words.get(from).is_some_and(|word| {
                     ["ANALYZE", "ANALYSE", "VERBOSE"]
@@ -339,7 +371,8 @@ fn opening(engine: Engine, words: &[Token<'_>]) -> Result<Opens, Refused> {
         }
         // MariaDB's `EXPLAIN ANALYZE`. Of a table, it writes what it counts.
         Engine::MySql if first.is("ANALYZE") => {
-            let from = if is("FORMAT") { 4 } else { 1 };
+            let format = is("FORMAT") && words.get(2).is_some_and(|mark| mark.is_mark("="));
+            let from = if format { 4 } else { 1 };
             match words.get(from) {
                 Some(of) if !of.is("TABLE") => reads(from).map(|_| Opens::Told),
                 _ => Err(begins(Some(first))),
@@ -378,12 +411,20 @@ fn opening(engine: Engine, words: &[Token<'_>]) -> Result<Opens, Refused> {
             }
             reads(from).map(|_| Opens::Told)
         }
+        Engine::MySql if first.is("CHECKSUM") => {
+            if (is("TABLE") || is("TABLES")) && only_tables(&words[2..]) {
+                Ok(Opens::Told)
+            } else {
+                Err(begins(Some(first)))
+            }
+        }
         Engine::Sqlite if first.is("EXPLAIN") => {
             let plan = is("QUERY") && words.get(2).is_some_and(|word| word.is("PLAN"));
             reads(if plan { 3 } else { 1 }).map(|_| Opens::Told)
         }
         Engine::Sqlite if first.is("PRAGMA") => {
-            // `name`, or `name(what)`, of `main` or not.
+            // `name`, `name(what)` or `name = what`, of `main` or not. The
+            // last two are the same for SQLite.
             let dotted = words.get(2).is_some_and(|mark| mark.is_mark("."));
             let at = if dotted { 3 } else { 1 };
             let name = words.get(at).and_then(Token::name).unwrap_or_default();
@@ -391,6 +432,7 @@ fn opening(engine: Engine, words: &[Token<'_>]) -> Result<Opens, Refused> {
             let argument = match rest {
                 [] => None,
                 [open, what, close] if open.is_mark("(") && close.is_mark(")") => Some(what.text),
+                [is, what] if is.is_mark("=") && what.kind != Kind::Mark => Some(what.text),
                 _ => return Err(begins(Some(first))),
             };
             if pragma_reads(&name, argument) {
@@ -400,6 +442,45 @@ fn opening(engine: Engine, words: &[Token<'_>]) -> Result<Opens, Refused> {
             }
         }
         _ => reads(0),
+    }
+}
+
+/// Where the bracket that opens there closes; without one, the last word.
+fn closing(words: &[Token<'_>], from: usize) -> usize {
+    let mut deep = 0;
+    let end = words[from..].iter().position(|token| {
+        match token.text {
+            "(" if token.kind == Kind::Mark => deep += 1,
+            ")" if token.kind == Kind::Mark => deep -= 1,
+            _ => {}
+        }
+        deep == 0
+    });
+    end.map_or(words.len() - 1, |end| from + end)
+}
+
+/// `a, shop.b`, and how it is looked at, for a `CHECKSUM TABLE`.
+fn only_tables(words: &[Token<'_>]) -> bool {
+    let named = |at: usize| words.get(at).is_some_and(|name| name.name().is_some());
+    let mark = |at: usize, mark: &str| words.get(at).is_some_and(|word| word.is_mark(mark));
+    let mut at = 0;
+    loop {
+        if !named(at) {
+            return false;
+        }
+        at += 1;
+        if mark(at, ".") && named(at + 1) {
+            at += 2;
+        }
+        if !mark(at, ",") {
+            break;
+        }
+        at += 1;
+    }
+    match &words[at..] {
+        [] => true,
+        [how] => how.is("QUICK") || how.is("EXTENDED"),
+        _ => false,
     }
 }
 
@@ -413,7 +494,6 @@ fn wrong(
 ) -> Option<Refusal> {
     let token = &words[at];
     let next = |by: usize| words.get(at + by);
-    let before = at.checked_sub(1).map(|at| &words[at]);
     let called = next(1).is_some_and(|next| next.is_mark("("));
     if token.kind == Kind::Mark {
         let parameter = match engine {
@@ -434,8 +514,8 @@ fn wrong(
         // `U&"\0070g_…"` hides the name it gives.
         return Some(Refusal::Word("U&\"\"".into()));
     }
-    let dotted = before.is_some_and(|before| before.is_mark("."));
-    // After a dot any word is a name.
+    // Any word is a name then.
+    let dotted = lex::after_dot(engine, words, at);
     if token.kind == Kind::Word && !dotted {
         if token.is("INTO") || place == Is::Statement {
             return Some(Refusal::Word(token.text.to_uppercase()));

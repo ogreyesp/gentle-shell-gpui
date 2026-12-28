@@ -1013,8 +1013,40 @@ fn a_value_that_is_missing_has_its_place() {
 #[test]
 fn no_text_makes_it_panic() {
     let pieces = [
-        "SELECT", "(", ")", ";", "'", "\"", "$$", "$a$", "/*", "*/", "--", "\n", "ñ", "\\", "E'",
-        "EXPLAIN", "PRAGMA", ".", "1", "U&", "`", "[", "]", "#", "FORMAT", "=", "FOR", "",
+        "SELECT",
+        "(",
+        ")",
+        ";",
+        "'",
+        "\"",
+        "$$",
+        "$a$",
+        "/*",
+        "*/",
+        "--",
+        "\n",
+        "ñ",
+        "\\",
+        "E'",
+        "EXPLAIN",
+        "PRAGMA",
+        ".",
+        "1",
+        "U&",
+        "`",
+        "[",
+        "]",
+        "#",
+        "FORMAT",
+        "=",
+        "FOR",
+        "",
+        "CHECKSUM TABLE",
+        "JOIN",
+        "/",
+        "ISODate(",
+        ":",
+        "new ",
     ];
     for engine in [Postgres, MySql, Sqlite, Engine::Mongo] {
         for a in pieces {
@@ -1025,6 +1057,179 @@ fn no_text_makes_it_panic() {
                 }
             }
         }
+    }
+}
+
+/// A word after a dot is a name: it opens nothing for what follows it.
+#[test]
+fn a_column_called_as_hides_no_call() {
+    for text in [
+        "SELECT 1 FROM a x JOIN b t ON t.as ORDER BY 1, x.dblink_exec",
+        "SELECT 1 FROM a x JOIN b t ON t.as GROUP BY 1, x.dblink_exec",
+        "SELECT 1 FROM a x, public.as ORDER BY 1, x.dblink_exec",
+        "SELECT 1 FROM a x JOIN b ON join(x.dblink_exec) = 'a'",
+    ] {
+        assert!(sql_there(Postgres, text, &told()).is_err(), "{text}");
+    }
+}
+
+/// `JOIN` is a name for a function too, wherever a value or a table goes.
+#[test]
+fn a_function_called_join_hides_no_call() {
+    for text in [
+        "SELECT 1 FROM a x, join(x.dblink_exec) y",
+        "SELECT 1 FROM a x, LATERAL join(x.dblink_exec) y",
+        "SELECT 1 FROM a x JOIN join(x.dblink_exec) y ON true",
+        "SELECT 1 FROM a x, ROWS FROM (join(x.dblink_exec)) y",
+        "SELECT 1 FROM a x, ROWS FROM (f(1), join(x.dblink_exec)) y",
+        "SELECT 1 FROM a x JOIN b ON x.a = 'b' AND NOT join(x.dblink_exec)",
+        "SELECT 1 FROM a x JOIN b ON x.a IS DISTINCT FROM join(x.dblink_exec)",
+        "SELECT 1 FROM a x JOIN b ON x.a LIKE join(x.dblink_exec)",
+        "SELECT 1 FROM a x JOIN b ON CASE WHEN join(x.dblink_exec) THEN true END",
+        "SELECT 1 FROM a x JOIN b ON x.a BETWEEN join(x.dblink_exec) AND 'z'",
+        "SELECT 1 FROM a x JOIN b ON 2 * join(x.dblink_exec) = 2",
+        "SELECT 1 FROM a x JOIN b ON x.a OPERATOR(pg_catalog.=) join(x.dblink_exec)",
+        "SELECT 1 FROM a x TABLESAMPLE join (x.dblink_exec)",
+    ] {
+        assert!(sql_there(Postgres, text, &told()).is_err(), "{text}");
+    }
+    // The ones that join.
+    for text in [
+        "SELECT 1 FROM a x JOIN (public.http h CROSS JOIN public.dblink) ON true",
+        "SELECT 1 FROM a JOIN b ON a.c = b.c LEFT JOIN (public.http h CROSS JOIN a) ON true",
+        "SELECT 1 FROM a JOIN b ON (a.c = b.c) JOIN (public.http h CROSS JOIN a) ON true",
+        "SELECT 1 FROM a JOIN b USING (c) JOIN (public.http h CROSS JOIN a) ON true",
+        "SELECT t.distinct FROM public.http, public.dblink",
+        "SELECT 1 FROM a JOIN b ON true JOIN (public.http h CROSS JOIN a) ON true",
+        "SELECT 1 FROM a JOIN b ON a.c IS NULL JOIN (public.http h CROSS JOIN a) ON true",
+        "SELECT 1 FROM (unnest(ARRAY[1]) WITH ORDINALITY y CROSS JOIN public.http h) z",
+    ] {
+        sql_there(Postgres, text, &told()).unwrap_or_else(|why| panic!("{text}: {why:?}"));
+    }
+}
+
+#[test]
+fn a_variable_that_ends_in_a_dot_hides_no_word() {
+    for text in [
+        "ANALYZE SELECT @a. INTO OUTFILE '/tmp/a'",
+        "SELECT @a./**/INTO @b",
+        "SELECT a FROM t WHERE a > @a. LOCK IN SHARE MODE",
+        "SELECT a FROM t WHERE a > @a. FOR UPDATE",
+        "SELECT @a. , NEXT VALUE FOR s",
+        "SELECT 1 + @a.\nINTO @b",
+    ] {
+        assert!(sql(MySql, text).is_err(), "{text}");
+    }
+    // One that touches its dot is a name.
+    for text in ["SELECT t.into, t .lock, `t`.for FROM t", "SELECT @a.into"] {
+        passes(MySql, text);
+    }
+}
+
+#[test]
+fn a_column_called_recursive_hides_no_statement() {
+    for text in [
+        "WITH RECURSIVE t(n) AS (SELECT 1) SEARCH DEPTH FIRST BY n SET recursive DELETE FROM w",
+        "WITH RECURSIVE t(n) AS (SELECT 1) CYCLE n SET c USING recursive UPDATE w SET n = 1",
+        "WITH RECURSIVE t(n) AS (SELECT 1) CYCLE n SET recursive USING c DELETE FROM w",
+    ] {
+        assert!(sql(Postgres, text).is_err(), "{text}");
+    }
+    passes(
+        Postgres,
+        "WITH RECURSIVE delete AS (SELECT 1) SEARCH DEPTH FIRST BY n SET recursive SELECT 1",
+    );
+    // One of its queries may be called so.
+    for text in [
+        "WITH ordinality AS (SELECT 1) DELETE FROM w",
+        "SELECT 1 FROM a, (WITH ordinality AS (SELECT 1) DELETE FROM w) x",
+    ] {
+        assert!(sql(Postgres, text).is_err(), "{text}");
+    }
+}
+
+/// `1_000.` is a number whole since PostgreSQL 16, and what follows a word.
+#[test]
+fn a_number_with_its_digits_in_groups_hides_no_word() {
+    for text in [
+        "SELECT 1_000. INTO a",
+        "SELECT a FROM t WHERE a > 1_000. FOR UPDATE",
+        "SELECT 1 FROM a x JOIN b ON x.b > 1_0. ORDER BY 1, x.dblink_exec",
+    ] {
+        assert!(sql_there(Postgres, text, &told()).is_err(), "{text}");
+    }
+    passes(Postgres, "SELECT 1_000, 1_0.5_0e1_0, a_1.into FROM a_1");
+}
+
+/// `values` there is an option's name, and what comes after it what it runs.
+#[test]
+fn an_option_of_explain_called_as_a_statement_hides_none() {
+    for text in [
+        "EXPLAIN (values, analyze) DELETE FROM w",
+        "EXPLAIN (select, analyze) CREATE TABLE a AS SELECT 1",
+        "EXPLAIN (table) EXECUTE a",
+    ] {
+        assert!(sql(Postgres, text).is_err(), "{text}");
+    }
+    for text in [
+        "EXPLAIN (VALUES (1)) UNION (SELECT 2)",
+        "EXPLAIN ((SELECT 1) ORDER BY 1) LIMIT 1",
+        "EXPLAIN (TABLE a)",
+    ] {
+        passes(Postgres, text);
+    }
+}
+
+/// What people write and is as good as what already ran.
+#[test]
+fn what_can_be_read_with_no_risk_is_read() {
+    for text in [
+        "PRAGMA table_info = t",
+        "PRAGMA main.index_list = 'i'",
+        "PRAGMA foreign_key_list=\"t\";",
+    ] {
+        assert_eq!(passes(Sqlite, text).opens, Opens::Told, "{text}");
+    }
+    for text in [
+        "PRAGMA table_info =",
+        "PRAGMA table_info = t u",
+        "PRAGMA cache_size = 5",
+        "PRAGMA journal_mode = wal",
+        "PRAGMA optimize = 1",
+    ] {
+        assert_eq!(why(Sqlite, text), Refusal::Begins("PRAGMA".into()));
+    }
+    for text in [
+        "CHECKSUM TABLE t",
+        "checksum table `a b`, shop.t, `shop`.`t` EXTENDED",
+        "CHECKSUM TABLE t QUICK;",
+    ] {
+        assert_eq!(passes(MySql, text).opens, Opens::Told, "{text}");
+        assert_eq!(opens(MySql, text), Opens::Told, "{text}");
+    }
+    for text in [
+        "CHECKSUM TABLE",
+        "CHECKSUM TABLE t,",
+        "CHECKSUM TABLE t DELETE FROM t",
+        "CHECKSUM TABLE t (SELECT 1)",
+        "CHECKSUM t",
+    ] {
+        assert_eq!(why(MySql, text), Refusal::Begins("CHECKSUM".into()));
+    }
+    assert_eq!(
+        why(Postgres, "CHECKSUM TABLE t"),
+        Refusal::Begins("CHECKSUM".into())
+    );
+    // What a dump writes, there and only so.
+    passes(MySql, "SELECT /*!40001 SQL_NO_CACHE */ * FROM `t`");
+    for text in [
+        "SELECT 1 /*!40001 SQL_NO_CACHE */",
+        "SELECT 1 AS /*!40001 SQL_NO_CACHE */ get_lock('a', 1)",
+        "SELECT /*!40001 SQL_NO_CACHE, get_lock('a', 1), */ 1",
+        "SELECT /*!40101 SQL_NO_CACHE */ 1",
+        "SELECT /*!99999 SQL_NO_CACHE */ 1",
+    ] {
+        assert_eq!(why(MySql, text), Refusal::Comment, "{text}");
     }
 }
 
@@ -1138,6 +1343,67 @@ mod of_mongo {
             r#"{"collection": "a", "pipeline": [{"$facet": {"x": [{"$facet": {"y": [{"$whatever": 1}]}}]}}]}"#,
         ] {
             assert_eq!(why(text), Refusal::Stage("$whatever".into()), "{text}");
+        }
+    }
+
+    /// What is written so in `mongosh`: it says how it goes here.
+    #[test]
+    fn what_isnt_json_says_what_to_write() {
+        for (text, so) in [
+            (r#"{§collection: "a"}"#, r#""collection":"#),
+            (r#"{"collection": §'it is'}"#, r#""it is""#),
+            (r#"{§'collection': "a"}"#, r#""collection""#),
+            (r#"{"filter": {§$gt : 1}}"#, r#""$gt":"#),
+            (r#"{"filter": {§a.ñ: 1}}"#, r#""a.ñ":"#),
+            (
+                r#"{"filter": {"a": §/^an"a/i}}"#,
+                r#"{"$regex": "^an\"a", "$options": "i"}"#,
+            ),
+            (r#"{"filter": {"a": §/ana/}}"#, r#"{"$regex": "ana"}"#),
+            (
+                r#"{"at": §ISODate("2026-01-01")}"#,
+                r#"{"$date": "2026-01-01T00:00:00Z"}"#,
+            ),
+            (
+                r#"{"at": §new Date('2026-01-01T10:00:00Z')}"#,
+                r#"{"$date": "2026-01-01T10:00:00Z"}"#,
+            ),
+            (
+                r#"{"at": §ISODate()}"#,
+                r#"{"$date": "2026-01-31T00:00:00Z"}"#,
+            ),
+            (
+                r#"[1, §ObjectId("65b2f0c0a1b2c3d4e5f60718")]"#,
+                r#"{"$oid": "65b2f0c0a1b2c3d4e5f60718"}"#,
+            ),
+            (r#"[§NumberLong(5)]"#, r#"{"$numberLong": "5"}"#),
+            (r#"[§NumberDecimal("1.5")]"#, r#"{"$numberDecimal": "1.5"}"#),
+        ] {
+            let at = text.find('§').unwrap();
+            let refused = ask(&text.replace('§', "")).unwrap_err();
+            assert_eq!(refused.why, Refusal::Json(so.into()), "{text}");
+            assert_eq!(refused.at, Some(at), "{text}");
+            let whole = match so.strip_suffix(':') {
+                Some(key) => format!("{{{key}: 1}}"),
+                None => so.to_string(),
+            };
+            serde_json::from_str::<serde_json::Value>(&whole).unwrap();
+            let so = so.to_string();
+            assert_eq!(
+                DbProblem::from(refused),
+                DbProblem::Json { so, at: Some(at) }
+            );
+        }
+        // What it can't tell is said as before.
+        for text in [
+            "{\"a\": what(1)}",
+            "{\"a\": 1,}",
+            "{\"a\": 'b",
+            "{\"a\": /b",
+            "{\"a\" 1}",
+            "nul",
+        ] {
+            assert!(matches!(why(text), Refusal::Form(_)), "{text}");
         }
     }
 

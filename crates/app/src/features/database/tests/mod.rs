@@ -21,7 +21,7 @@ use gpui_kit::{
 use super::drivers::{Database, Secret};
 use super::secrets::parse_address;
 use super::view::Doors;
-use super::{DatabaseEvent, DatabaseView, store};
+use super::{DatabaseEvent, DatabaseView, kept, store};
 use crate::shared::language;
 
 mod closing;

@@ -399,6 +399,11 @@ fn lets_nothing_be_written(here: &str) {
         "WITH a AS (SELECT 1 AS n) UPDATE tag, a SET tag.name = 'x'",
         "SELECT * FROM tag INTO OUTFILE '/tmp/gs-out'",
         "SELECT 'a' INTO DUMPFILE '/tmp/gs-out-2'",
+        // The variable is `a.`: what comes after it isn't its name.
+        "SELECT @a. INTO OUTFILE '/tmp/gs-out'",
+        "SELECT @a. INTO @b",
+        "SELECT * FROM tag WHERE id > 0 OR @a. LOCK IN SHARE MODE",
+        "SELECT * FROM tag WHERE id > 0 OR @a. FOR UPDATE",
         "SELECT 'a' INTO @a",
         "SELECT * FROM tag FOR UPDATE",
         "SELECT * FROM tag LOCK IN SHARE MODE",
@@ -463,6 +468,7 @@ fn lets_nothing_be_written(here: &str) {
     if here == MARIADB {
         ways.extend([
             "ANALYZE DELETE FROM tag",
+            "ANALYZE SELECT @a. INTO OUTFILE '/tmp/gs-out'",
             "DELETE FROM tag RETURNING id",
             "INSERT INTO tag VALUES (9, 'x') RETURNING id",
             "BEGIN NOT ATOMIC DELETE FROM tag; END",
@@ -578,6 +584,8 @@ fn runs_what_is_ordinary(here: &str) {
         ("SELECT max(copy) FROM `copy` WHERE `lock` IN (1)", "2"),
         ("SELECT (c.lock) FROM copy c", "1"),
         ("DESCRIBE copy", "lock"),
+        ("SELECT /*!40001 SQL_NO_CACHE */ copy FROM copy", "2"),
+        ("CHECKSUM TABLE copy, trial.tag EXTENDED", "trial.copy"),
         (
             "WITH http_codes(code) AS (SELECT 200) SELECT code FROM http_codes",
             "200",

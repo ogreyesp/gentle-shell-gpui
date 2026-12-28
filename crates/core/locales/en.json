@@ -5573,6 +5573,7 @@
   "database.problem.tls": "Who answers couldn’t be verified, or the server doesn’t speak TLS.",
   "database.problem.not_reading": "It didn’t run: this only reads, and that could change something.",
   "database.problem.console": "That is for the database’s own console (psql, mysql, sqlite3 or mongosh); here you write queries. Its tables are in the list on the left. Below is a query to begin with.",
+  "database.problem.json": "Here a query is JSON: keys and text go in double quotes, and dates and ids are objects. Below is how to write what is wrong.",
   "database.problem.query": "The database couldn’t run the query.",
   "database.problem.cancelled": "It was stopped before it ended.",
   "database.problem.lost": "The connection was lost. Connect again when you like: nothing runs again by itself.",

@@ -292,7 +292,9 @@ impl DatabaseView {
             cx.background_executor().timer(STILL).await;
             // It may bring what another copy of the app wrote.
             let _ = this.update(cx, |this, cx| {
+                let before = this.kept.work.clone();
                 this.save();
+                this.follow(&before, cx);
                 cx.notify();
             });
         });

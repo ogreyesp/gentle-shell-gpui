@@ -57,6 +57,16 @@ impl Token<'_> {
     }
 }
 
+/// Whether the word at that place, among the ones that aren't comments, is a
+/// name because of the dot before it. For MySQL only when it touches it: in
+/// `@a. INTO` the variable is `a.`, and the word is one of the language.
+pub fn after_dot(engine: Engine, words: &[Token<'_>], at: usize) -> bool {
+    let before = at.checked_sub(1).map(|at| &words[at]);
+    before.is_some_and(|dot| {
+        dot.is_mark(".") && (engine != Engine::MySql || dot.end() == words[at].at)
+    })
+}
+
 /// A text, a name or a comment that has no end: where it begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unclosed(pub usize);
@@ -121,7 +131,7 @@ pub fn tokens(engine: Engine, text: &str) -> Result<Vec<Token<'_>>, Unclosed> {
             b'$' if postgres && let Some(end) = dollar_end(text, at)? => (Kind::Text, end),
             // Its `NULL`, which ends there: `\NINTO` is two words.
             b'\\' if mysql && next == Some(b'N') => (Kind::Number, at + 2),
-            byte if byte.is_ascii_digit() => (Kind::Number, number_end(bytes, at)),
+            byte if byte.is_ascii_digit() => (Kind::Number, number_end(bytes, at, !mysql)),
             byte if in_word(byte) && byte != b'$' => {
                 let long = bytes[at..].iter().position(|byte| !in_word(*byte));
                 (Kind::Word, at + long.unwrap_or(bytes.len() - at))
@@ -246,11 +256,22 @@ fn dollar_end(text: &str, at: usize) -> Result<Option<usize>, Unclosed> {
     }
 }
 
-/// Only what is of the number: `1INTO` is a number and a word.
-fn number_end(bytes: &[u8], at: usize) -> usize {
+/// Only what is of the number: `1INTO` is a number and a word. With `groups`,
+/// `1_000` is one too, as for PostgreSQL 16 and SQLite 3.46: the dot of
+/// `1_000. INTO` would make a name of the word otherwise.
+fn number_end(bytes: &[u8], at: usize, groups: bool) -> usize {
+    let digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
     let digits = |from: usize| {
-        let long = bytes[from..].iter().position(|byte| !byte.is_ascii_digit());
-        from + long.unwrap_or(bytes.len() - from)
+        let mut end = from;
+        loop {
+            if digit(end) {
+                end += 1;
+            } else if groups && end > from && bytes.get(end) == Some(&b'_') && digit(end + 1) {
+                end += 2;
+            } else {
+                return end;
+            }
+        }
     };
     let mut end = digits(at);
     if bytes.get(end) == Some(&b'.') {
@@ -258,7 +279,7 @@ fn number_end(bytes: &[u8], at: usize) -> usize {
     }
     if matches!(bytes.get(end), Some(b'e' | b'E')) {
         let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
-        if bytes.get(end + 1 + sign).is_some_and(u8::is_ascii_digit) {
+        if digit(end + 1 + sign) {
             end = digits(end + 1 + sign);
         }
     }
@@ -402,6 +423,39 @@ mod tests {
         assert_eq!(words("1.5e-3into"), ["1.5e-3", "into"]);
         assert_eq!(words("1.into"), ["1.", "into"]);
         assert_eq!(words("1e"), ["1", "e"]);
+        assert_eq!(words("1_000.into"), ["1_000.", "into"]);
+        assert_eq!(words("1_0.0_1e1_0into"), ["1_0.0_1e1_0", "into"]);
+        assert_eq!(words("1_a 1__0 1_"), ["1", "_a", "1", "__0", "1", "_"]);
+        // There it is a name.
+        let mysql = cut(Engine::MySql, "1_000");
+        assert_eq!(mysql, [(Kind::Number, "1"), (Kind::Word, "_000")]);
+    }
+
+    #[test]
+    fn a_dot_makes_a_name_of_the_word_after_it() {
+        for (text, others, mysql) in [
+            ("a.b", true, true),
+            ("a .b", true, true),
+            ("a. b", true, false),
+            ("a./**/b", true, false),
+            ("a b", false, false),
+        ] {
+            for (engine, is) in [
+                (Engine::Postgres, others),
+                (Engine::Sqlite, others),
+                (Engine::MySql, mysql),
+            ] {
+                let mut words = tokens(engine, text).unwrap();
+                words.retain(|token| token.kind != Kind::Comment);
+                let last = words.len() - 1;
+                assert_eq!(after_dot(engine, &words, last), is, "{engine:?} {text}");
+            }
+        }
+        assert!(!after_dot(
+            Engine::Postgres,
+            &tokens(Engine::Postgres, "a").unwrap(),
+            0
+        ));
     }
 
     #[test]

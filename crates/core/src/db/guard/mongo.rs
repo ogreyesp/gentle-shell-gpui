@@ -99,12 +99,19 @@ pub fn ask(text: &str) -> Result<Ask, Refused> {
     let whole: Value = serde_json::from_str(text).map_err(|error| {
         let line = text.split_inclusive('\n').take(error.line().max(1) - 1);
         let at = line.map(str::len).sum::<usize>() + error.column().saturating_sub(1);
+        let at = floor(text, at);
+        if let Some((from, so)) = as_json(text, at) {
+            return Refused {
+                why: Refusal::Json(so),
+                at: Some(from),
+            };
+        }
         let said = error.to_string();
         // Its line and column are in the place.
         let said = said.split(" at line ").next().unwrap_or_default();
         Refused {
             why: Refusal::Form(said.into()),
-            at: Some(floor(text, at)),
+            at: Some(at),
         }
     })?;
     let Value::Object(mut whole) = whole else {
@@ -146,6 +153,55 @@ pub fn ask(text: &str) -> Result<Ask, Refused> {
         return Err(form(format!("\"{key}\" isn't of a query")));
     }
     Ok(Ask { collection, what })
+}
+
+/// What `mongosh` takes and JSON doesn't, when that is what is wrong at `at`:
+/// a key without its quotes, a text in `'`, a date or an id as a call, or a
+/// `/pattern/`. Where it begins, and how it is written here.
+fn as_json(text: &str, at: usize) -> Option<(usize, String)> {
+    let in_word = |one: char| one.is_alphanumeric() || "_$.".contains(one);
+    let from = text[..at].trim_end_matches(in_word).len();
+    let rest = &text[from..];
+    let quoted = |text: &str| Value::from(text).to_string();
+    if let Some(inside) = rest.strip_prefix('\'') {
+        let end = inside.find('\'')?;
+        return Some((from, quoted(&inside[..end])));
+    }
+    if let Some(inside) = rest.strip_prefix('/') {
+        let (pattern, after) = inside.split_once('/')?;
+        let options = after.split(|one: char| !one.is_ascii_lowercase()).next()?;
+        let options = match options {
+            "" => String::new(),
+            options => format!(r#", "$options": {}"#, quoted(options)),
+        };
+        let so = format!(r#"{{"$regex": {}{options}}}"#, quoted(pattern));
+        return Some((from, so));
+    }
+    let rest = rest.strip_prefix("new ").unwrap_or(rest).trim_start();
+    let (word, after) = rest.split_at(rest.find(|one| !in_word(one))?);
+    let after = after.trim_start();
+    if !word.is_empty() && after.starts_with(':') {
+        return Some((from, format!("{}:", quoted(word))));
+    }
+    let inside = after.strip_prefix('(')?.split(')').next()?;
+    let inside = inside.trim().trim_matches(['"', '\'']);
+    let (key, example) = match word {
+        "ISODate" | "Date" => ("$date", "2026-01-31T00:00:00Z"),
+        "ObjectId" | "ObjectID" => ("$oid", "65b2f0c0a1b2c3d4e5f60718"),
+        "NumberLong" | "Long" => ("$numberLong", "1"),
+        "NumberInt" | "Int32" => ("$numberInt", "1"),
+        "NumberDecimal" | "Decimal128" => ("$numberDecimal", "1.5"),
+        "UUID" => ("$uuid", "3b241101-e2bb-4255-8caf-4136c566a962"),
+        _ => return None,
+    };
+    let day = key == "$date" && inside.len() == 10;
+    let value = match inside {
+        "" => example.to_string(),
+        // It needs its hour too.
+        inside if day => format!("{inside}T00:00:00Z"),
+        inside => inside.to_string(),
+    };
+    Some((from, format!(r#"{{"{key}": {}}}"#, quoted(&value))))
 }
 
 /// Whether a text is an order of `mongosh`.
