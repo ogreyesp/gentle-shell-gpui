@@ -525,6 +525,8 @@ impl GenUi {
     /// Every surface away leaves with its conversation, and the pages kept out
     /// of sight go: the session's tab is closed, or its folder changes.
     pub fn close_windows(&mut self, cx: &mut App) {
+        // What a pane draws from now on starts from what is kept.
+        self.save_edits(cx);
         for id in self.apart.keys().cloned().collect::<Vec<_>>() {
             self.leave(&id, cx);
         }
@@ -575,7 +577,7 @@ impl GenUi {
         }
         if self.ended.contains(&id) && !self.is_apart(&id) && pane.read(cx).is_saved() {
             // The agent closed it, and the library keeps it.
-            pane.update(cx, |pane, cx| pane.missing(cx));
+            pane.update(cx, |pane, cx| pane.ended(cx));
         } else if self.bring_forward(&id, cx) || self.ended.contains(&id) {
             pane.update(cx, |pane, cx| pane.gone(cx));
         // An answer says the same in an older page: no later one changes it.

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gentle_core::artifacts::{Artifact, MAX_BYTES, MERMAID, TABLE};
+use gentle_core::artifacts::{Artifact, MAX_BYTES, MERMAID, Machine, TABLE};
 use gentle_core::tabular::Plain;
 use gentle_core::tools::TodoTask;
 use gentle_core::transcript::Item;
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::super::{SessionEvent, SessionView};
 use super::{click, drawn};
 use crate::TestDir;
+use crate::features::artifacts::store::desk::{self, Mark};
 use crate::features::artifacts::store::tests::{checklist, conversation, files};
 use crate::features::artifacts::store::{self, Changed};
 use crate::features::genui::{DiagramEvent, StoreDir, SurfacePane};
@@ -130,6 +131,15 @@ impl Test<'_> {
         self.cx.run_until_parked();
     }
 
+    /// Long enough for what waits to be written.
+    fn later(&mut self) {
+        self.settle();
+        self.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        self.settle();
+    }
+
     fn notes(&mut self) -> usize {
         self.settle();
         self.cx.update(|window, cx| window.notifications(cx).len())
@@ -153,7 +163,7 @@ impl Test<'_> {
 
     /// The library of the tab's project.
     fn kept(&mut self) -> Vec<Artifact> {
-        self.cx.run_until_parked();
+        self.later();
         store::list(&self.dir.0, &self.dir.0)
     }
 
@@ -164,7 +174,7 @@ impl Test<'_> {
 
     /// How many changes the app made to the library.
     fn changes(&mut self) -> u64 {
-        self.cx.run_until_parked();
+        self.later();
         self.cx
             .update(|_, cx| cx.try_global::<Changed>().map_or(0, |changed| changed.0))
     }
@@ -417,6 +427,7 @@ fn its_record_follows_the_agent(cx: &mut TestAppContext) {
     assert_eq!(t.versions(), [("plan".to_string(), 1)]);
     let first = t.kept().remove(0);
     let changes = t.changes();
+    t.cx.update(|window, cx| window.clear_notifications(cx));
 
     // Three versions in one batch, and one of another surface.
     t.show(&[plan(2), checklist("other", 2), plan(3), plan(4)]);
@@ -426,7 +437,7 @@ fn its_record_follows_the_agent(cx: &mut TestAppContext) {
     assert_eq!(now.spec, plan(4)["spec"]);
     assert_eq!(now.created, first.created);
     assert!(now.updated >= first.updated);
-    assert_eq!(t.notes(), 1, "only what the user did is told");
+    assert_eq!(t.notes(), 0, "only what the user did is told");
 
     // The same again, another's, and a redraw of it all.
     t.show(&[plan(4)]);
@@ -590,6 +601,253 @@ fn a_conversation_that_moves_keeps_its_record(cx: &mut TestAppContext) {
     assert!(t.drawn(KEPT));
     t.show(&[plan(2)]);
     assert_eq!(t.versions(), [("plan".to_string(), 2)]);
+}
+
+/// What the user did in the library to the list `plan`, as its pane leaves it:
+/// `done` of its first item, from the agent's version 1.
+fn left_in_the_library(t: &mut Test, done: bool, mark: &Mark) {
+    let item = |done: bool| json!({"items": [{"id": "one", "label": "One", "done": done}]});
+    let mut edits = json!({"kind": "checklist", "version": 1, "base": item(false),
+        "working": item(done)});
+    mark.write_in(&mut edits);
+    let name = store::record_name("a.jsonl", "plan");
+    t.cx.update(|_, cx| desk::leave(&name, "Plan", Some(edits), mark, cx));
+}
+
+fn one_item(version: u64) -> Value {
+    let mut list = plan(version);
+    list["spec"] = json!({"items": [{"id": "one", "label": "One"}]});
+    list
+}
+
+impl Test<'_> {
+    /// The changes to be sent of the live list, and whether the record has
+    /// any.
+    fn unsent(&mut self) -> (usize, bool) {
+        self.later();
+        let live = self
+            .view
+            .read_with(self.cx, |view, _| view.surface_panel("plan"));
+        let pending = live.read_with(self.cx, |panel, _| panel.pending());
+        (pending, self.kept()[0].edits.is_some())
+    }
+}
+
+/// Done in the library while older pages of the conversation are on screen:
+/// it waits in the record until they aren't.
+#[gpui::test]
+fn what_was_done_over_older_pages_is_taken_later(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[one_item(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    let older = |t: &mut Test, older: bool| {
+        t.view.update(t.cx, |view, cx| {
+            let page = Item::Custom {
+                kind: gentle_core::genui::EVENT_MESSAGE.into(),
+                text: String::new(),
+                details: one_item(1),
+            };
+            view.genui.set_older(older);
+            view.genui.sync(&[page], 0, true, cx);
+            view.sync_library(cx);
+        })
+    };
+    older(&mut t, true);
+    left_in_the_library(&mut t, true, &Mark::new());
+    assert_eq!(t.unsent(), (0, true));
+    older(&mut t, false);
+    assert_eq!(t.unsent(), (1, false));
+}
+
+/// The agent closes the list and shows another by its name: what was done to
+/// the first isn't done to it, and is still in the library.
+fn shown_anew(label: &str, cx: &mut TestAppContext) -> (usize, bool) {
+    let mut t = start(cx);
+    t.show(&[one_item(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    t.show(&[json!({"id": "plan", "version": 2, "kind": "checklist", "closed": true})]);
+    left_in_the_library(&mut t, true, &Mark::new().next());
+    let mut anew = one_item(3);
+    anew["spec"]["items"][0]["label"] = json!(label);
+    t.show(&[anew]);
+    t.unsent()
+}
+
+#[gpui::test]
+fn what_was_done_to_one_that_was_closed_is_not_done_to_another(cx: &mut TestAppContext) {
+    assert_eq!(shown_anew("Something else", cx), (0, true));
+}
+
+#[gpui::test]
+fn what_was_done_to_one_that_comes_back_is(cx: &mut TestAppContext) {
+    assert_eq!(shown_anew("One", cx), (1, false));
+}
+
+/// What was taken once isn't again, whoever says it; what goes on from it is.
+#[gpui::test]
+fn what_was_taken_is_not_taken_again(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[one_item(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    let first = Mark::new().next();
+    left_in_the_library(&mut t, true, &first);
+    assert_eq!(t.unsent(), (1, false));
+    let live = t.view.read_with(t.cx, |view, _| view.surface_panel("plan"));
+    live.update(t.cx, |panel, cx| panel.discard(cx));
+    left_in_the_library(&mut t, true, &first);
+    assert_eq!(t.unsent().0, 0, "discarded here");
+    // Undone in the library after it was taken: undone here.
+    let next = first.next();
+    left_in_the_library(&mut t, true, &next);
+    left_in_the_library(&mut t, false, &next.next());
+    assert_eq!(t.unsent(), (0, false));
+}
+
+/// The agent goes on with it many times in no time: it is written once.
+#[gpui::test]
+fn a_burst_is_written_once(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[plan(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    let before = t.changes();
+    for version in 2..62 {
+        t.show(&[plan(version)]);
+    }
+    assert_eq!(t.versions(), [("plan".to_string(), 61)]);
+    assert_eq!(t.changes() - before, 1);
+}
+
+/// Its tab closes with the agent's last version still to be written: it is,
+/// at once.
+#[gpui::test]
+fn closing_its_tab_writes_what_waits(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.show(&[plan(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    assert_eq!(t.versions(), [("plan".to_string(), 1)]);
+    t.show(&[plan(2)]);
+    let gone = t.view.downgrade();
+    t.cx.update(|window, _| window.remove_window());
+    let Test {
+        dir,
+        view,
+        cx,
+        pane,
+        _asked,
+    } = t;
+    drop((view, pane, _asked));
+    TestAppContext::update(cx, |_| {});
+    cx.run_until_parked();
+    assert!(gone.upgrade().is_none());
+    assert_eq!(store::list(&dir.0, &dir.0)[0].version, 2);
+}
+
+/// The same tab, on its conversation `a.jsonl`, in the folder `cwd`.
+fn in_folder<'a>(t: Test<'a>, cwd: &Path, surfaces: &[Value]) -> Test<'a> {
+    let file = t.dir.0.join("a.jsonl");
+    let mut t = again(t.cx, t.dir);
+    let cwd = cwd.to_path_buf();
+    t.view.update(t.cx, |view, _| view.cwd = cwd);
+    t.show(surfaces);
+    t.saved_in(&file);
+    t
+}
+
+/// Its conversation goes on in another folder: that project's library has
+/// it, once the agent goes on with it or the user keeps it there.
+#[gpui::test]
+fn it_goes_to_the_folder_its_conversation_goes_on_in(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    t.answer("| Test | Fails |\n| - | - |\n| login | 3 |\n");
+    t.show(&[plan(1), checklist("map", 1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    t.emit("map", DiagramEvent::Keep);
+    t.click("answer-table-0-0-0-library");
+    let created = t.kept()[0].created;
+    assert_eq!(t.kept().len(), 3);
+    let (home, other) = (t.dir.0.clone(), t.dir.0.join("worktree"));
+    std::fs::create_dir(&other).unwrap();
+    let mut t = in_folder(t, &other, &[plan(1), checklist("map", 1)]);
+    t.answer("| Test | Fails |\n| - | - |\n| login | 3 |\n");
+    let there = |t: &mut Test| {
+        let was = t.kept().len();
+        let mut now = store::list(&home, &other);
+        now.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.id.cmp(&a.id)));
+        let now: Vec<(String, u64)> = now.into_iter().map(|it| (it.id, it.version)).collect();
+        (was, now)
+    };
+    assert_eq!(there(&mut t), (3, vec![]), "only looked at");
+    assert!(t.drawn(KEPT));
+    t.emit("plan", DiagramEvent::Pin(true));
+    let plan_one = ("plan".to_string(), 1);
+    assert_eq!(there(&mut t), (2, vec![plan_one.clone()]));
+    t.show(&[checklist("map", 2)]);
+    let map_two = ("map".to_string(), 2);
+    assert_eq!(there(&mut t), (1, vec![plan_one, map_two]));
+    // A table of an answer, with its button.
+    t.click("answer-table-2-0-0-library");
+    let (was, now) = there(&mut t);
+    assert_eq!((was, now.len()), (0, 3));
+    assert_eq!(store::list(&home, &other)[0].created, created);
+}
+
+/// The project's folder is renamed: what it had is in the new one as soon as
+/// its conversation is read there.
+#[gpui::test]
+fn a_renamed_project_keeps_its_library(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let (old, new) = (t.dir.0.join("old"), t.dir.0.join("new"));
+    std::fs::create_dir(&old).unwrap();
+    let cwd = old.clone();
+    t.view.update(t.cx, |view, _| view.cwd = cwd);
+    t.show(&[plan(1)]);
+    t.emit("plan", DiagramEvent::Keep);
+    t.later();
+    let home = t.dir.0.clone();
+    assert_eq!(store::list(&home, &old).len(), 1);
+    std::fs::rename(&old, &new).unwrap();
+    let mut t = in_folder(t, &new, &[plan(1)]);
+    t.later();
+    let now = store::list(&home, &new);
+    assert_eq!((store::list(&home, &old).len(), now.len()), (0, 1));
+    assert_eq!(now[0].version, 1);
+}
+
+/// A conversation of another machine is of this project, and its record says
+/// whose it is; one from before that said it says it once it is read again.
+#[gpui::test]
+fn a_record_says_its_conversations_machine(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let studio = Machine {
+        key: "SHA256:studio".into(),
+        name: "studio".into(),
+    };
+    let there = Path::new("/home/other/sessions/r.jsonl");
+    let follow = |t: &mut Test| {
+        let (machine, machine_name) = (studio.key.clone(), studio.name.clone());
+        t.view.update(t.cx, |view, _| {
+            view.remote = Some(crate::features::remote::SessionRef {
+                machine,
+                machine_name,
+                session: "7".into(),
+                title: "agent".into(),
+            })
+        });
+        t.show(&[plan(1)]);
+        t.saved_in(there);
+    };
+    follow(&mut t);
+    t.emit("plan", DiagramEvent::Keep);
+    let kept = t.kept().remove(0);
+    assert_eq!(kept.machine.as_ref(), Some(&studio));
+    assert_eq!(kept.session.as_deref(), Some(there));
+    let mut before = kept.clone();
+    before.machine = None;
+    store::save(&t.dir.0, &before).unwrap();
+    let dir = t.dir;
+    let mut t = again(t.cx, dir);
+    follow(&mut t);
+    assert_eq!(t.kept(), [kept]);
 }
 
 /// Another tab of the same app.

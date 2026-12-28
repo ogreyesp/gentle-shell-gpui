@@ -485,6 +485,7 @@ impl DiagramView {
                 if regrouped {
                     self.relayout();
                 }
+                cx.emit(super::DiagramEvent::Edited);
             }
             Some(Drag::Connect { node, outgoing, to }) => {
                 if let Some(ix) = self.layout.node_at(to)

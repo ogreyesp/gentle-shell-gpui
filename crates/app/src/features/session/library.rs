@@ -3,6 +3,8 @@
 //! and what was kept follows the agent. The files are written in the
 //! background, never here; the notices are this tab's.
 
+use std::time::Duration;
+
 use gentle_core::artifacts::{self, Artifact, MAX_BYTES};
 use gentle_core::attachments::human_size;
 use gentle_core::genui::Snapshot;
@@ -11,9 +13,13 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
 use super::SessionView;
-use crate::features::artifacts::store::{self, Done, Outcome, Refusal};
+use crate::features::artifacts::store::{self, Done, Origin, Outcome, Refusal};
 use crate::features::genui::{self, Surface, TODO_BOARD, TODO_SURFACE};
 use crate::shared::language;
+
+/// How long the agent's versions wait for others: they are written once for
+/// a burst of them.
+const GATHER: Duration = Duration::from_millis(300);
 
 impl SessionView {
     /// Say in which file the conversation is, before its surfaces are read.
@@ -31,8 +37,9 @@ impl SessionView {
         };
         self.look_in_library(data.clone(), cx);
         self.bring_pinned(cx);
-        let title = self.named_title();
-        self.genui.kept.write_moved(|| title.unwrap_or_default());
+        if let Some(from) = self.library_origin(cx) {
+            self.genui.kept.write_moved(&from);
+        }
         self.write_library(data, cx);
     }
 
@@ -42,9 +49,28 @@ impl SessionView {
         self.sync_library(cx);
     }
 
+    /// The user changed something in the library: what is of the surfaces here
+    /// is taken.
+    pub(super) fn take_left(&mut self, cx: &mut Context<Self>) {
+        let lost = self.genui.take_left(cx);
+        self.say_lost(lost, cx);
+        self.keep_edits(cx);
+    }
+
+    /// Part of what was done in the library can't be done on `lost` any more.
+    fn say_lost(&mut self, lost: Vec<String>, cx: &mut Context<Self>) {
+        for name in lost {
+            let text = language::text(cx, "genui.saved.dropped").replace("{name}", &name);
+            self.toast(Notification::warning(text), cx);
+        }
+    }
+
     fn look_in_library(&mut self, data: std::path::PathBuf, cx: &mut Context<Self>) {
         let ids: Vec<String> = self.genui.ids().cloned().collect();
-        let Some(look) = self.genui.kept.look(ids.iter()) else {
+        let Some(from) = self.library_origin(cx) else {
+            return;
+        };
+        let Some(look) = self.genui.kept.look(ids.iter(), from) else {
             return;
         };
         cx.spawn(async move |this, cx| {
@@ -65,6 +91,9 @@ impl SessionView {
                     let now = genui::latest(&this.transcript.items, |id| kept.follows(id));
                     now.values().for_each(|seen| this.genui.kept.follow(seen));
                 }
+                let lost = this.genui.take_found(cx);
+                this.say_lost(lost, cx);
+                this.keep_edits(cx);
                 this.library_told(cx);
                 this.sync_library(cx);
             });
@@ -150,13 +179,11 @@ impl SessionView {
         let id = seen.id.clone();
         let say = |key| language::text(cx, key).replacen("{}", &name, 1);
         let waits = self.genui.kept.session().is_none();
-        if self.genui.kept.has(&id) {
+        let there = self.genui.kept.has(&id);
+        if there && waits {
             if !pinned {
-                let there = match waits {
-                    true => say("genui.library.waiting"),
-                    false => say("genui.library.already"),
-                };
-                self.note_of(&id, Notification::info(there), cx);
+                let note = Notification::info(say("genui.library.waiting"));
+                self.note_of(&id, note, cx);
             }
             return;
         }
@@ -173,20 +200,49 @@ impl SessionView {
             self.note_of(&id, note, cx);
         }
         let artifact = self.artifact(seen, cx);
-        self.genui.kept.take(artifact);
-        self.library_told(cx);
+        if there {
+            self.genui.kept.keep_here(artifact, pinned);
+        } else {
+            self.genui.kept.take(artifact);
+            self.library_told(cx);
+        }
         self.write_library(data, cx);
     }
 
-    /// The record of `seen`, new.
-    fn artifact(&self, seen: Snapshot, cx: &App) -> Artifact {
-        // A session of this computer's server says its own folder; one of
-        // another machine is of the project its tab is in.
+    /// The project whose library has what this conversation keeps. A session
+    /// of this computer's server says its own folder; one of another machine
+    /// is of the project its tab is in.
+    fn library_folder(&self, cx: &App) -> std::path::PathBuf {
         let here = |at: &&crate::features::remote::SessionRef| {
             at.machine == gentle_core::remote_machines::THIS_MACHINE
         };
         let served = self.remote.as_ref().filter(here);
         let served = served.and_then(|at| crate::features::remote::session_cwd(at, cx));
+        served.unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// The conversation shown, as its records say it; none until it has a
+    /// file.
+    fn library_origin(&self, cx: &App) -> Option<Origin> {
+        Some(Origin {
+            session: self.genui.kept.session()?.to_path_buf(),
+            machine: self.library_machine(),
+            folder: self.library_folder(cx),
+            title: self.named_title().unwrap_or_default(),
+        })
+    }
+
+    fn library_machine(&self) -> Option<artifacts::Machine> {
+        let at = self.remote.as_ref();
+        let at = at.filter(|at| at.machine != gentle_core::remote_machines::THIS_MACHINE)?;
+        Some(artifacts::Machine {
+            key: at.machine.clone(),
+            name: at.machine_name.clone(),
+        })
+    }
+
+    /// The record of `seen`, new.
+    fn artifact(&self, seen: Snapshot, cx: &App) -> Artifact {
         let now = store::now();
         Artifact {
             schema: artifacts::SCHEMA,
@@ -196,8 +252,9 @@ impl SessionView {
             version: seen.version,
             spec: seen.spec,
             edits: None,
-            folder: served.unwrap_or_else(|| self.cwd.clone()),
+            folder: self.library_folder(cx),
             session: self.genui.kept.session().map(Into::into),
+            machine: self.library_machine(),
             conversation: self.named_title().unwrap_or_default(),
             created: now,
             updated: now,
@@ -206,10 +263,20 @@ impl SessionView {
 
     fn write_library(&mut self, data: std::path::PathBuf, cx: &mut Context<Self>) {
         let writer = self.genui.kept.writer();
-        if writer.is_idle() {
+        let awaited = writer.is_awaited();
+        if writer.is_idle() || (!awaited && self.genui.kept.is_gathering()) {
             return;
         }
+        self.genui.kept.gather(!awaited);
         cx.spawn(async move |this, cx| {
+            if !awaited {
+                cx.background_executor().timer(GATHER).await;
+                // Closed meanwhile, its tab had them written.
+                let there = this.update(cx, |this, _| this.genui.kept.gather(false));
+                if there.is_err() {
+                    return;
+                }
+            }
             let written = cx
                 .background_executor()
                 .spawn(async move { writer.run(&data) })
@@ -231,6 +298,11 @@ impl SessionView {
         }
     }
 
+    /// The tab closes: what waits is written at once, in the background.
+    pub(super) fn close_library(&mut self, cx: &mut App) {
+        store::write_out(self.genui.kept.writer(), cx);
+    }
+
     fn library_written(&mut self, written: Vec<Done>, cx: &mut Context<Self>) {
         if written.is_empty() {
             return;
@@ -248,6 +320,7 @@ impl SessionView {
             let tell = self.genui.kept.written(&done);
             let note = match done.outcome {
                 Outcome::Saved => Notification::success(say("genui.library.saved")),
+                Outcome::There { .. } => Notification::info(say("genui.library.already")),
                 Outcome::NotSaved(Refusal::TooBig { size }) => {
                     refused("genui.library.too_big", size)
                 }

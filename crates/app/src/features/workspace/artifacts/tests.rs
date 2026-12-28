@@ -25,6 +25,9 @@ use crate::features::table_viewer::tests::Fake;
 use crate::shared::language;
 use crate::shared::pane::{PaneFactories, PaneKind};
 
+mod edits;
+mod elsewhere;
+
 const SAVED: &str = "genui-saved";
 const SAID: &str = "genui-saved-said";
 const GO: &str = "genui-saved-open";
@@ -637,6 +640,23 @@ fn a_table_of_an_answer_opens_in_the_viewer(cx: &mut TestAppContext) {
     assert_eq!((t.panes(PaneKind::Table).len(), t.windows()), (1, 2));
 }
 
+/// After a restart it is still that one, in a tab that was shown or not.
+#[gpui_kit::test]
+fn a_table_of_an_answer_has_one_viewer_after_a_restart(cx: &mut TestAppContext) {
+    let mut t = start(cx);
+    let orders = t.keep("orders", TABLE, "Pedidos", "pagos");
+    t.open(&orders, None);
+    for shown in [true, false] {
+        if !shown {
+            t.library();
+        }
+        t.restart();
+        t.ws.update(&mut t.cx, |ws, _| ws.libraries.tables.clear());
+        t.open(&orders, None);
+        assert_eq!(t.panes(PaneKind::Table).len(), 1, "shown {shown}");
+    }
+}
+
 #[gpui_kit::test]
 fn a_diagram_of_an_answer_opens_as_one(cx: &mut TestAppContext) {
     use crate::features::files::DiagramRendererState as Renderer;
@@ -674,8 +694,8 @@ fn the_live_one_takes_its_place_with_the_edits(cx: &mut TestAppContext) {
     t.wait();
     assert_eq!(
         t.edits(&which),
-        (false, true),
-        "where the conversation has them"
+        (true, false),
+        "the record's, until the live one has them"
     );
     let (_, agents) = t.agents();
     t.click(GO);
@@ -690,6 +710,8 @@ fn the_live_one_takes_its_place_with_the_edits(cx: &mut TestAppContext) {
     );
     let live = session.read_with(&t.cx, |view, _| view.surface_panel("plan"));
     assert_eq!(live.read_with(&t.cx, |panel, _| panel.pending()), 1, "once");
+    t.wait();
+    assert_eq!(t.edits(&which), (false, true), "in its own file");
     // Its undo came too.
     t.click(CARD);
     t.undo();
@@ -825,11 +847,12 @@ fn a_diagrams_edits_are_the_records(cx: &mut TestAppContext) {
     assert_eq!(t.edits(&which), (true, false));
     t.restart();
     assert!(t.drawn(SAVED) && t.drawn("genui-send"));
-    // The live one has them, and the record no more.
+    // The live one has them, and so does the record.
     t.click(GO);
     t.loaded();
     assert!(!t.drawn(SAVED) && t.drawn("genui-send"));
-    assert_eq!(t.edits(&which), (false, false));
+    t.wait();
+    assert_eq!(t.edits(&which), (true, false));
 }
 
 /// A form's answers are never written: closing it asks, and its live one

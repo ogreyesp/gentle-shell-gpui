@@ -49,8 +49,9 @@ pub fn adopt(cx: &mut App) {
     .detach();
 }
 
-/// Bring what was pinned, unless it was done: how many. What fails is tried
-/// again the next time the app starts.
+/// Bring what was pinned, unless it was done: how many. What can't be written
+/// waits for its conversation; if the list can't be read, it is tried again
+/// the next time the app starts.
 pub(super) fn bring(data: &Path) -> usize {
     if !matches!(file(data).try_exists(), Ok(false)) {
         return 0;
@@ -82,9 +83,13 @@ pub(super) fn bring(data: &Path) -> usize {
             match add(data, &artifact) {
                 Ok(added) => brought += usize::from(added),
                 Err(Refusal::TooBig { .. }) => {}
+                // Its record is there, and can't be read. Trying it at each
+                // start would bring back what was taken out of the others.
+                Err(Refusal::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {}
                 Err(Refusal::Io(error)) => {
                     eprintln!("gentle-shell-gpui: could not keep a pinned surface: {error}");
-                    return brought;
+                    let name = name.to_string_lossy().into_owned();
+                    waiting.entry(name).or_default().push(artifact.id);
                 }
             }
         }
@@ -144,6 +149,7 @@ fn of_conversation(session: &Path, ids: &[String]) -> Option<Vec<Artifact>> {
         edits: None,
         folder: folder.clone(),
         session: Some(session.to_path_buf()),
+        machine: None,
         conversation: conversation.clone(),
         created: when,
         updated: when,

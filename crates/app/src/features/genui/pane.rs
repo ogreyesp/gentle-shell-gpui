@@ -17,7 +17,7 @@ use gpui_kit::*;
 
 use super::saved::Saved;
 use super::{HtmlView, MERMAID, Surface, TODO_BOARD, TODO_SURFACE};
-use crate::features::workspaces::root_key;
+use crate::features::artifacts::store::desk;
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -66,9 +66,12 @@ pub struct SurfacePane {
     pub(super) id: String,
     /// The project's, once its pane has a place: its library's.
     pub(super) folder: Option<PathBuf>,
-    /// The conversation's file; `None` until it has one, or on another
-    /// machine: it can't be opened again.
+    /// The conversation's file; `None` until it has one: it can't be opened
+    /// again.
     pub(super) file: Option<PathBuf>,
+    /// The key of the machine that has it, when it isn't this one: it isn't
+    /// opened from here.
+    pub(super) machine: Option<String>,
     /// What the surface was called when last seen.
     pub(super) title: String,
     /// It is in a window of its own.
@@ -87,6 +90,7 @@ impl SurfacePane {
         // Quitting exits before anything is released.
         cx.on_app_quit(|this, cx| {
             this.keep(cx);
+            desk::flush(cx);
             async {}
         })
         .detach();
@@ -94,6 +98,7 @@ impl SurfacePane {
             id,
             folder: None,
             file,
+            machine: None,
             title,
             in_window: false,
             shown: Shown::Waiting,
@@ -104,6 +109,11 @@ impl SurfacePane {
     /// The project it is of.
     pub fn set_folder(&mut self, folder: PathBuf) {
         self.folder = Some(folder);
+    }
+
+    /// Its conversation is in the machine with this key.
+    pub fn set_machine(&mut self, machine: Option<String>) {
+        self.machine = machine;
     }
 
     pub fn folder(&self) -> Option<&PathBuf> {
@@ -139,14 +149,22 @@ impl SurfacePane {
 
     /// Whether it is the surface the library keeps as `which`.
     pub fn is_of(&self, which: &Key) -> bool {
-        self.which().is_some_and(|own| {
-            let folder = |of: &Key| root_key(of.folder.clone());
-            (&own.id, &own.file) == (&which.id, &which.file) && folder(&own) == folder(which)
-        })
+        // Its conversation can go on in another folder.
+        let own = self.which();
+        own.is_some_and(|own| (own.id, own.file) == (which.id.clone(), which.file.clone()))
     }
 
+    /// The conversation's file, to find it again: another machine's isn't,
+    /// but for one the library has.
     pub fn file(&self) -> Option<&PathBuf> {
-        self.file.as_ref()
+        let there = self.machine.is_none() || self.is_saved();
+        self.file.as_ref().filter(|_| there)
+    }
+
+    /// The conversation's file and the machine that has it, when it isn't
+    /// this one.
+    pub fn elsewhere(&self) -> Option<(&Path, &str)> {
+        self.file.as_deref().zip(self.machine.as_deref())
     }
 
     /// Whether it has no surface of its conversation yet.
@@ -162,7 +180,7 @@ impl SurfacePane {
     /// The pane is being closed: the surface goes back to its conversation.
     pub fn leave(&mut self, cx: &mut App) {
         if self.is_saved() {
-            self.keep(cx);
+            self.leave_saved(cx);
         } else if let Shown::Live(_, left) = self.set(Shown::Waiting, cx) {
             left(cx);
         }
@@ -243,7 +261,7 @@ impl SurfacePane {
         if self.take_from(live.as_ref(), cx) {
             return;
         }
-        if self.file.is_none() {
+        if self.file.is_none() || self.machine.is_some() {
             return self.gone(cx);
         }
         self.change(Shown::Waiting, cx);
@@ -251,7 +269,6 @@ impl SurfacePane {
 
     /// The conversation is loaded, and the surface isn't in it.
     pub(super) fn missing(&mut self, cx: &mut Context<Self>) {
-        self.set_loaded(true);
         if matches!(self.shown, Shown::Waiting) {
             self.change(Shown::Missing, cx);
         }
@@ -259,7 +276,6 @@ impl SurfacePane {
 
     /// No tab has the conversation any more.
     pub fn unloaded(&mut self, cx: &mut Context<Self>) {
-        self.set_loaded(false);
         if matches!(self.shown, Shown::Missing) {
             self.change(Shown::Waiting, cx);
         }

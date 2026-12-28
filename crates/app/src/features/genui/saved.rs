@@ -5,11 +5,10 @@
 //! says from when it is and offers the conversation.
 //!
 //! Once a tab has the conversation, its live view takes this one's place
-//! ([`SurfacePane::hand_over`]) with what the user changed here. Those edits
-//! are kept where the conversation keeps its own (`unsent.rs`) while it can
-//! have them, and in the library's record when it is gone, when it is open
-//! without the surface, or for a diagram, which the conversation doesn't
-//! keep.
+//! ([`SurfacePane::hand_over`]). What the user changes here is left for the
+//! library's record, always (`artifacts/store/desk.rs`), and the live one
+//! takes it from there (`lent.rs`). The conversation's own edits are read to
+//! start from them, and never written: only looking at one changes nothing.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,9 +16,11 @@ use std::time::Duration;
 use gentle_core::artifacts::{self as records, Artifact, Key};
 use gentle_core::genui::changes;
 use gentle_core::genui::diagram::Diagram;
+use gentle_core::genui::form::Field;
 use gentle_core::genui::{EVENT_MESSAGE, Snapshot};
 use gentle_core::transcript::Item;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,8 +29,9 @@ use serde_json::{Value, json};
 use super::form::TextField;
 use super::pane::Shown;
 use super::panel::{Body, PanelView};
-use super::{DiagramEvent, DiagramView, Surface, SurfacePane, SurfacePaneEvent, store};
-use crate::features::artifacts::{self, store as library};
+use super::{DiagramEvent, Surface, SurfacePane, SurfacePaneEvent, store};
+use crate::features::artifacts::store::desk::{self, Mark};
+use crate::features::artifacts::{self, Conversation, store as library};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -42,45 +44,16 @@ const NARROW: f32 = 420.;
 pub(super) struct Saved {
     artifact: Artifact,
     pub surface: Surface,
-    /// The conversation's file, while it can be opened.
-    conversation: Option<PathBuf>,
-    /// A tab has the conversation, without the surface: what it writes of its
-    /// edits doesn't know of these.
-    loaded: bool,
-    /// The edits it was made with, and those last written.
-    first: Option<Value>,
+    conversation: Conversation,
+    /// What there was before the user changed it here: the conversation's own
+    /// edits are in it. `None` for one whose edits are never written.
+    from: Option<Value>,
+    /// What it had when it was last left for the record.
     kept: Option<Value>,
-    /// The record has some.
-    in_record: bool,
-    /// They aren't where they should be, whatever they are.
-    unwritten: bool,
-    /// A write is on its way.
+    mark: Mark,
+    /// A look at whether it has to be left is on its way.
     scheduled: bool,
     _heard: [Subscription; 2],
-}
-
-/// Whether two of [`edits`] are the same, whatever the version.
-fn same(a: &Option<Value>, b: &Option<Value>) -> bool {
-    let part = |of: &Option<Value>, name: &str| of.as_ref().map(|entry| entry[name].clone());
-    ["base", "working"]
-        .iter()
-        .all(|name| part(a, name) == part(b, name))
-}
-
-/// What the user changed in `surface` and didn't send, as `unsent.rs` keeps
-/// it; a diagram's too. A form's answers are never written ([`answered`]).
-fn edits(surface: &Surface, cx: &App) -> Option<Value> {
-    match surface {
-        Surface::Panel(view) => view.read(cx).kept(),
-        Surface::Diagram(view) => {
-            let view = view.read(cx);
-            (view.pending > 0).then(|| {
-                json!({"kind": "diagram", "version": view.version,
-                    "base": view.base.to_value(), "working": view.working.to_value()})
-            })
-        }
-        Surface::Html(_) => None,
-    }
 }
 
 fn typed_text(field: &TextField, cx: &App) -> String {
@@ -90,13 +63,13 @@ fn typed_text(field: &TextField, cx: &App) -> String {
     }
 }
 
-/// Whether a form has answers nobody was sent.
-fn answered(surface: &Surface, cx: &App) -> bool {
+/// The fields of a form with an answer nobody was sent.
+fn answers(surface: &Surface, cx: &App) -> Vec<Field> {
     let Surface::Panel(view) = surface else {
-        return false;
+        return Vec::new();
     };
     let Some(Body::Form(state)) = &view.read(cx).body else {
-        return false;
+        return Vec::new();
     };
     let form = state.edits.working();
     let text = |value: &Value| match value {
@@ -104,26 +77,84 @@ fn answered(surface: &Surface, cx: &App) -> bool {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     };
-    state.edits.pending() > 0
-        || form.fields.iter().any(|field| {
-            let id = &field.id;
-            let given = form.value(id);
-            let (chosen, own) = field.split_custom(&given);
-            let typed = state.texts.get(id);
-            let slid = state.sliders.get(id);
-            typed.is_some_and(|typed| typed_text(typed, cx) != text(&given))
-                || slid.is_some_and(|slid| {
-                    let now = slid.read(cx).value().start();
-                    given.as_f64().is_some_and(|given| given as f32 != now)
-                })
-                || (state.choices.get(id)).is_some_and(|choice| *choice != chosen)
-                || (state.customs.get(id)).is_some_and(|input| *input.read(cx).value() != own)
-        })
+    let answered = |field: &&Field| {
+        let id = &field.id;
+        let given = form.value(id);
+        let (chosen, own) = field.split_custom(&given);
+        let typed = state.texts.get(id);
+        let slid = state.sliders.get(id);
+        typed.is_some_and(|typed| typed_text(typed, cx) != text(&given))
+            || slid.is_some_and(|slid| {
+                let now = slid.read(cx).value().start();
+                given.as_f64().is_some_and(|given| given as f32 != now)
+            })
+            || (state.choices.get(id)).is_some_and(|choice| *choice != chosen)
+            || (state.customs.get(id)).is_some_and(|input| *input.read(cx).value() != own)
+    };
+    form.fields.iter().filter(answered).cloned().collect()
 }
 
-/// Put `entry` of [`edits`] in `surface`: in place of the ones it has or,
-/// with `under`, under them.
-fn put(surface: &Surface, entry: &Value, under: bool, cx: &mut App) {
+/// Take the answers typed in the form `from` to `to`, field by field: how
+/// many have no place there any more, or another answer.
+fn move_answers(from: &Surface, to: &Surface, cx: &mut App) -> usize {
+    let ours = answers(from, cx);
+    if ours.is_empty() {
+        return 0;
+    }
+    let theirs = answers(to, cx);
+    if theirs.is_empty() && move_body(from, to, cx) {
+        return 0;
+    }
+    let (Surface::Panel(from), Surface::Panel(to)) = (from, to) else {
+        return ours.len();
+    };
+    let Some(Body::Form(mut old)) = from.update(cx, |view, _| view.body.take()) else {
+        return ours.len();
+    };
+    to.update(cx, |view, cx| {
+        let Some(Body::Form(new)) = &mut view.body else {
+            return ours.len();
+        };
+        let form = new.edits.working();
+        let fits = |field: &&Field| {
+            let now = form.field(&field.id);
+            !form.submitted
+                && now.is_some_and(|now| now.kind == field.kind && now.custom == field.custom)
+                && theirs.iter().all(|other| other.id != field.id)
+        };
+        let moved: Vec<&String> = ours.iter().filter(fits).map(|field| &field.id).collect();
+        for id in &moved {
+            let id = id.as_str();
+            new.texts.extend(old.texts.remove_entry(id));
+            new.customs.extend(old.customs.remove_entry(id));
+            new.choices.extend(old.choices.remove_entry(id));
+            if let Some((id, slider)) = old.sliders.remove_entry(id) {
+                cx.observe(&slider, |_, _, cx| cx.notify()).detach();
+                new.sliders.insert(id, slider);
+            }
+        }
+        // Its fields are made again where it is drawn next, with their text.
+        view.moved = true;
+        cx.notify();
+        ours.len() - moved.len()
+    })
+}
+
+/// The note being written to the agent in the panel `from` goes to `to`,
+/// unless it has one.
+fn move_note(from: &Surface, to: &Surface, cx: &mut App) {
+    if let (Surface::Panel(from), Surface::Panel(to)) = (from, to) {
+        let note = from.update(cx, |view, _| view.note.take());
+        to.update(cx, |view, cx| {
+            view.note = view.note.take().or(note);
+            view.moved = true;
+            cx.notify();
+        });
+    }
+}
+
+/// Draw `entry`, kept as `unsent.rs` or the record keeps it, in `surface`.
+fn put(surface: &Surface, entry: &Value, cx: &mut App) {
     match surface {
         Surface::Panel(view) => view.update(cx, |view, cx| {
             // What the agent did since, for what it took already.
@@ -133,33 +164,21 @@ fn put(surface: &Surface, entry: &Value, under: bool, cx: &mut App) {
                 text: String::new(),
                 details: json!({"id": view.id, "version": view.version, "spec": base}),
             };
-            view.restore(entry, &[now], under, cx);
+            view.restore(entry, &[now], false, cx);
         }),
         Surface::Diagram(view) => view.update(cx, |view, cx| {
             let [base, working] = ["base", "working"].map(|part| Diagram::parse(&entry[part]));
             let (Ok(base), Ok(working)) = (base, working) else {
                 return;
             };
-            let own = changes::diff(&view.base, &view.working);
             let mut next = view.base.clone();
-            let own = own.iter().filter(|_| under);
-            for change in changes::diff(&base, &working).iter().chain(own) {
+            for change in &changes::diff(&base, &working) {
                 // One this version makes impossible is dropped.
                 let _ = changes::apply(&mut next, change);
             }
-            put_diagram(view, next, cx);
+            view.put(next, cx);
         }),
         Surface::Html(_) => {}
-    }
-}
-
-fn put_diagram(view: &mut DiagramView, next: Diagram, cx: &mut Context<DiagramView>) {
-    if view.working != next {
-        let before = std::mem::replace(&mut view.working, next);
-        view.remember(before);
-        view.edited();
-        view.relayout();
-        cx.notify();
     }
 }
 
@@ -223,11 +242,20 @@ impl Surface {
         }
     }
 
-    fn discard(&self, cx: &mut App) {
+    /// Whether the user has changes in it that are never written: those of one
+    /// with live data, or a note to the agent.
+    fn has_unkept(&self, cx: &App) -> bool {
+        let written = |note: &Option<Entity<InputState>>| {
+            let note = note.as_ref();
+            note.is_some_and(|note| !note.read(cx).value().trim().is_empty())
+        };
         match self {
-            Self::Panel(view) => view.update(cx, |view, cx| view.discard(cx)),
-            Self::Diagram(view) => view.update(cx, |view, cx| view.discard(cx)),
-            Self::Html(_) => {}
+            Self::Panel(view) => {
+                let view = view.read(cx);
+                written(&view.note) || (view.pending() > 0 && self.doing(cx).is_none())
+            }
+            Self::Diagram(view) => written(&view.read(cx).note),
+            Self::Html(_) => false,
         }
     }
 }
@@ -255,10 +283,23 @@ impl SurfacePane {
         matches!(self.shown, Shown::Saved(_))
     }
 
-    /// Whether closing it would lose what the user did: a form's answers,
-    /// which are never written.
+    /// The name of its record.
+    fn record(&self) -> Option<String> {
+        let which = self.which()?;
+        Some(library::record_name(&which.file, &which.id))
+    }
+
+    /// Whether closing it would lose what the user did: a form's answers and
+    /// what else is never written, and what couldn't be.
     pub fn unsaved(&self, cx: &App) -> bool {
-        matches!(&self.shown, Shown::Saved(saved) if answered(&saved.surface, cx))
+        let Shown::Saved(saved) = &self.shown else {
+            return false;
+        };
+        !answers(&saved.surface, cx).is_empty()
+            || saved.surface.has_unkept(cx)
+            || self
+                .record()
+                .is_some_and(|name| desk::has_failed(&name, cx))
     }
 
     /// Draw what the library keeps of the surface: whether it has it.
@@ -281,25 +322,47 @@ impl SurfacePane {
 
     fn draw(&mut self, artifact: Artifact, live: Option<&Surface>, cx: &mut Context<Self>) {
         let surface = Surface::of(&artifact, cx);
-        let conversation = artifacts::conversation(self.file.as_deref(), &artifact.folder);
-        let in_session = || {
+        let conversation = artifacts::conversation(&artifact);
+        self.machine = artifact.machine.as_ref().map(|it| it.key.clone());
+        let name = self.record().unwrap_or_default();
+        let made = desk::current(&name, artifact.edits.clone(), cx);
+        let shown = |cx: &App| surface.doing(cx).map(|doing| doing.working);
+        let base = shown(cx);
+        let mut from = base.clone();
+        let mut mark = Mark::new();
+        let own = || {
             let (dir, file) = (store::dir(cx)?, self.file.as_ref()?);
             store::edits(&dir, file).remove(&self.id)
         };
-        let done = live.and_then(|live| edits(live, cx));
-        let in_record = artifact.edits.is_some();
-        // The live one's go first; then those of the record, made when the
-        // conversation couldn't have them.
-        let (first, unwritten) = match (done, artifact.edits.clone()) {
-            (Some(done), _) => (Some(done), true),
-            (None, Some(kept)) => (Some(kept), conversation.is_some()),
-            (None, None) => (in_session(), conversation.is_none()),
-        };
-        if let Some(entry) = &first {
-            put(&surface, entry, false, cx);
+        let last = made.clone().or_else(own);
+        if let Some(made) = &made {
+            mark = Mark::of(made).unwrap_or(mark);
+            if !made["from"].is_null() {
+                let mut before = made.clone();
+                before["working"] = before["from"].take();
+                put(&surface, &before, cx);
+                from = shown(cx);
+            }
         }
-        if let Some(live) = live.filter(|live| answered(live, cx)) {
-            move_body(live, &surface, cx);
+        if let Some(last) = &last {
+            put(&surface, last, cx);
+        }
+        if made.is_none() {
+            from = shown(cx);
+        }
+        let mut kept = shown(cx);
+        // What the live one couldn't leave anywhere is the record's now.
+        let done = live.and_then(|live| live.doing(cx));
+        let done = done.filter(|done| done.base != done.working);
+        if let Some(done) = done
+            && last.is_none_or(|last| last["working"] != done.working)
+        {
+            put(&surface, &done.entry(&done.base, &mark), cx);
+            (from, kept) = (base, None);
+        }
+        let mut lost = 0;
+        if let Some(live) = live {
+            lost = move_answers(live, &surface, cx);
         }
         surface.set_apart(true, !self.in_window, cx);
         surface.set_kept(true, cx);
@@ -311,65 +374,73 @@ impl SurfacePane {
         if self.title.is_empty() {
             self.title = artifacts::title(&artifact, cx);
         }
-        let unwritten = unwritten && first.is_some();
         let saved = Saved {
             artifact,
             surface,
             conversation,
-            loaded: false,
-            kept: first.clone(),
-            first,
-            in_record,
-            unwritten,
+            from,
+            kept,
+            mark,
             scheduled: false,
             _heard: heard,
         };
         self.change(Shown::Saved(Box::new(saved)), cx);
-        if unwritten {
-            self.keep_soon(cx);
+        self.say_lost(lost, cx);
+        self.keep_soon(cx);
+    }
+
+    /// Part of what was being done has no place in the one drawn now.
+    fn say_lost(&self, lost: usize, cx: &mut Context<Self>) {
+        if lost > 0 {
+            let text = language::text(cx, "genui.saved.dropped");
+            let text = text.replace("{name}", &self.title(cx));
+            cx.emit(SurfacePaneEvent::Say(Err(text)));
         }
     }
 
-    /// `live` is drawn instead from now on, with what was done here.
+    /// `live` is drawn instead from now on. What was changed here is left for
+    /// it; what is never written goes to it from here, and so does its undo.
     pub(super) fn hand_over(&mut self, live: &Surface, cx: &mut Context<Self>) {
-        self.title = self.own_title(cx);
-        let shown = std::mem::replace(&mut self.shown, Shown::Waiting);
-        let Shown::Saved(saved) = shown else {
-            self.shown = shown;
+        let Shown::Saved(saved) = &self.shown else {
+            self.title = self.own_title(cx);
             return;
         };
-        saved.surface.settle(cx);
-        let (ours, theirs) = (edits(&saved.surface, cx), edits(live, cx));
-        // Some made in the conversation since: ours go under them.
-        let own = theirs.is_some() && !same(&theirs, &saved.first) && !same(&theirs, &saved.kept);
-        let changed = if same(&ours, &theirs) && !answered(&saved.surface, cx) {
-            false
-        } else if !own && move_body(&saved.surface, live, cx) {
-            true
-        } else {
-            match &ours {
-                Some(entry) => put(live, entry, own, cx),
-                None if own => {}
-                None => live.discard(cx),
-            }
-            true
+        let (from, before) = (saved.from.clone(), saved.kept.clone());
+        saved.surface.clone().settle(cx);
+        self.title = self.own_title(cx);
+        self.keep(cx);
+        let Shown::Saved(saved) = std::mem::replace(&mut self.shown, Shown::Waiting) else {
+            return;
         };
-        if changed && matches!(live, Surface::Panel(_)) {
+        let lost = move_answers(&saved.surface, live, cx);
+        let theirs = live.doing(cx).map(|doing| doing.working);
+        // As it was here before the last changes, nothing else was done to it.
+        let same = theirs.is_some() && (theirs == from || theirs == before);
+        if same && saved.kept != from && move_body(&saved.surface, live, cx) {
             live.emit(DiagramEvent::Edited, cx);
+        } else {
+            move_note(&saved.surface, live, cx);
         }
-        if saved.in_record
-            && let (Some(data), Some(which)) = (library::data_dir(cx), self.which())
-            && let Err(error) = library::keep_edits(&data, &which, None)
-        {
-            eprintln!("gentle-shell-gpui: could not move edits out of the library: {error}");
-        }
+        self.say_lost(lost, cx);
     }
 
-    /// A tab has the conversation loaded without the surface, or none has it
-    /// any more.
-    pub(super) fn set_loaded(&mut self, loaded: bool) {
-        if let Shown::Saved(saved) = &mut self.shown {
-            saved.loaded = loaded;
+    /// The agent closed the surface, and the library keeps it: what the
+    /// conversation had of the user's goes with it, so it is the record's.
+    pub(super) fn ended(&mut self, cx: &mut Context<Self>) {
+        self.own_all(cx);
+        self.keep(cx);
+        self.missing(cx);
+    }
+
+    /// The conversation doesn't have its own edits any more: all there is here
+    /// is for the record.
+    fn own_all(&mut self, cx: &App) {
+        let Shown::Saved(saved) = &mut self.shown else {
+            return;
+        };
+        let base = saved.surface.doing(cx).map(|doing| doing.base);
+        if saved.from != base {
+            (saved.from, saved.kept) = (base, None);
         }
     }
 
@@ -387,53 +458,44 @@ impl SurfacePane {
         .detach();
     }
 
-    /// Write the edits that aren't yet. A live diagram's go in the record
-    /// (its conversation doesn't keep them).
-    pub(super) fn keep(&mut self, cx: &App) {
-        let (Some(which), Some(data)) = (self.which(), library::data_dir(cx)) else {
+    /// Leave what was changed here since the last time for the record.
+    pub(super) fn keep(&mut self, cx: &mut App) {
+        let gone = |file: &PathBuf| self.machine.is_none() && artifacts::is_deleted(file);
+        if self.file.as_ref().is_some_and(gone) {
+            self.own_all(cx);
+        }
+        let (Some(name), title) = (self.record(), self.title(cx)) else {
             return;
         };
-        let saved = match &mut self.shown {
-            Shown::Saved(saved) => saved,
-            Shown::Live(live @ Surface::Diagram(_), _) => {
-                // None of it was kept, unless the library has it.
-                let _ = library::keep_edits(&data, &which, edits(live, cx));
-                return;
-            }
-            _ => return,
+        let Shown::Saved(saved) = &mut self.shown else {
+            return;
         };
         saved.scheduled = false;
-        let now = edits(&saved.surface, cx);
-        if !saved.unwritten && same(&now, &saved.kept) {
+        let Some(now) = saved.surface.doing(cx) else {
+            return;
+        };
+        if saved.kept.as_ref() == Some(&now.working) {
             return;
         }
-        saved.conversation = artifacts::conversation(self.file.as_deref(), &which.folder);
-        let panel = matches!(saved.surface, Surface::Panel(_));
-        let session = saved.conversation.as_ref();
-        let session = session.filter(|_| panel && !saved.loaded);
-        let written = match (session, store::dir(cx)) {
-            (Some(file), Some(dir)) => {
-                let mut all = store::edits(&dir, file);
-                match &now {
-                    Some(entry) => all.insert(self.id.clone(), entry.clone()),
-                    None => all.remove(&self.id),
-                };
-                let written = store::set_edits(&dir, file, &all);
-                if written.is_ok() && saved.in_record {
-                    saved.in_record = library::keep_edits(&data, &which, None).is_err();
-                }
-                written
-            }
-            _ => {
-                let written = library::keep_edits(&data, &which, now.clone());
-                saved.in_record |= written.is_ok() && now.is_some();
-                written
-            }
-        };
-        saved.unwritten = written.is_err();
-        match written {
-            Ok(()) => saved.kept = now,
-            Err(error) => eprintln!("gentle-shell-gpui: could not save unsent edits: {error}"),
+        saved.conversation = artifacts::conversation(&saved.artifact);
+        saved.mark = saved.mark.next();
+        let from = saved.from.as_ref().unwrap_or(&now.base);
+        let edits = (now.working != *from).then(|| now.entry(from, &saved.mark));
+        saved.kept = Some(now.working);
+        desk::leave(&name, &title, edits, &saved.mark, cx);
+    }
+
+    /// The pane is being closed.
+    pub(super) fn leave_saved(&mut self, cx: &mut App) {
+        if let Shown::Saved(saved) = &self.shown {
+            saved.surface.clone().settle(cx);
+        }
+        let name = self.record().unwrap_or_default();
+        // The user knows, and closes it.
+        let known = desk::has_failed(&name, cx);
+        self.keep(cx);
+        if known {
+            desk::try_last(&name, cx);
         }
     }
 
@@ -448,14 +510,14 @@ impl SurfacePane {
             return;
         };
         let page = matches!(saved.surface, Surface::Html(_));
-        let there = saved.conversation.is_some();
-        let refused = |cx: &App| {
-            let text = if there {
-                "genui.saved.open_to_send"
-            } else {
-                "genui.saved.nobody"
-            };
-            language::text(cx, text)
+        let there = saved.conversation == Conversation::Here;
+        let refused = |cx: &App| match &saved.conversation {
+            Conversation::Here => language::text(cx, "genui.saved.open_to_send"),
+            Conversation::Gone => language::text(cx, "genui.saved.nobody"),
+            Conversation::Unseen => language::text(cx, "genui.saved.unseen_to_send"),
+            Conversation::Elsewhere(machine) => {
+                language::text(cx, "genui.saved.send_there").replace("{machine}", machine)
+            }
         };
         let asks = match event {
             DiagramEvent::Send(command) => {
@@ -491,8 +553,16 @@ impl SurfacePane {
         let from = language::text(cx, "genui.saved.from").replace("{day}", &day);
         let live = !saved.artifact.spec["live"].is_null();
         let live = live.then(|| language::text(cx, "genui.saved.not_live"));
-        let there = saved.conversation.is_some();
-        let gone = (!there).then(|| language::text(cx, "genui.saved.gone"));
+        let there = saved.conversation == Conversation::Here;
+        let gone = match &saved.conversation {
+            Conversation::Here => None,
+            Conversation::Gone => Some(language::text(cx, "genui.saved.gone")),
+            Conversation::Unseen => Some(language::text(cx, "genui.saved.unseen")),
+            Conversation::Elsewhere(machine) => {
+                let there = language::text(cx, "genui.saved.elsewhere");
+                Some(there.replace("{machine}", machine))
+            }
+        };
         let whose = Some(saved.artifact.conversation.trim()).filter(|whose| !whose.is_empty());
         let whose = whose.map(str::to_string);
         let said: Vec<String> = [Some(from), live, gone, whose]

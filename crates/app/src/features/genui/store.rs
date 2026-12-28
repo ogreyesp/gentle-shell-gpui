@@ -175,6 +175,17 @@ pub fn edits(dir: &Path, session: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Have what [`set_edits`] wrote on the disk itself: what a record of the
+/// library had is crossed out there next.
+pub fn sync_edits(dir: &Path) -> io::Result<()> {
+    match std::fs::File::options().append(true).open(edits_file(dir)) {
+        Ok(file) => file.sync_all(),
+        // There was nothing to keep.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Keep `edits` as `session`'s, as [`set_pins`] keeps its pins.
 pub fn set_edits(dir: &Path, session: &Path, edits: &Map<String, Value>) -> io::Result<()> {
     let edits = (!edits.is_empty()).then(|| json!(edits));

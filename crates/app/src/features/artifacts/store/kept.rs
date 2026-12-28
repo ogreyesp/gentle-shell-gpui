@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gentle_core::artifacts::Artifact;
 use gentle_core::genui::Snapshot;
+use gpui_kit::{App, Global};
+use serde_json::Value;
 
-use super::{Followed, Origin, Refusal, pins};
+use super::{Followed, Origin, Put, Refusal, pins};
 
 /// Which of a conversation's are in the library. It is shared with what
 /// draws the answers, which has no conversation at hand.
@@ -30,7 +32,7 @@ impl Shelf {
     }
 }
 
-fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -38,6 +40,9 @@ fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Job {
     /// The user keeps it.
     Save(Artifact),
+    /// The same with one that is known to be there, in this folder or in
+    /// another: `pinned`, or with its button.
+    Again { artifact: Artifact, pinned: bool },
     /// It was pinned before there was a library.
     Bring(Artifact),
     /// The agent went on with it.
@@ -52,14 +57,18 @@ enum Job {
 impl Job {
     fn id(&self) -> &str {
         match self {
-            Self::Save(artifact) | Self::Bring(artifact) => &artifact.id,
+            Self::Save(artifact) | Self::Bring(artifact) | Self::Again { artifact, .. } => {
+                &artifact.id
+            }
             Self::Follow { seen, .. } => &seen.id,
         }
     }
 
     fn title(&self) -> String {
         match self {
-            Self::Save(artifact) | Self::Bring(artifact) => artifact.title.clone(),
+            Self::Save(artifact) | Self::Bring(artifact) | Self::Again { artifact, .. } => {
+                artifact.title.clone()
+            }
             Self::Follow { seen, .. } => seen.title.clone(),
         }
     }
@@ -68,6 +77,11 @@ impl Job {
         match self {
             Self::Save(artifact) => match super::save(data, &artifact) {
                 Ok(()) => Outcome::Saved,
+                Err(refusal) => Outcome::NotSaved(refusal),
+            },
+            Self::Again { artifact, pinned } => match super::save_here(data, &artifact) {
+                Ok(Put::Written) => Outcome::Saved,
+                Ok(Put::There) => Outcome::There { pinned },
                 Err(refusal) => Outcome::NotSaved(refusal),
             },
             Self::Bring(artifact) => {
@@ -99,6 +113,7 @@ impl Job {
 /// How writing one went.
 pub enum Outcome {
     Saved,
+    There { pinned: bool },
     NotSaved(Refusal),
     Brought,
     NotBrought(Refusal),
@@ -136,6 +151,13 @@ struct Queue {
 impl Writer {
     pub fn is_idle(&self) -> bool {
         hold(&self.0.jobs).is_empty()
+    }
+
+    /// Whether the user waits for one: the agent's versions are gathered.
+    pub fn is_awaited(&self) -> bool {
+        let jobs = hold(&self.0.jobs);
+        jobs.iter()
+            .any(|(_, job)| !matches!(job, Job::Follow { .. }))
     }
 
     fn push(&self, turn: u64, job: Job) {
@@ -179,7 +201,7 @@ impl Writer {
 /// Looks for a conversation's records, off the UI thread.
 pub struct Look {
     turn: u64,
-    session: PathBuf,
+    from: Origin,
     file: String,
     ids: Vec<String>,
 }
@@ -189,6 +211,8 @@ pub struct Seen {
     turn: u64,
     names: HashSet<String>,
     records: Vec<Snapshot>,
+    /// The user's changes each one has.
+    edits: Vec<(String, Option<Value>)>,
     /// Those whose record can't be read.
     shut: HashSet<String>,
     waiting: Vec<String>,
@@ -198,16 +222,22 @@ impl Look {
     pub fn run(self, data: &Path) -> Seen {
         let names = super::names(data);
         let (mut records, mut shut) = (Vec::new(), HashSet::new());
+        let mut edits = Vec::new();
         for id in self.ids {
             let name = super::record_name(&self.file, &id);
             if !names.contains(&name) {
                 continue;
             }
-            if let Err(error) = super::moved_to(data, &name, &self.session) {
-                eprintln!("gentle-shell-gpui: could not note a conversation's file: {error}");
-            }
-            match super::locate(data, &name) {
-                Some((_, artifact)) => records.push(noted(&artifact)),
+            let moved = super::moved_to(data, &name, &self.from);
+            let there = moved.unwrap_or_else(|_| {
+                let there = super::copies(data, &name).unwrap_or_default();
+                there.into_iter().next().map(|(_, artifact)| artifact)
+            });
+            match there {
+                Some(artifact) => {
+                    records.push(noted(&artifact));
+                    edits.push((id, artifact.edits));
+                }
                 None => {
                     shut.insert(id);
                 }
@@ -217,6 +247,7 @@ impl Look {
             turn: self.turn,
             names,
             records,
+            edits,
             shut,
             waiting: pins::waiting(data, &self.file),
         }
@@ -262,9 +293,58 @@ pub struct Kept {
     /// What there is on disk isn't known, or isn't any more.
     unread: bool,
     reading: bool,
+    /// Those that are known whose changes, made in the library, are to be
+    /// read again, and what the last look found of them.
+    asked: HashSet<String>,
+    found: Vec<(String, Option<Value>)>,
+    /// What the user had changed in those the agent closed, for the record of
+    /// the ones that have it.
+    orphans: HashMap<String, Value>,
     /// Those that outgrew their record, which was told.
     outgrown: HashSet<String>,
     writer: Writer,
+    /// The agent's versions wait for others before they are written.
+    gathering: bool,
+}
+
+/// What tabs that are gone still have to write.
+#[derive(Default)]
+struct Leaving(Vec<Writer>);
+
+impl Global for Leaving {}
+
+/// Have all `writer` has written now, without its tab, in the background; the
+/// app doesn't quit before it is.
+pub fn write_out(writer: Writer, cx: &mut App) {
+    let Some(data) = super::data_dir(cx).filter(|_| !writer.is_idle()) else {
+        return;
+    };
+    if !cx.has_global::<Leaving>() {
+        cx.set_global(Leaving::default());
+        cx.on_app_quit(|cx| {
+            if let Some(data) = super::data_dir(cx) {
+                for writer in &cx.global::<Leaving>().0 {
+                    writer.run(&data);
+                }
+            }
+            async {}
+        })
+        .detach();
+    }
+    cx.global_mut::<Leaving>().0.push(writer.clone());
+    cx.spawn(async move |cx| {
+        let queue = writer.0.clone();
+        let work = async move { writer.run(&data) };
+        let written = cx.background_executor().spawn(work).await;
+        cx.update(|cx| {
+            let leaving = &mut cx.global_mut::<Leaving>().0;
+            leaving.retain(|it| !Arc::ptr_eq(&it.0, &queue));
+            if written.iter().any(Done::changed) {
+                super::changed(cx);
+            }
+        });
+    })
+    .detach();
 }
 
 impl Kept {
@@ -274,6 +354,14 @@ impl Kept {
 
     pub fn writer(&self) -> Writer {
         self.writer.clone()
+    }
+
+    pub fn is_gathering(&self) -> bool {
+        self.gathering
+    }
+
+    pub fn gather(&mut self, on: bool) {
+        self.gathering = on;
     }
 
     /// Whether `id`, a surface's or one made of what it holds, is in the
@@ -312,6 +400,9 @@ impl Kept {
         self.unsaved.clear();
         self.waiting.clear();
         self.outgrown.clear();
+        self.asked.clear();
+        self.found.clear();
+        self.orphans.clear();
         (self.unread, self.reading) = (false, false);
     }
 
@@ -370,6 +461,48 @@ impl Kept {
         self.unread |= !known && hold(&self.shelf).has(id);
     }
 
+    /// `id` is here again: it could be changed in the library meanwhile.
+    pub fn ask(&mut self, id: &str) {
+        if self.noted.contains_key(id) {
+            self.asked.insert(id.to_string());
+        }
+    }
+
+    /// The changes made in the library to those of here are read again.
+    pub fn ask_all(&mut self) {
+        self.asked.extend(self.noted.keys().cloned());
+    }
+
+    /// The agent closed `id`, in which the user had changed `edits`.
+    pub fn orphan(&mut self, id: &str, edits: Value) {
+        self.orphans.insert(id.to_string(), edits);
+        self.asked.insert(id.to_string());
+    }
+
+    pub fn take_orphan(&mut self, id: &str) -> Option<Value> {
+        self.orphans.remove(id)
+    }
+
+    /// What the last look found of the changes made in the library.
+    pub fn take_found(&mut self) -> Vec<(String, Option<Value>)> {
+        std::mem::take(&mut self.found)
+    }
+
+    /// Whether what the records have isn't known yet.
+    pub fn is_looking(&self) -> bool {
+        self.unread || self.reading || !self.asked.is_empty()
+    }
+
+    /// The name of the record of `id`, once the conversation has a file.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        let shelf = hold(&self.shelf);
+        Some(super::record_name(shelf.file.as_ref()?, id))
+    }
+
+    pub fn title_of(&self, id: &str) -> Option<String> {
+        self.noted.get(id).map(|noted| noted.title.clone())
+    }
+
     /// The library changed: what this has of it is looked at again.
     pub fn look_again(&mut self) {
         self.shut.clear();
@@ -380,26 +513,33 @@ impl Kept {
     pub fn is_due(&self) -> bool {
         self.session.is_some()
             && (!self.moved.is_empty()
-                || (self.unread && !self.reading)
+                || (!self.reading && (self.unread || !self.asked.is_empty()))
                 || !self.waiting.is_empty()
                 || !self.writer.is_idle())
     }
 
-    /// The look at the disk that is due, for a conversation with the surfaces
-    /// `ids`.
-    pub fn look<'a>(&mut self, ids: impl Iterator<Item = &'a String>) -> Option<Look> {
-        if !self.unread || self.reading {
+    /// The look at the disk that is due, for the conversation `from` with the
+    /// surfaces `ids`.
+    pub fn look<'a>(
+        &mut self,
+        ids: impl Iterator<Item = &'a String>,
+        from: Origin,
+    ) -> Option<Look> {
+        if self.reading || (!self.unread && self.asked.is_empty()) {
             return None;
         }
-        let session = self.session.clone()?;
         let file = hold(&self.shelf).file.clone()?;
         (self.unread, self.reading) = (false, true);
+        let asked = std::mem::take(&mut self.asked);
+        let orphans = self.orphans.keys().cloned();
+        let new = ids.filter(|id| !self.orphans.contains_key(*id));
+        // The others are known.
+        let new = new.filter(|id| !self.follows(id) || asked.contains(*id));
         Some(Look {
             turn: self.turn,
-            session,
+            from,
             file,
-            // The others are known.
-            ids: ids.filter(|id| !self.follows(id)).cloned().collect(),
+            ids: new.cloned().chain(orphans).collect(),
         })
     }
 
@@ -423,6 +563,10 @@ impl Kept {
             self.noted.entry(record.id.clone()).or_insert(record);
         }
         self.shut.extend(seen.shut);
+        // One the agent closed that isn't kept takes its changes with it.
+        let there = |id: &String| seen.edits.iter().any(|(own, _)| own == id);
+        self.orphans.retain(|id, _| there(id));
+        self.found = seen.edits;
         self.waiting = seen.waiting;
         true
     }
@@ -435,6 +579,12 @@ impl Kept {
             Some(_) => self.save(artifact),
             None => self.unsaved.push(artifact),
         }
+    }
+
+    /// The user keeps `artifact`, which is there: here, or in the folder its
+    /// conversation was in before.
+    pub fn keep_here(&self, artifact: Artifact, pinned: bool) {
+        self.writer.push(self.turn, Job::Again { artifact, pinned });
     }
 
     fn save(&mut self, artifact: Artifact) {
@@ -464,16 +614,11 @@ impl Kept {
         self.writer.push(self.turn, Job::Bring(artifact));
     }
 
-    /// Have what the agent went on with written, in the conversation called
-    /// `title` now.
-    pub fn write_moved(&mut self, title: impl FnOnce() -> String) {
-        let (Some(session), false) = (&self.session, self.moved.is_empty()) else {
+    /// Have what the agent went on with written, in the conversation `from`.
+    pub fn write_moved(&mut self, from: &Origin) {
+        if self.moved.is_empty() {
             return;
-        };
-        let from = Origin {
-            session: session.clone(),
-            title: title(),
-        };
+        }
         let file = hold(&self.shelf).file.clone().unwrap_or_default();
         for seen in std::mem::take(&mut self.moved) {
             let job = Job::Follow {
@@ -489,13 +634,17 @@ impl Kept {
     /// What came of one that was to be written; whether it is for the user to
     /// know. Of a conversation that left the tab, only what the user asked.
     pub fn written(&mut self, done: &Done) -> bool {
-        let asked = matches!(done.outcome, Outcome::Saved | Outcome::NotSaved(_));
+        let asked = match done.outcome {
+            Outcome::Saved | Outcome::NotSaved(_) => true,
+            Outcome::There { pinned } => !pinned,
+            _ => false,
+        };
         if done.turn != self.turn {
             return asked;
         }
         let id = done.id.as_str();
         match &done.outcome {
-            Outcome::Saved | Outcome::Brought => {
+            Outcome::Saved | Outcome::There { .. } | Outcome::Brought => {
                 self.saving.remove(id);
             }
             Outcome::NotSaved(_) | Outcome::NotBrought(_) => {

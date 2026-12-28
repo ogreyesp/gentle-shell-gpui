@@ -1111,8 +1111,13 @@ impl SessionView {
         }
         // From its own window, the pane shows here.
         self.come_forward_for(surface, window, cx);
-        let (file, _) = self.conversation_here();
-        let pane = cx.new(|cx| SurfacePane::new(id.clone(), file, String::new(), cx));
+        let (file, machine) = self.conversation_there();
+        let machine = machine.map(str::to_string);
+        let pane = cx.new(|cx| {
+            let mut pane = SurfacePane::new(id.clone(), file, String::new(), cx);
+            pane.set_machine(machine);
+            pane
+        });
         let left = self.pane_left(id.clone(), &pane, cx);
         if self.genui.take_to_pane(&id, &pane, left, cx) {
             cx.emit(SessionEvent::SurfacePane(pane));

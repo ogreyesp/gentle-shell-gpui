@@ -38,6 +38,7 @@ mod extension;
 mod form;
 mod html;
 mod kanban;
+mod lent;
 mod live;
 mod mermaid;
 pub mod mode;
@@ -335,6 +336,9 @@ pub struct GenUi {
     closed: HashSet<usize>,
     /// The ids of those not shown again since.
     ended: HashSet<String>,
+    /// The ids of those that were, and are shown again: they can be another
+    /// thing by the same name.
+    anew: HashSet<String>,
     expanded: Option<String>,
     /// Something is drawn over the conversation, or it isn't on screen.
     obscured: bool,
@@ -450,10 +454,12 @@ impl GenUi {
         self.news = true;
         // The surfaces about to go or change kind take their edits along.
         self.note_edits(cx);
+        self.leave_diagrams(cx);
         // Each id's latest version and live card, in conversation order.
         let mut latest: HashMap<String, Snapshot> = HashMap::new();
         let mut homes: HashMap<String, usize> = HashMap::new();
         self.closed.clear();
+        let mut anew: HashSet<String> = HashSet::new();
         for (ix, item) in items.iter().enumerate() {
             let (snapshot, args, inserted) = match item {
                 Item::Tool {
@@ -485,6 +491,7 @@ impl GenUi {
             if let Some(snapshot) = snapshot {
                 if snapshot.closed {
                     self.closed.insert(ix);
+                    anew.insert(snapshot.id.clone());
                 }
                 latest.insert(snapshot.id.clone(), snapshot);
             }
@@ -497,6 +504,7 @@ impl GenUi {
         } else {
             let ended = latest.values().filter(|snapshot| snapshot.closed);
             self.ended = ended.map(|snapshot| snapshot.id.clone()).collect();
+            self.anew = anew;
         }
         let gone: Vec<String> = self
             .surfaces
@@ -515,7 +523,7 @@ impl GenUi {
         }
         for (id, snapshot) in latest {
             if snapshot.closed {
-                self.unsent.forget(&id);
+                self.closed_with(&id, cx);
                 // Its record stays, with the last one before that.
                 if !self.older && self.kept.follows(&id) {
                     let last = self::latest(items, |other| other == id);
@@ -530,6 +538,9 @@ impl GenUi {
                 Some(surface) if surface.fits(&snapshot.kind, cx) => {
                     if surface.set_snapshot(&snapshot, reset, cx) {
                         self.unsent.owe(&id);
+                    } else if self.unsent.took.contains_key(&id) {
+                        // A diagram whose changes the agent may have now.
+                        self.edited(id);
                     }
                 }
                 _ => {
@@ -539,6 +550,7 @@ impl GenUi {
                     let surface = Surface::new(&snapshot, cx);
                     surface.set_env(self.root.as_deref(), self.pins.contains(&id), cx);
                     self.kept.meet(&id);
+                    self.kept.ask(&id);
                     surface.set_kept(self.kept.has(&id), cx);
                     if let Surface::Panel(view) = &surface {
                         let env = self.live.clone();
@@ -562,7 +574,10 @@ impl GenUi {
 
     /// Whether the items the next [`Self::sync`] reads are older pages.
     pub fn set_older(&mut self, older: bool) {
-        self.older = older;
+        if std::mem::replace(&mut self.older, older) && !older {
+            // What was left meanwhile in the library is for now.
+            self.kept.ask_all();
+        }
     }
 
     /// The agent's surfaces there are, by their ids.

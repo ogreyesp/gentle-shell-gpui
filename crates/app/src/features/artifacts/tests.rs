@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::view::list::{Preview, preview};
 use super::view::{Library, SOON};
-use super::{ArtifactsEvent, ArtifactsView, Where, store};
+use super::{ArtifactsEvent, ArtifactsView, Conversation, Where, store};
 use crate::shared::language;
 
 const HOUR: u64 = 60 * 60;
@@ -39,6 +39,7 @@ pub(crate) fn artifact(id: &str, kind: &str, title: &str, whose: &str, ago: u64)
         edits: None,
         folder: "/w".into(),
         session: Some(format!("/s/{whose}.jsonl").into()),
+        machine: None,
         conversation: whose.into(),
         created: now() - ago,
         updated: now() - ago,
@@ -102,9 +103,12 @@ impl Library for Shelf {
         Ok(())
     }
 
-    fn has_conversation(&self, artifact: &Artifact) -> bool {
+    fn conversation(&self, artifact: &Artifact) -> Conversation {
         let gone = self.gone.lock().unwrap();
-        !gone.contains(&artifact.conversation.as_str())
+        match gone.contains(&artifact.conversation.as_str()) {
+            true => Conversation::Gone,
+            false => Conversation::Here,
+        }
     }
 }
 
@@ -456,6 +460,35 @@ fn a_row_opens_what_it_is(cx: &mut TestAppContext) {
     assert_eq!(s.asked(), [expected]);
     s.click("artifacts-to-window");
     assert_eq!(s.asked(), [ArtifactsEvent::ToWindow]);
+}
+
+/// The question says when changes of the user's go with it.
+#[gpui_kit::test]
+fn it_says_that_its_changes_go_with_it(cx: &mut TestAppContext) {
+    let mut s = screen(cx);
+    let mut asked = |id: &'static str| {
+        s.menu(id, "up enter");
+        s.cx.simulate_accessibility_activation();
+        s.settle();
+        let tree = s.cx.update(|window, _| window.debug_a11y_tree_json());
+        s.keys("escape");
+        s.cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        s.settle();
+        tree.expect("a tree")
+            .contains("esos cambios no se enviaron")
+    };
+    assert!(!asked("artifacts-menu-plan"));
+    let mut all = kept();
+    all.iter_mut()
+        .for_each(|it| it.edits = Some(json!({"base": 1})));
+    *s.shelf.kept.lock().unwrap() = all;
+    s.changed();
+    s.menu("artifacts-menu-plan", "up enter");
+    s.cx.simulate_accessibility_activation();
+    s.settle();
+    let tree = s.cx.update(|window, _| window.debug_a11y_tree_json());
+    assert!(tree.unwrap().contains("esos cambios no se enviaron"));
 }
 
 /// Without its conversation there is nowhere to go: the third entry is the

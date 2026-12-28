@@ -86,11 +86,12 @@ impl Workspace {
         // One that waits for this surface has it now.
         let waiting = self.waiting_panes(cx).into_iter().find(|(_, waiting)| {
             let (waiting, view) = (waiting.read(cx), view.read(cx));
+            let here = waiting.file().zip(view.file());
             waiting.id() == view.id()
-                && waiting
-                    .file()
-                    .zip(view.file())
-                    .is_some_and(|(a, b)| same_file(a, b))
+                && match (waiting.elsewhere(), view.elsewhere()) {
+                    (None, None) => here.is_some_and(|(a, b)| same_file(a, b)),
+                    (waiting, view) => waiting == view,
+                }
         });
         let pane = self.register_surface_pane(view, cwd, window, cx);
         if let Some((id, before)) = waiting
@@ -200,6 +201,22 @@ impl Workspace {
             self.pane_agent(*id, cx).is_some_and(|agent| {
                 let (own, runs_in) = agent.read(cx).conversation_here();
                 is_it(own.as_ref(), runs_in, file, listed.as_deref())
+            })
+        })
+    }
+
+    /// The pane that follows the conversation `file` of the machine with the
+    /// key `machine`.
+    pub(super) fn conversation_pane_there(
+        &self,
+        file: &Path,
+        machine: &str,
+        cx: &App,
+    ) -> Option<PaneId> {
+        self.panes.keys().copied().find(|id| {
+            self.pane_agent(*id, cx).is_some_and(|agent| {
+                let (own, on) = agent.read(cx).conversation_there();
+                own.as_deref() == Some(file) && on == Some(machine)
             })
         })
     }
