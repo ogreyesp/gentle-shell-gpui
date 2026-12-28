@@ -451,7 +451,16 @@ impl TableView {
 
     fn cell_said(&self, row: &Row, column: usize, cx: &App) -> String {
         let cell = row.cells.get(column).and_then(Option::as_deref);
-        cell.map_or_else(|| language::text(cx, "tables.empty"), one_line)
+        cell.map_or_else(|| self.nothing(cx), one_line)
+    }
+
+    /// What a cell without a value says: a database also has empty texts.
+    fn nothing(&self, cx: &App) -> String {
+        let key = match self.result {
+            true => "tables.null",
+            false => "tables.empty",
+        };
+        language::text(cx, key)
     }
 
     pub(super) fn render_grid(
@@ -981,7 +990,7 @@ impl TableView {
                 .text_size(rems(11. / 16.))
                 .italic()
                 .text_color(ui::muted())
-                .child(language::text(cx, "tables.empty"))
+                .child(self.nothing(cx))
                 .into_any_element(),
             Some(Some(cell)) => div()
                 .debug_selector(move || inner)

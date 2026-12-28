@@ -334,3 +334,36 @@ fn a_query_of_mongo_begins_with_an_example(cx: &mut TestAppContext) {
     s.run("secondary-enter");
     assert_eq!(s.fake.ran(), [text.trim()]);
 }
+
+/// A new one is for writing in it at once, however it was asked for.
+#[gpui_kit::test]
+fn a_new_query_takes_the_keyboard(cx: &mut TestAppContext) {
+    let mut s = connected(cx);
+    s.click("database-query-new");
+    s.keys("7");
+    s.until("what was written", |s| s.tree().to_string().contains('7'));
+    s.click("database-tab-structure");
+    s.click("database-row-1");
+    s.click("database-see-query");
+    let begun = "PEEK public.clientes";
+    s.until("its text", |s| s.tree().to_string().contains(begun));
+    s.keys("9");
+    s.until("what was added", |s| {
+        s.tree().to_string().contains(&format!("9{begun}"))
+    });
+}
+
+/// Its first rows are said to be only those: what one filters are these.
+#[gpui_kit::test]
+fn a_table_says_that_there_is_more_than_its_first_rows(cx: &mut TestAppContext) {
+    let mut s = connected(cx);
+    s.fake.rows.store(20_000, Ordering::SeqCst);
+    s.click("database-row-1");
+    s.click("database-tab-data");
+    s.until("its rows", |s| s.shows("database-ended"));
+    let said = s.says("database-ended");
+    assert!(
+        said.starts_with("Solo las 1\u{a0}000 primeras, de unas 1\u{a0}200 filas"),
+        "{said}"
+    );
+}

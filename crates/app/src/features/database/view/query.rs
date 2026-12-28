@@ -12,8 +12,9 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, spinner::Spinner, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::render::{Fit, action, icon_action, instead};
-use super::words::{figures, problem_card, rows_said, time_said};
+use super::words::{about_rows, figures, problem_card, rows_said, time_said};
 use super::*;
+use crate::features::database::drivers::PEEK;
 use crate::features::database::editor;
 use crate::features::database::fill::fill;
 use crate::features::database::kept::{LIMITS, Written, limit};
@@ -116,7 +117,12 @@ impl DatabaseView {
     }
 
     /// Open one with `text`, or with what one of its engine begins with.
-    pub(super) fn new_query(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn new_query(
+        &mut self,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.unwrap_or_else(|| {
             let first = self.catalog();
             let first = first.as_ref().and_then(|catalog| catalog.tables.first());
@@ -133,20 +139,26 @@ impl DatabaseView {
             })
         });
         self.go(Section::Query(number), cx);
+        self.write_on(number, window, cx);
     }
 
     /// One that begins with the first rows of `table`, to go on from there.
-    pub(super) fn query_table(&mut self, table: &TableId, cx: &mut Context<Self>) {
+    pub(super) fn query_table(
+        &mut self,
+        table: &TableId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(link) = self.now().and_then(|open| open.link.as_ref()) else {
             return;
         };
         let (table, id) = (table.clone(), self.id().cloned());
         let told = link.ask(move |database| database.peek(&table));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(text) = told.recv().await else { return };
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.id() == id.as_ref() {
-                    this.new_query(Some(text), cx);
+                    this.new_query(Some(text), window, cx);
                 }
             });
         })
@@ -770,6 +782,27 @@ impl DatabaseView {
         Some(said.into_any_element())
     }
 
+    /// That a table has more rows than the first ones, which are all there is
+    /// to search and to filter in.
+    fn render_first(&self, end: &End, cx: &App) -> Option<AnyElement> {
+        if end.problem.is_some() || end.rows < PEEK as u64 {
+            return None;
+        }
+        let n = figures(cx).count(end.rows);
+        let time = time_said(end.took, cx);
+        let known = self.table().and_then(|table| table.rows);
+        let text = match known.filter(|rows| *rows > end.rows) {
+            Some(rows) => {
+                let all = about_rows(rows, cx);
+                let values = [("n", n.as_str()), ("rows", &all), ("time", &time)];
+                said(cx, "database.data.first_of", &values)
+            }
+            None => said(cx, "database.data.first", &[("n", &n), ("time", &time)]),
+        };
+        let said = quiet("database-ended", text).text_color(ui::warning());
+        Some(said.into_any_element())
+    }
+
     fn render_limit(
         &self,
         number: u32,
@@ -872,7 +905,10 @@ impl DatabaseView {
                 language::text(cx, "database.data.waits"),
             )
         });
-        let end = self.render_end(own.map(|(_, rows)| rows), cx);
+        let end = own.and_then(|(_, rows)| {
+            let first = self.render_first(rows.end.as_ref()?, cx);
+            first.or_else(|| self.render_end(Some(rows), cx))
+        });
         let rows = own.is_some().then(|| self.render_rows(Of::Table, cx));
         v_flex()
             .size_full()
@@ -926,7 +962,7 @@ impl DatabaseView {
         let empty = |one: &&Written| one.text.trim().is_empty();
         let here = number.and_then(|number| self.written(number)).filter(empty);
         let Some(number) = here.map(|one| one.number) else {
-            return self.new_query(Some(text), cx);
+            return self.new_query(Some(text), window, cx);
         };
         self.keep(cx, |work| {
             let mut queries = work.queries.iter_mut();
@@ -1106,7 +1142,7 @@ impl DatabaseView {
             language::text(cx, "database.query.new"),
         )
         .ghost()
-        .on_click(cx.listener(|this, _, _, cx| this.new_query(None, cx)));
+        .on_click(cx.listener(|this, _, window, cx| this.new_query(None, window, cx)));
         h_flex()
             .flex_none()
             .w_full()

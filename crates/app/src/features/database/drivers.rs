@@ -32,7 +32,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// these are the ones the database says that there are, about.
 const COUNTED: u64 = 100_000;
 /// The rows that a table shows first.
-const PEEK: usize = 100;
+pub const PEEK: usize = 1_000;
 
 /// A password. Nothing shows it: it has neither `Debug` nor `Display`.
 pub struct Secret(Zeroizing<String>);

@@ -308,7 +308,7 @@ fn the_first_rows_of_any_table_have_their_text() {
         schema: String::new(),
         name: "odd \"name".into(),
     };
-    assert_eq!(db.peek(&odd), "SELECT * FROM \"odd \"\"name\" LIMIT 100;");
+    assert_eq!(db.peek(&odd), "SELECT * FROM \"odd \"\"name\" LIMIT 1000;");
 }
 
 #[test]

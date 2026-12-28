@@ -196,7 +196,9 @@ impl DatabaseView {
                     language::text(cx, "database.see.query"),
                 )
                 .disabled(!on)
-                .on_click(cx.listener(move |this, _, _, cx| this.query_table(&query, cx))),
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.query_table(&query, window, cx)),
+                ),
             );
         let name = info.id.name.clone();
         h_flex()
