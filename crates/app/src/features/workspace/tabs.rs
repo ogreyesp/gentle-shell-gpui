@@ -149,9 +149,12 @@ impl Workspace {
     /// is an agent, built or not (what the sidebar marks a tab by), or shows
     /// a surface beside one.
     pub(super) fn agent_tabs(&self) -> Vec<bool> {
-        let Some(space) = self.space() else {
-            return Vec::new();
-        };
+        self.space()
+            .map_or_else(Vec::new, |space| self.agent_tabs_in(space))
+    }
+
+    /// The same of any workspace.
+    pub(super) fn agent_tabs_in(&self, space: &Space) -> Vec<bool> {
         space
             .tabs
             .iter()
