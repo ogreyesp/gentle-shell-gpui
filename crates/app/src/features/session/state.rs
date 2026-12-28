@@ -11,6 +11,7 @@ use pi_rpc::remote::RemoteSession;
 use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
+use super::message::Message;
 use super::view;
 use crate::features::git::Observation;
 use gentle_core::tools::TodoTask;
@@ -126,7 +127,9 @@ pub(super) struct Backend {
     /// Its last stderr lines, shown when it exits.
     pub(super) stderr: VecDeque<String>,
     /// Sent once the backend is up (`--prompt`).
-    pub(super) pending_prompt: Option<String>,
+    pub(super) pending_prompt: Option<Message>,
+    /// The conversation it is for ([`super::SessionView::conversation`]).
+    pub(super) prompt_for: u64,
     /// Resumed once the backend is up (a session opened from another project).
     pub(super) pending_session: Option<PathBuf>,
     /// The file the current start is resuming, kept after `pending_session` is
@@ -134,6 +137,9 @@ pub(super) struct Backend {
     pub(super) launching_session: Option<PathBuf>,
     /// The file the last start was to resume, kept whether it failed or not.
     pub(super) wanted_session: Option<PathBuf>,
+    /// This computer's server was asked to run its agent, and hasn't said in
+    /// which session yet ([`super::SessionView::opening_here`]).
+    pub(super) opening: bool,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
     /// That restart was asked by a change of settings, not by hand: it waits
@@ -188,10 +194,12 @@ impl Backend {
             after_setup: false,
             version: None,
             stderr: VecDeque::new(),
-            pending_prompt: prompt,
+            pending_prompt: prompt.map(Message::from),
+            prompt_for: 0,
             pending_session: None,
             launching_session: None,
             wanted_session: None,
+            opening: false,
             restart_pending: false,
             restart_spares_work: false,
             work_told: 0,

@@ -105,6 +105,37 @@ impl Workspace {
             }
             return true;
         }
+        let pane = self.built_table_pane(path, window, cx);
+        if let Some(pane) = pane {
+            self.reveal_pane(pane, window, cx);
+        }
+        pane.is_some()
+    }
+
+    /// The pane that has the viewer of `path`, without going to it. None
+    /// inside when it is in a window of its own, which comes forward; none at
+    /// all when it has no viewer yet.
+    pub(super) fn table_behind(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Option<PaneId>> {
+        let mut windows = self.tables.windows.iter();
+        if windows.any(|it| same_file(&it.path, path)) {
+            self.show_table(path, window, cx);
+            return Some(None);
+        }
+        self.built_table_pane(path, window, cx).map(Some)
+    }
+
+    /// The pane that has the viewer of `path`, built when its tab wasn't.
+    fn built_table_pane(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         if self.table_pane(path).is_none() {
             // One in a tab not shown since the app opened is built for this.
             let saved = |tab: &Tab| {
@@ -121,11 +152,7 @@ impl Workspace {
                 self.ensure_tab_built(space, tab, window, cx);
             }
         }
-        let pane = self.table_pane(path);
-        if let Some(pane) = pane {
-            self.reveal_pane(pane, window, cx);
-        }
-        pane.is_some()
+        self.table_pane(path)
     }
 
     /// The pane that has the viewer of `path`: a split one has several, and
