@@ -55,7 +55,7 @@ impl Stop {
         self.0.load(Ordering::Relaxed) == Self::ABANDONED
     }
 
-    fn is_asked(&self) -> bool {
+    pub(super) fn is_asked(&self) -> bool {
         self.0.load(Ordering::Relaxed) != 0
     }
 }
@@ -115,6 +115,9 @@ impl Reading<'_> {
                 columns,
                 rows,
             } => self.written(title, columns, rows),
+            // Whoever runs the query fills it (`filling`): there is nothing
+            // here to read.
+            Source::Result { .. } => Err(Problem::Other("nobody filled it".into())),
         }
     }
 

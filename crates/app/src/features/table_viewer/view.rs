@@ -201,7 +201,7 @@ impl TableView {
     ) -> Self {
         let (title, path) = match &source {
             Source::File(path) => (ui::split_path(path).1, Some(path.clone())),
-            Source::Rows { title, .. } => (title.clone(), None),
+            Source::Rows { title, .. } | Source::Result { title } => (title.clone(), None),
         };
         let (tell, telling) = async_channel::unbounded();
         let told = move |progress| {

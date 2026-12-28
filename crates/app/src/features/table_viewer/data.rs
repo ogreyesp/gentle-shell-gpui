@@ -2,16 +2,21 @@
 //! conversation, copied into DuckDB and asked from there. This app reads the
 //! file (`reading`) and writes the ones it exports (`export`); the engine
 //! (`store`) is closed to files, network and extensions before it holds a row.
-//! Its copies are in `scratch`. The SQL and the CSV are in `gentle-core`'s
+//! Its copies are in `scratch`. The rows of a query of a database come from
+//! outside, by `filling`. The SQL and the CSV are in `gentle-core`'s
 //! `table_query`.
 
 mod export;
+mod filling;
 mod reading;
 mod scratch;
 mod store;
 #[cfg(test)]
 mod tests;
 
+// Until the screen of the databases is joined.
+#[allow(unused_imports)]
+pub use filling::Filling;
 pub use gentle_core::table_query::{Problem, Progress};
 
 use gentle_core::table_query::{Cell, Groups, Measure, Query, Row, Source, Summary};
@@ -51,6 +56,8 @@ struct Handle(Arc<Shared>);
 
 struct Shared {
     source: Source,
+    /// Its rows come from outside, once: there is nothing to read again.
+    filled: bool,
     root: PathBuf,
     limits: Limits,
     told: Mutex<Box<dyn Fn(Progress) + Send>>,
@@ -86,8 +93,22 @@ impl Table {
         source: Source,
         told: impl Fn(Progress) + Send + 'static,
     ) -> Self {
-        let table = Self(Arc::new(Handle(Arc::new(Shared {
+        let table = Self::empty(root, limits, source, false, told);
+        table.resume();
+        table
+    }
+
+    /// One that nobody reads yet.
+    fn empty(
+        root: PathBuf,
+        limits: Limits,
+        source: Source,
+        filled: bool,
+        told: impl Fn(Progress) + Send + 'static,
+    ) -> Self {
+        Self(Arc::new(Handle(Arc::new(Shared {
             source,
+            filled,
             root,
             limits,
             told: Mutex::new(Box::new(told)),
@@ -97,9 +118,7 @@ impl Table {
                 stop: Arc::default(),
                 reader: None,
             }),
-        }))));
-        table.resume();
-        table
+        }))))
     }
 
     /// Stops the reading; what was read stays.
@@ -108,9 +127,13 @@ impl Table {
     }
 
     /// Reads it again whole, after it was cancelled or its file changed. What
-    /// there was is asked until the file is open again.
+    /// there was is asked until the file is open again. The rows of a query
+    /// stay as they are: it never runs again by itself.
     pub fn resume(&self) {
         let shared = self.shared();
+        if shared.filled {
+            return filling::tell_again(shared);
+        }
         let mut state = locked(&shared.state);
         state.stop.abandon();
         let stop = Arc::<Stop>::default();
@@ -169,7 +192,7 @@ impl Table {
     pub fn export(&self, query: &Query, to: &Path) -> Result<u64, Problem> {
         let open = match &self.shared().source {
             Source::File(path) => Some(&**path),
-            Source::Rows { .. } => None,
+            Source::Rows { .. } | Source::Result { .. } => None,
         };
         export::export(&*self.store()?, query, open, to)
     }

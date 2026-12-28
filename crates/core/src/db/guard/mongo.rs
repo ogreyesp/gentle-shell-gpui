@@ -1,0 +1,202 @@
+//! A query of MongoDB, written as JSON: `{"collection", "filter",
+//! "projection", "sort", "skip", "limit"}` or `{"collection", "pipeline"}`.
+//! The driver makes its commands of what is here and of nothing else.
+
+use super::{Refusal, Refused};
+use serde_json::{Map, Value};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    pub collection: String,
+    pub what: Asked,
+}
+
+/// Its values are extended JSON, still to be read as such.
+#[derive(Clone, Debug, PartialEq)]
+// There is one at a time, on its way to the driver.
+#[allow(clippy::large_enum_variant)]
+pub enum Asked {
+    Find {
+        filter: Map<String, Value>,
+        projection: Map<String, Value>,
+        sort: Map<String, Value>,
+        skip: u64,
+        limit: Option<u64>,
+    },
+    Pipeline(Vec<Value>),
+}
+
+/// The stages that only read; the ones with pipelines inside are looked into.
+const STAGES: [&str; 28] = [
+    "$match",
+    "$project",
+    "$addFields",
+    "$set",
+    "$unset",
+    "$group",
+    "$sort",
+    "$limit",
+    "$skip",
+    "$unwind",
+    "$lookup",
+    "$graphLookup",
+    "$unionWith",
+    "$facet",
+    "$bucket",
+    "$bucketAuto",
+    "$count",
+    "$sortByCount",
+    "$replaceRoot",
+    "$replaceWith",
+    "$sample",
+    "$redact",
+    "$geoNear",
+    "$setWindowFields",
+    "$densify",
+    "$fill",
+    "$search",
+    "$vectorSearch",
+];
+
+/// What runs code or writes, wherever it is.
+const NEVER: [&str; 10] = [
+    "$out",
+    "$merge",
+    "$where",
+    "$function",
+    "$accumulator",
+    "$code",
+    "$scope",
+    "$eval",
+    "$currentOp",
+    "$changeStream",
+];
+
+fn form(said: impl Into<String>) -> Refused {
+    Refused {
+        why: Refusal::Form(said.into()),
+        at: None,
+    }
+}
+
+/// Reads the query, if it is one and it only reads.
+pub fn ask(text: &str) -> Result<Ask, Refused> {
+    if text.trim().is_empty() {
+        return Err(Refused {
+            why: Refusal::Empty,
+            at: None,
+        });
+    }
+    let whole: Value = serde_json::from_str(text).map_err(|error| {
+        let line = text.split_inclusive('\n').take(error.line().max(1) - 1);
+        let at = line.map(str::len).sum::<usize>() + error.column().saturating_sub(1);
+        let said = error.to_string();
+        // Its line and column are in the place.
+        let said = said.split(" at line ").next().unwrap_or_default();
+        Refused {
+            why: Refusal::Form(said.into()),
+            at: Some(floor(text, at)),
+        }
+    })?;
+    let Value::Object(mut whole) = whole else {
+        return Err(form("the query is an object with its \"collection\""));
+    };
+    let collection = match whole.shift_remove("collection") {
+        Some(Value::String(name)) if !name.is_empty() => name,
+        _ => return Err(form("\"collection\" is missing")),
+    };
+    never(&Value::Object(whole.clone()))?;
+    let what = if let Some(pipeline) = whole.shift_remove("pipeline") {
+        Asked::Pipeline(stages(pipeline)?)
+    } else {
+        let mut object = |key: &str| match whole.shift_remove(key) {
+            None | Some(Value::Null) => Ok(Map::new()),
+            Some(Value::Object(value)) => Ok(value),
+            Some(_) => Err(form(format!("\"{key}\" is an object"))),
+        };
+        let (filter, projection, sort) =
+            (object("filter")?, object("projection")?, object("sort")?);
+        let mut number = |key: &str| match whole.shift_remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .filter(|number| *number <= i64::MAX as u64)
+                .map(Some)
+                .ok_or_else(|| form(format!("\"{key}\" is a number, from 0"))),
+        };
+        Asked::Find {
+            filter,
+            projection,
+            sort,
+            skip: number("skip")?.unwrap_or(0),
+            // For MongoDB a limit of nothing is none.
+            limit: number("limit")?.filter(|limit| *limit > 0),
+        }
+    };
+    if let Some(key) = whole.keys().next() {
+        return Err(form(format!("\"{key}\" isn't of a query")));
+    }
+    Ok(Ask { collection, what })
+}
+
+fn floor(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn never(value: &Value) -> Result<(), Refused> {
+    match value {
+        Value::Object(all) => all.iter().try_for_each(|(key, value)| {
+            if NEVER.iter().any(|never| key.eq_ignore_ascii_case(never)) {
+                return Err(Refused {
+                    why: Refusal::Operator(key.clone()),
+                    at: None,
+                });
+            }
+            never(value)
+        }),
+        Value::Array(all) => all.iter().try_for_each(never),
+        _ => Ok(()),
+    }
+}
+
+/// Each stage an object of one key of the list, and the pipelines inside too.
+fn stages(pipeline: Value) -> Result<Vec<Value>, Refused> {
+    let Value::Array(all) = pipeline else {
+        return Err(form("\"pipeline\" is a list of stages"));
+    };
+    all.iter().try_for_each(stage)?;
+    Ok(all)
+}
+
+fn stage(stage: &Value) -> Result<(), Refused> {
+    let one = stage.as_object().filter(|stage| stage.len() == 1);
+    let Some((name, what)) = one.and_then(|stage| stage.iter().next()) else {
+        return Err(form("each stage is an object with one key"));
+    };
+    if !STAGES.contains(&&**name) {
+        return Err(Refused {
+            why: Refusal::Stage(name.chars().take(60).collect()),
+            at: None,
+        });
+    }
+    let inside = |pipeline: &Value| match pipeline {
+        Value::Array(all) => all.iter().try_for_each(self::stage),
+        _ => Err(form(format!("a pipeline of {name} is a list of stages"))),
+    };
+    match &**name {
+        "$facet" => what
+            .as_object()
+            .ok_or_else(|| form("$facet is an object"))?
+            .values()
+            .try_for_each(inside),
+        "$lookup" | "$unionWith" => match what.get("pipeline") {
+            Some(pipeline) => inside(pipeline),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}

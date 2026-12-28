@@ -19,6 +19,10 @@ pub enum Source {
         columns: Vec<String>,
         rows: Vec<Vec<String>>,
     },
+    /// What a query gives, row by row: whoever runs it fills it.
+    Result {
+        title: String,
+    },
 }
 
 /// What a column holds, as its values say.

@@ -1,0 +1,312 @@
+//! The words of a statement as each engine cuts them: what is inside a text,
+//! a name in quotes or a comment is never taken for a word of the language.
+
+use super::model::Engine;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A name or a word of the language, without quotes.
+    Word,
+    /// A name in quotes.
+    Name,
+    Text,
+    Number,
+    /// One character of anything else.
+    Mark,
+    Comment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token<'a> {
+    pub kind: Kind,
+    pub text: &'a str,
+    /// Where it begins, in bytes.
+    pub at: usize,
+}
+
+impl Token<'_> {
+    pub fn end(&self) -> usize {
+        self.at + self.text.len()
+    }
+
+    /// Whether it is this word, given in capitals.
+    pub fn is(&self, word: &str) -> bool {
+        self.kind == Kind::Word && self.text.eq_ignore_ascii_case(word)
+    }
+
+    pub fn is_mark(&self, mark: &str) -> bool {
+        self.kind == Kind::Mark && self.text == mark
+    }
+
+    /// The name it gives, small and without its quotes.
+    pub fn name(&self) -> Option<String> {
+        match self.kind {
+            Kind::Word => Some(self.text.to_lowercase()),
+            Kind::Name => {
+                let mut inside = self.text.chars();
+                let open = inside.next()?;
+                inside.next_back();
+                let close = if open == '[' { ']' } else { open };
+                let twice = format!("{close}{close}");
+                let name = inside.as_str().replace(&twice, &close.to_string());
+                Some(name.to_lowercase())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A text, a name or a comment that has no end: where it begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unclosed(pub usize);
+
+fn in_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
+}
+
+/// Cuts a statement, comments among its words. MySQL is taken with its
+/// backslashes and its `"` for texts, SQLite and PostgreSQL as the standard:
+/// the drivers leave their sessions so.
+pub fn tokens(engine: Engine, text: &str) -> Result<Vec<Token<'_>>, Unclosed> {
+    let bytes = text.as_bytes();
+    let mysql = engine == Engine::MySql;
+    let postgres = engine == Engine::Postgres;
+    let mut all: Vec<Token<'_>> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let next = bytes.get(at + 1).copied();
+        // An `E` against its text, which is a word already.
+        let escaped = all.last().is_some_and(|before| {
+            before.kind == Kind::Word && before.end() == at && before.text.eq_ignore_ascii_case("e")
+        });
+        let (kind, end) = match bytes[at] {
+            byte if byte.is_ascii_whitespace() || byte == 0x0b => {
+                at += 1;
+                continue;
+            }
+            b'-' if next == Some(b'-') && (!mysql || dashes_comment(bytes, at)) => {
+                (Kind::Comment, line_end(bytes, at))
+            }
+            b'#' if mysql => (Kind::Comment, line_end(bytes, at)),
+            b'/' if next == Some(b'*') => {
+                let end = comment_end(bytes, at, postgres).ok_or(Unclosed(at))?;
+                (Kind::Comment, end)
+            }
+            quote @ b'\'' => {
+                let backslashes = mysql || postgres && escaped;
+                let end = quoted_end(bytes, at, quote, backslashes);
+                (Kind::Text, end.ok_or(Unclosed(at))?)
+            }
+            quote @ b'"' => {
+                let end = quoted_end(bytes, at, quote, mysql).ok_or(Unclosed(at))?;
+                (if mysql { Kind::Text } else { Kind::Name }, end)
+            }
+            quote @ b'`' if !postgres => {
+                let end = quoted_end(bytes, at, quote, false).ok_or(Unclosed(at))?;
+                (Kind::Name, end)
+            }
+            b'[' if engine == Engine::Sqlite => {
+                let close = bytes[at..].iter().position(|byte| *byte == b']');
+                (Kind::Name, at + close.ok_or(Unclosed(at))? + 1)
+            }
+            b'$' if postgres && let Some(end) = dollar_end(text, at)? => (Kind::Text, end),
+            byte if byte.is_ascii_digit() => (Kind::Number, number_end(bytes, at)),
+            byte if in_word(byte) && byte != b'$' => {
+                let long = bytes[at..].iter().position(|byte| !in_word(*byte));
+                (Kind::Word, at + long.unwrap_or(bytes.len() - at))
+            }
+            _ => (Kind::Mark, at + 1),
+        };
+        all.push(Token {
+            kind,
+            text: &text[at..end],
+            at,
+        });
+        at = end;
+    }
+    Ok(all)
+}
+
+/// `--` is a comment for MySQL only before a blank; `1--1` is a sum.
+fn dashes_comment(bytes: &[u8], at: usize) -> bool {
+    bytes
+        .get(at + 2)
+        .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+}
+
+fn line_end(bytes: &[u8], at: usize) -> usize {
+    let long = bytes[at..].iter().position(|byte| *byte == b'\n');
+    at + long.unwrap_or(bytes.len() - at)
+}
+
+fn comment_end(bytes: &[u8], at: usize, nested: bool) -> Option<usize> {
+    let mut deep = 1;
+    let mut at = at + 2;
+    loop {
+        match (bytes.get(at)?, bytes.get(at + 1)?) {
+            (b'*', b'/') => {
+                deep -= 1;
+                at += 2;
+                if deep == 0 {
+                    return Some(at);
+                }
+            }
+            (b'/', b'*') if nested => {
+                deep += 1;
+                at += 2;
+            }
+            _ => at += 1,
+        }
+    }
+}
+
+/// Twice the quote is the quote.
+fn quoted_end(bytes: &[u8], at: usize, quote: u8, backslashes: bool) -> Option<usize> {
+    let mut at = at + 1;
+    loop {
+        match *bytes.get(at)? {
+            b'\\' if backslashes => at += 2,
+            byte if byte == quote => {
+                if bytes.get(at + 1) != Some(&quote) {
+                    return Some(at + 1);
+                }
+                at += 2;
+            }
+            _ => at += 1,
+        }
+    }
+}
+
+/// The end of a `$tag$ … $tag$` that begins there, if one does.
+fn dollar_end(text: &str, at: usize) -> Result<Option<usize>, Unclosed> {
+    let rest = &text[at + 1..];
+    let Some(tag) = rest.find('$') else {
+        return Ok(None);
+    };
+    let bytes = &rest.as_bytes()[..tag];
+    let is_tag = bytes.iter().all(|byte| in_word(*byte) && *byte != b'$')
+        && !bytes.first().is_some_and(u8::is_ascii_digit);
+    if !is_tag {
+        return Ok(None);
+    }
+    let mark = &text[at..at + tag + 2];
+    let from = at + mark.len();
+    match text[from..].find(mark) {
+        Some(end) => Ok(Some(from + end + mark.len())),
+        None => Err(Unclosed(at)),
+    }
+}
+
+/// Only what is of the number: `1INTO` is a number and a word.
+fn number_end(bytes: &[u8], at: usize) -> usize {
+    let digits = |from: usize| {
+        let long = bytes[from..].iter().position(|byte| !byte.is_ascii_digit());
+        from + long.unwrap_or(bytes.len() - from)
+    };
+    let mut end = digits(at);
+    if bytes.get(end) == Some(&b'.') {
+        end = digits(end + 1);
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        if bytes.get(end + 1 + sign).is_some_and(u8::is_ascii_digit) {
+            end = digits(end + 1 + sign);
+        }
+    }
+    end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut(engine: Engine, text: &str) -> Vec<(Kind, &str)> {
+        let all = tokens(engine, text).unwrap();
+        for token in &all {
+            assert_eq!(&text[token.at..token.end()], token.text);
+        }
+        all.iter().map(|token| (token.kind, token.text)).collect()
+    }
+
+    #[test]
+    fn what_is_in_quotes_is_no_word() {
+        use Engine::*;
+        use Kind::*;
+        assert_eq!(
+            cut(Postgres, "a'b;''c' \"d;\"\"e\" $x$ ; $y$ $x$ $$;$$ $1"),
+            [
+                (Word, "a"),
+                (Text, "'b;''c'"),
+                (Name, "\"d;\"\"e\""),
+                (Text, "$x$ ; $y$ $x$"),
+                (Text, "$$;$$"),
+                (Mark, "$"),
+                (Number, "1"),
+            ]
+        );
+        // A backslash is one more letter, but after an `E` or for MySQL.
+        assert_eq!(
+            cut(Postgres, r"'\' ; E'\' ;'"),
+            [(Text, r"'\'"), (Mark, ";"), (Word, "E"), (Text, r"'\' ;'")]
+        );
+        assert_eq!(cut(MySql, r#"'\' ;' "\" ;""#).len(), 2);
+        assert_eq!(cut(MySql, "`a;``b`"), [(Name, "`a;``b`")]);
+        assert_eq!(cut(Sqlite, "[a;b] `c;`"), [(Name, "[a;b]"), (Name, "`c;`")]);
+        // With a dollar in the middle it is a name.
+        assert_eq!(cut(Postgres, "a$b$c"), [(Word, "a$b$c")]);
+    }
+
+    #[test]
+    fn comments_end_where_each_engine_says() {
+        use Engine::*;
+        let kinds = |engine, text| -> Vec<Kind> {
+            cut(engine, text)
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect()
+        };
+        use Kind::*;
+        assert_eq!(kinds(Postgres, "/* a /* b */ ; */ x"), [Comment, Word]);
+        assert_eq!(kinds(Sqlite, "/* a /* b */ x"), [Comment, Word]);
+        assert_eq!(kinds(MySql, "1--1"), [Number, Mark, Mark, Number]);
+        assert_eq!(kinds(MySql, "1-- 1"), [Number, Comment]);
+        assert_eq!(kinds(Postgres, "1--1\n2"), [Number, Comment, Number]);
+        assert_eq!(kinds(MySql, "# ;\nx"), [Comment, Word]);
+        assert_eq!(kinds(Postgres, "a # b"), [Word, Mark, Word]);
+    }
+
+    #[test]
+    fn what_has_no_end_says_where_it_begins() {
+        for (engine, text, at) in [
+            (Engine::Postgres, "a 'b", 2),
+            (Engine::Postgres, "a /* /* */", 2),
+            (Engine::Postgres, "$a$ b $$", 0),
+            (Engine::MySql, r"'a\'", 0),
+            (Engine::Sqlite, "x [a", 2),
+        ] {
+            assert_eq!(tokens(engine, text), Err(Unclosed(at)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_number_lets_go_of_the_word_after_it() {
+        let words = |text| -> Vec<&str> {
+            cut(Engine::Postgres, text)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect()
+        };
+        assert_eq!(words("1INTO"), ["1", "INTO"]);
+        assert_eq!(words("1.5e-3into"), ["1.5e-3", "into"]);
+        assert_eq!(words("1.into"), ["1.", "into"]);
+        assert_eq!(words("1e"), ["1", "e"]);
+    }
+
+    #[test]
+    fn a_name_loses_its_quotes() {
+        let name = |engine, text| tokens(engine, text).unwrap()[0].name().unwrap();
+        assert_eq!(name(Engine::Postgres, "\"A\"\"b\""), "a\"b");
+        assert_eq!(name(Engine::Sqlite, "[A b]"), "a b");
+        assert_eq!(name(Engine::MySql, "`ñ`"), "ñ");
+    }
+}

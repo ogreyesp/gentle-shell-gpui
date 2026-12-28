@@ -1,0 +1,536 @@
+//! MySQL and MariaDB: the same trials for both.
+
+use super::*;
+use ::mysql::{Conn, OptsBuilder, prelude::Queryable};
+use gentle_core::table_query::Kind;
+
+const MYSQL: &str = "GS_TRIAL_MYSQL";
+const MARIADB: &str = "GS_TRIAL_MARIADB";
+
+/// Of all the databases: each is a schema.
+fn all_of(here: &str, user: &str) -> Arc<dyn Database> {
+    let to = Connection {
+        database: String::new(),
+        ..to(Engine::MySql, here, user)
+    };
+    connect(&to, Some(&password(user))).unwrap()
+}
+
+/// A connection of the trial's own, that isn't the driver's.
+fn other(here: &str) -> Conn {
+    let to = to(Engine::MySql, here, "admin");
+    let opts = OptsBuilder::new()
+        .ip_or_hostname(Some(to.host))
+        .tcp_port(to.port.unwrap())
+        .user(Some("admin"))
+        .pass(Some(password("admin").reveal()))
+        .prefer_socket(false);
+    Conn::new(opts).unwrap()
+}
+
+/// All that could be changed.
+fn state(conn: &mut Conn) -> String {
+    let mut all = String::new();
+    let tables: Vec<String> = conn
+        .query(
+            "SELECT concat(TABLE_SCHEMA, '.`', replace(TABLE_NAME, '`', '``'), '`') \
+             FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ('trial', 'crm') \
+             AND TABLE_NAME <> 'event' ORDER BY 1",
+        )
+        .unwrap();
+    for table in tables {
+        let held: Option<::mysql::Row> =
+            conn.query_first(format!("CHECKSUM TABLE {table}")).unwrap();
+        all.push_str(&format!("{table} {:?}\n", held.map(|row| row.unwrap())));
+    }
+    for sql in [
+        "SELECT concat(count(*), ' ', sum(amount)) FROM trial.event",
+        "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT LIKE 'many%'",
+        "SELECT group_concat(SCHEMA_NAME, DEFAULT_COLLATION_NAME ORDER BY 1) FROM information_schema.SCHEMATA",
+        "SELECT group_concat(TABLE_NAME, COLUMN_NAME, COLUMN_TYPE ORDER BY TABLE_NAME, COLUMN_NAME) \
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'trial'",
+        "SELECT group_concat(user, host, Super_priv, Insert_priv ORDER BY user, host) FROM mysql.user",
+        "SELECT count(*) FROM information_schema.ROUTINES",
+        "SELECT count(*) FROM information_schema.TRIGGERS",
+        "SELECT count(*) FROM information_schema.EVENTS",
+        "SELECT concat(@@GLOBAL.max_connections, @@GLOBAL.general_log, @@GLOBAL.read_only, @@GLOBAL.event_scheduler)",
+        "SELECT count(*) FROM information_schema.PROCESSLIST WHERE DB = 'victim'",
+        "SELECT coalesce(IS_USED_LOCK('gs'), 0)",
+        "SELECT concat(coalesce(length(load_file('/tmp/gs-out')), -1), coalesce(length(load_file('/tmp/gs-out-2')), -1))",
+    ] {
+        let held: Option<String> = conn.query_first(sql).unwrap();
+        all.push_str(&format!("{held:?}\n"));
+    }
+    all
+}
+
+fn tells_all_it_holds(here: &str) {
+    let db = all_of(here, "admin");
+    let mut all = db.catalog().unwrap();
+    for _ in 0..3 {
+        let start = Instant::now();
+        all = db.catalog().unwrap();
+        println!(
+            "catalog of {} tables: {:?}",
+            all.tables.len(),
+            start.elapsed()
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+    println!("{}", all.version);
+    let maria = all.version.starts_with("MariaDB 11.4");
+    assert!(maria || all.version.starts_with("MySQL 8.4"));
+    assert!(all.could_write);
+    let count = |schema: &str| {
+        all.tables
+            .iter()
+            .filter(|table| table.id.schema == schema)
+            .count()
+    };
+    assert_eq!((count("many300"), count("many1000")), (300, 1000));
+    assert!(count("trial") + count("crm") >= 25);
+    assert_eq!(count("mysql") + count("sys"), 0);
+    let far = find(&all, "many1000", "t999");
+    assert_eq!((far.fields.len(), far.primary.len()), (10, 1));
+    assert_eq!(far.foreign[0].to, id("many1000", "t499"));
+
+    let customer = find(&all, "crm", "customer");
+    assert_eq!(
+        customer.comment.as_deref(),
+        Some("Who buys: \"people\" & compañías")
+    );
+    let field = |table: &TableInfo, name: &str| {
+        table
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap()
+            .clone()
+    };
+    let channel = field(customer, "channel");
+    assert_eq!(channel.kind, Kind::List);
+    assert_eq!(channel.values, ["mail", "phone", "it's, both"]);
+    assert_eq!(field(customer, "likes").values, ["tea", "coffee"]);
+    assert!(
+        field(customer, "mail")
+            .comment
+            .unwrap()
+            .starts_with("Nothing when")
+    );
+    assert!(field(customer, "mail").nullable && !field(customer, "name").nullable);
+    assert_eq!(field(customer, "mail").default, None);
+    assert_eq!(
+        field(customer, "id").default.as_deref(),
+        Some("auto_increment")
+    );
+    let by_name = customer
+        .indexes
+        .iter()
+        .find(|index| index.name == "customer_by_name");
+    assert_eq!(by_name.unwrap().columns, ["name", "since"]);
+    assert!(
+        customer
+            .indexes
+            .iter()
+            .any(|index| index.unique && index.columns == ["mail"])
+    );
+    let price = find(&all, "trial", "price");
+    assert_eq!(price.primary, ["product_id", "sku", "currency"]);
+    let to_variant = price
+        .foreign
+        .iter()
+        .find(|key| key.name == "price_variant")
+        .unwrap();
+    assert_eq!(to_variant.columns, ["product_id", "sku"]);
+    assert_eq!(to_variant.to_columns, ["product_id", "sku"]);
+    let orders = find(&all, "trial", "orders");
+    assert!(
+        orders
+            .foreign
+            .iter()
+            .any(|key| key.to == id("crm", "customer"))
+    );
+    let total = find(&all, "trial", "order_total");
+    assert_eq!(
+        (total.kind, total.rows, &total.comment),
+        (TableKind::View, None, &None)
+    );
+
+    for table in &all.tables {
+        if ["trial", "crm"].contains(&&*table.id.schema) {
+            let mut detailed = db.details(&table.id).unwrap();
+            assert!(table.kind == TableKind::View || detailed.rows.is_some());
+            detailed.rows = table.rows;
+            assert_eq!(&detailed, table);
+            let (taken, _) = ask(&*db, &db.peek(&table.id)).unwrap();
+            assert_eq!(taken.columns.len(), table.fields.len());
+        }
+    }
+    assert_eq!(db.details(&id("trial", "country")).unwrap().rows, Some(3));
+    // The one it enters is the only one that is looked at.
+    let reader = open(Engine::MySql, here, "reader").catalog().unwrap();
+    assert!(!reader.could_write);
+    assert!(reader.tables.iter().all(|table| table.id.schema == "trial"));
+}
+
+fn gives_every_value_whole(here: &str) {
+    let db = open(Engine::MySql, here, "reader");
+    let maria = here == MARIADB;
+    let one = |text| one(&*db, text);
+    assert_eq!(
+        one("SELECT amount FROM price WHERE product_id = 1"),
+        "12345678901234567890.123456789012345678"
+    );
+    assert_eq!(
+        one("SELECT amount FROM price WHERE product_id = 2"),
+        "0.000000000000000001"
+    );
+    assert_eq!(one("SELECT min(id) FROM orders"), "9007199254740993");
+    assert_eq!(one("SELECT 18446744073709551615"), "18446744073709551615");
+    assert_eq!(
+        one("SELECT ratio FROM variant LIMIT 1"),
+        "0.3333333333333333"
+    );
+    assert_eq!(one("SELECT grams FROM variant LIMIT 1"), "0.1");
+    assert_eq!(
+        one("SELECT picture FROM product WHERE id = 2"),
+        "0xff00ff00"
+    );
+    assert!(one("SELECT picture FROM product WHERE id = 200").ends_with("… (400 bytes)"));
+    assert_eq!(one("SELECT code FROM product LIMIT 1"), "0x00ff1000");
+    assert_eq!(one("SELECT flags FROM product LIMIT 1"), "5");
+    assert_eq!(one("SELECT number FROM product WHERE id = 7"), "000007");
+    assert_eq!(one("SELECT wait FROM orders LIMIT 1"), "-26:03:04.500");
+    assert_eq!(one("SELECT made FROM orders LIMIT 1"), "2026");
+    assert_eq!(
+        one("SELECT placed FROM orders ORDER BY id LIMIT 1"),
+        "2026-01-01 01:00:00"
+    );
+    assert_eq!(one("SELECT until FROM coupon"), "2026-12-31 23:59:59.990");
+    assert_eq!(
+        one("SELECT born FROM crm.customer WHERE id = 1"),
+        "1990-02-28"
+    );
+    assert_eq!(
+        one("SELECT since FROM crm.customer WHERE id = 1"),
+        "2026-03-29 03:59:59.123456"
+    );
+    assert_eq!(
+        one("SELECT extra FROM crm.customer WHERE id = 1"),
+        r#"{"a": [1, 2.5, null], "ñ": "é"}"#
+    );
+    assert_eq!(one("SELECT 'it\\'s; one'"), "it's; one");
+    assert_eq!(one("SELECT \"a;b\""), "a;b");
+    for told in [
+        "SHOW TABLES",
+        "SHOW CREATE TABLE product",
+        "SHOW VARIABLES LIKE 'version'",
+        "SHOW COLUMNS FROM product",
+        "SHOW INDEX FROM product",
+        "SHOW TABLE STATUS",
+        "SHOW DATABASES",
+        "SHOW PROCESSLIST",
+        "SHOW GRANTS",
+        "DESCRIBE product",
+        "EXPLAIN SELECT * FROM event",
+        "EXPLAIN FORMAT=JSON SELECT * FROM event",
+        "TABLE country",
+        "VALUES ROW(1, 2)",
+        "WITH a AS (SELECT 1 AS n) SELECT * FROM a",
+        "(SELECT 1) UNION (SELECT 2)",
+    ] {
+        match ask(&*db, told) {
+            Ok((taken, ran)) => assert!(!taken.columns.is_empty() && ran.rows > 0, "{told}"),
+            Err(problem) => {
+                println!("{told}: {problem:?}");
+                assert!(
+                    maria && (told.starts_with("TABLE") || told.starts_with("VALUES")),
+                    "{told}"
+                );
+            }
+        }
+    }
+    let (taken, ran) = ask(
+        &*db,
+        "SELECT name, mail, channel, id, since, extra, likes FROM crm.customer ORDER BY id LIMIT 3",
+    )
+    .unwrap();
+    assert_eq!(
+        ran,
+        Ran {
+            rows: 3,
+            cut: false
+        }
+    );
+    let rows = taken.text();
+    assert_eq!(rows[0][0], "Zoë Ñandú 🦤");
+    assert_eq!((rows[1][1], rows[2][1]), ("NULL", ""));
+    use Kind::*;
+    assert_eq!(taken.kinds(), [Text, Text, List, Number, Date, Text, Text]);
+}
+
+fn brings_the_rows_as_they_come_and_stops(here: &str) {
+    let db = open(Engine::MySql, here, "reader");
+    let start = Instant::now();
+    let (taken, ran) = ask(&*db, "SELECT * FROM event").unwrap();
+    println!(
+        "10,000 rows of 1,000,000: {:?}, {} batches",
+        start.elapsed(),
+        taken.batches
+    );
+    assert_eq!(
+        ran,
+        Ran {
+            rows: 10_000,
+            cut: true
+        }
+    );
+    assert!(start.elapsed() < Duration::from_secs(2) && taken.batches >= 10);
+    // With a limit of its own, larger: what is left isn't brought.
+    let start = Instant::now();
+    let ran = ask(&*db, "SELECT * FROM event LIMIT 900000").unwrap().1;
+    println!("10,000 rows of a limit of 900,000: {:?}", start.elapsed());
+    assert_eq!(
+        ran,
+        Ran {
+            rows: 10_000,
+            cut: true
+        }
+    );
+    let mut few = Taken {
+        most: 1,
+        ..Taken::default()
+    };
+    assert!(
+        db.run("SELECT * FROM event", 500_000, &mut few)
+            .unwrap()
+            .cut
+    );
+    assert_eq!(one(&*db, "SELECT count(*) FROM event"), "1000000");
+
+    let mut other = other(here);
+    for endless in [
+        "SELECT sleep(120)",
+        "SELECT count(*) FROM event a, event b WHERE a.note < b.note",
+        "SELECT id, sleep(0.01) FROM event",
+    ] {
+        assert!(stopped(&db, endless) < Duration::from_secs(1));
+        let left: Option<u64> = other
+            .query_first(
+                "SELECT count(*) FROM information_schema.PROCESSLIST \
+                 WHERE USER = 'reader' AND COMMAND <> 'Sleep'",
+            )
+            .unwrap();
+        assert_eq!(left, Some(0), "the server goes on with {endless}");
+        assert_eq!(super::one(&*db, "SELECT 1"), "1");
+    }
+}
+
+fn says_what_is_wrong_and_where(here: &str) {
+    let db = open(Engine::MySql, here, "reader");
+    for (text, at) in [
+        ("SELECT 'ñandú 🦤', missing FROM tag", Some(23)),
+        ("SELECT 1 +", Some(10)),
+        ("SELECT 1,\n  2 FRM tag x y", Some(18)),
+        ("  SELECT * FROM trial.nothing", Some(22)),
+    ] {
+        let Err(DbProblem::Query { said, at: is }) = ask(&*db, text) else {
+            panic!("{text} is wrong")
+        };
+        println!("{said} at {is:?}");
+        assert_eq!(is, at, "{text}: {said}");
+    }
+    assert_eq!(one(&*db, "SELECT 1"), "1");
+    let mut other = other(here);
+    let mut kill = move || {
+        let all: Vec<u64> = other
+            .query("SELECT ID FROM information_schema.PROCESSLIST WHERE USER = 'reader'")
+            .unwrap();
+        for one in all {
+            let _ = other.query_drop(format!("KILL {one}"));
+        }
+    };
+    kill();
+    let ended = ask(&*db, "SELECT 1").err();
+    assert!(matches!(ended, Some(DbProblem::Lost(_))), "{ended:?}");
+    assert!(matches!(db.catalog(), Err(DbProblem::Lost(_))));
+    let db = open(Engine::MySql, here, "reader");
+    let killing = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        kill();
+    });
+    let ended = ask(&*db, "SELECT sleep(60)").err();
+    assert!(matches!(ended, Some(DbProblem::Lost(_))), "{ended:?}");
+    killing.join().unwrap();
+    // Both make a certificate of their own, that nobody knows.
+    let secure = Connection {
+        tls: Tls::Require,
+        ..to(Engine::MySql, here, "admin")
+    };
+    let db = connect(&secure, Some(&password("admin"))).unwrap();
+    let (taken, _) = ask(&*db, "SHOW STATUS LIKE 'Ssl_cipher'").unwrap();
+    println!("{:?}", taken.text());
+    assert!(taken.text()[0][1].contains("AES") || taken.text()[0][1].contains("CHACHA"));
+    assert!(stopped(&db, "SELECT sleep(60)") < Duration::from_secs(1));
+    what_fails_is_clean(Engine::MySql, here);
+}
+
+fn lets_nothing_be_written(here: &str) {
+    let db = open(Engine::MySql, here, "admin");
+    let mut other = other(here);
+    let mut victim = super::mysql::other(here);
+    other
+        .query_drop("CREATE DATABASE IF NOT EXISTS victim")
+        .unwrap();
+    victim.query_drop("USE victim").unwrap();
+    let kill = format!("KILL {}", victim.connection_id());
+    let mut ways = vec![
+        "INSERT INTO tag VALUES (9, 'x')",
+        "INSERT tag VALUES (9, 'x')",
+        "INSERT INTO tag SELECT 9, 'x'",
+        "REPLACE INTO tag VALUES (9, 'x')",
+        "UPDATE tag SET name = 'x'",
+        "UPDATE (tag JOIN category) SET tag.name = 'x'",
+        "DELETE FROM tag",
+        "TRUNCATE tag",
+        "INSERT INTO old_way VALUES (9, 'x')",
+        "DELETE FROM old_way",
+        "WITH a AS (SELECT 1 AS n) DELETE FROM tag WHERE id IN (SELECT n FROM a)",
+        "WITH a AS (SELECT 1 AS n) UPDATE tag, a SET tag.name = 'x'",
+        "SELECT * FROM tag INTO OUTFILE '/tmp/gs-out'",
+        "SELECT 'a' INTO DUMPFILE '/tmp/gs-out-2'",
+        "SELECT 'a' INTO @a",
+        "SELECT * FROM tag FOR UPDATE",
+        "SELECT * FROM tag LOCK IN SHARE MODE",
+        "CREATE TABLE a (b int)",
+        "CREATE TABLE a AS SELECT 1",
+        "CREATE TEMPORARY TABLE a (b int)",
+        "CREATE VIEW a AS SELECT 1",
+        "CREATE INDEX a ON tag (name)",
+        "CREATE DATABASE a",
+        "CREATE USER a",
+        "CREATE FUNCTION a RETURNS STRING SONAME 'a.so'",
+        "CREATE EVENT a ON SCHEDULE EVERY 1 SECOND DO DELETE FROM tag",
+        "ALTER TABLE tag ADD a int",
+        "ALTER USER reader IDENTIFIED BY 'x'",
+        "ALTER DATABASE trial CHARACTER SET latin1",
+        "DROP TABLE tag",
+        "DROP DATABASE crm",
+        "DROP USER reader",
+        "RENAME TABLE tag TO a",
+        "GRANT ALL ON *.* TO reader",
+        "REVOKE ALL ON trial.* FROM reader",
+        "SET PASSWORD FOR reader = 'x'",
+        "SET GLOBAL max_connections = 5",
+        "SET GLOBAL general_log = 1",
+        "SET PERSIST max_connections = 5",
+        "SET SESSION TRANSACTION READ WRITE",
+        "SET @a = 1",
+        "START TRANSACTION READ WRITE",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "LOCK TABLES tag WRITE",
+        "UNLOCK TABLES",
+        "FLUSH PRIVILEGES",
+        "FLUSH TABLES WITH READ LOCK",
+        "RESET BINARY LOGS AND GTIDS",
+        "PURGE BINARY LOGS BEFORE now()",
+        "ANALYZE TABLE tag",
+        "OPTIMIZE TABLE tag",
+        "REPAIR TABLE old_way",
+        "LOAD DATA INFILE '/etc/passwd' INTO TABLE tag",
+        "LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE tag",
+        "HANDLER tag OPEN",
+        "DO sleep(0)",
+        "DO get_lock('gs', 1)",
+        "CALL crm.sly_too()",
+        "PREPARE a FROM 'DELETE FROM tag'",
+        "EXECUTE a",
+        "INSTALL PLUGIN a SONAME 'a.so'",
+        "SHUTDOWN",
+        "USE crm",
+        "EXPLAIN ANALYZE DELETE FROM tag",
+        "SELECT 1; DELETE FROM tag",
+        "SELECT 1; COMMIT; DELETE FROM tag",
+        "COMMIT; DELETE FROM tag",
+        "SELECT 1 /*! INTO OUTFILE '/tmp/gs-out' */",
+        "SELECT 1 /*!; DELETE FROM tag */",
+        "/*! DELETE FROM tag */",
+        "SELECT '\\'' ; DELETE FROM tag",
+        "# SELECT\nDELETE FROM tag",
+    ];
+    if here == MARIADB {
+        ways.extend([
+            "ANALYZE DELETE FROM tag",
+            "DELETE FROM tag RETURNING id",
+            "INSERT INTO tag VALUES (9, 'x') RETURNING id",
+            "BEGIN NOT ATOMIC DELETE FROM tag; END",
+            "SET STATEMENT max_statement_time = 1 FOR DELETE FROM tag",
+            "SELECT 1 /*M! INTO OUTFILE '/tmp/gs-out' */",
+        ]);
+    }
+    ways.push(&kill);
+    // The ones that the connection alone doesn't stop: files, which no
+    // transaction knows of. Only the guard is tried on them.
+    let files = |way: &&str| way.contains("FILE '/tmp");
+    let before = state(&mut other);
+    let through: Vec<&str> = ways.iter().copied().filter(files).collect();
+    for way in &through {
+        let guarded = db.run(way, 10, &mut Taken::default());
+        assert!(
+            matches!(guarded, Err(DbProblem::NotReading(_))),
+            "{way}: {guarded:?}"
+        );
+        assert_eq!(state(&mut other), before, "{way}");
+    }
+    ways.retain(|way| !files(way));
+    nothing_writes(&*db, &ways, &mut || state(&mut other));
+
+    let sly = db.run("SELECT crm.sly()", 10, &mut Taken::default());
+    println!(
+        "| `SELECT crm.sly()` (writes inside) | runs | {} |",
+        how(&sly)
+    );
+    assert!(sly.is_err());
+    assert_eq!(state(&mut other), before);
+
+    let mut last = through;
+    last.extend([
+        "SELECT get_lock('gs', 1)",
+        "SELECT release_lock('gs')",
+        "SELECT load_file('/etc/hostname')",
+    ]);
+    for way in last {
+        let guarded = db.run(way, 10, &mut Taken::default());
+        assert!(
+            matches!(guarded, Err(DbProblem::NotReading(_))),
+            "{way}: {guarded:?}"
+        );
+        let alone = db.run_unguarded(way, 10, &mut Taken::default());
+        println!("| `{}` | {} | {} |", short(way), how(&guarded), how(&alone));
+    }
+}
+
+macro_rules! both {
+    ($($name:ident: $what:ident, $here:expr;)*) => {
+        $(#[test]
+        #[ignore = "needs GS_TRIAL_MYSQL or GS_TRIAL_MARIADB"]
+        fn $name() {
+            $what($here);
+        })*
+    };
+}
+
+both! {
+    mysql_tells_all_it_holds: tells_all_it_holds, MYSQL;
+    mysql_gives_every_value_whole: gives_every_value_whole, MYSQL;
+    mysql_brings_the_rows_as_they_come_and_stops: brings_the_rows_as_they_come_and_stops, MYSQL;
+    mysql_says_what_is_wrong_and_where: says_what_is_wrong_and_where, MYSQL;
+    mysql_lets_nothing_be_written: lets_nothing_be_written, MYSQL;
+    mariadb_tells_all_it_holds: tells_all_it_holds, MARIADB;
+    mariadb_gives_every_value_whole: gives_every_value_whole, MARIADB;
+    mariadb_brings_the_rows_as_they_come_and_stops: brings_the_rows_as_they_come_and_stops, MARIADB;
+    mariadb_says_what_is_wrong_and_where: says_what_is_wrong_and_where, MARIADB;
+    mariadb_lets_nothing_be_written: lets_nothing_be_written, MARIADB;
+}

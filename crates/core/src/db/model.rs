@@ -42,6 +42,10 @@ pub struct Connection {
     pub tls: Tls,
     /// A file with the authorities to trust.
     pub authority: Option<String>,
+    /// The hosts are asked of the DNS (`mongodb+srv://`).
+    pub srv: bool,
+    /// The database that knows the user (Mongo); `admin` when it is empty.
+    pub auth: String,
 }
 
 /// A table by its schema (a database for MySQL, empty for SQLite and Mongo)

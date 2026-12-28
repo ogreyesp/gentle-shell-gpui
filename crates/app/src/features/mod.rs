@@ -8,6 +8,9 @@ pub mod bots;
 pub mod browser;
 pub mod canvas;
 pub mod command_center;
+// Its screen comes apart.
+#[allow(dead_code)]
+pub mod database;
 pub mod devices;
 pub mod diagnostics;
 pub mod docs;
