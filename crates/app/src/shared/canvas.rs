@@ -237,6 +237,20 @@ impl Canvas {
         }
     }
 
+    /// Ease to where `part` is in the middle, at `zoom`.
+    pub fn show(&mut self, part: Rect, zoom: f32, rem: Pixels, cx: &App) {
+        if let Some(target) = self.target_at(part, zoom, rem) {
+            self.keep();
+            self.fitted_for = Some(self.bounds.get().size);
+            self.ease_to(target, cx);
+        }
+    }
+
+    /// The view stays where it is: a resize no longer refits.
+    pub fn keep(&mut self) {
+        self.touched = true;
+    }
+
     /// The zoom buttons: around the canvas' center, from where a running
     /// tween was heading.
     pub fn zoom_center(&mut self, factor: f32, rem: Pixels, cx: &App) {

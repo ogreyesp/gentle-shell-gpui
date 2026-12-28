@@ -224,7 +224,7 @@ fn mermaid_title(out: &mut String, title: &str) {
 
 /// A Mermaid `flowchart` id for each of `ids`: letters, digits and `_`,
 /// prefixed so none is a keyword (`end`, `graph`), unique.
-fn mermaid_ids<'a>(prefix: &str, ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+pub(crate) fn mermaid_ids<'a>(prefix: &str, ids: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for id in ids {
         let clean: String = id
@@ -340,7 +340,7 @@ pub fn mermaid(d: &Diagram, title: &str) -> String {
 
 // ── SVG ───────────────────────────────────────────────────────────────────
 
-fn xml(text: &str) -> String {
+pub(crate) fn xml(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -357,7 +357,7 @@ fn xml(text: &str) -> String {
 }
 
 /// `text` cut to `max` characters for a fixed-size box.
-fn fit(text: &str, max: usize) -> String {
+pub(crate) fn fit(text: &str, max: usize) -> String {
     super::diagram::truncate(text, max)
 }
 
@@ -393,7 +393,7 @@ fn wrap(text: &str, width: usize, lines: usize) -> Vec<String> {
     out
 }
 
-fn svg_open(out: &mut String, w: f32, h: f32, palette: &Palette) {
+pub(crate) fn svg_open(out: &mut String, w: f32, h: f32, palette: &Palette) {
     let _ = writeln!(
         out,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.0}" height="{h:.0}" viewBox="0 0 {w:.0} {h:.0}" font-family="{}">"#,
@@ -414,7 +414,7 @@ fn tone(palette: &Palette, i: usize) -> &str {
 }
 
 /// A diagram element's named color in the palette.
-fn tint(palette: &Palette, tint: Tint) -> &str {
+pub(crate) fn tint(palette: &Palette, tint: Tint) -> &str {
     // `tints` follows `Tint::ALL`, the declaration order.
     &palette.tints[tint as usize]
 }
@@ -1191,7 +1191,7 @@ pub fn sequence_mermaid(seq: &Sequence, title: &str) -> String {
 
 /// A Mermaid `erDiagram` word (entity names and attribute types): letters,
 /// digits, `_`, `-` and the brackets of `varchar(255)` / `text[]`.
-fn mermaid_word(text: &str, fallback: &str) -> String {
+pub(crate) fn mermaid_word(text: &str, fallback: &str) -> String {
     let word: String = text
         .trim()
         .chars()
