@@ -558,9 +558,9 @@ fn the_sidebars_plus_opens_the_one_of_its_workspace(cx: &mut TestAppContext) {
         ws.open_workspace_add_menu(0, at, window, cx)
     });
     t.settle();
-    // New agent, New terminal, Continue last session, this one, and the
-    // databases last.
-    t.cx.simulate_keystrokes("up up enter");
+    // New agent, New terminal, Continue last session, the library, and this
+    // one last.
+    t.cx.simulate_keystrokes("up enter");
     t.settle();
     assert!(t.pane().is_some(), "the project's screen");
     let root = t.ws.read_with(&t.cx, |ws, _| ws.spaces[0].root.clone());

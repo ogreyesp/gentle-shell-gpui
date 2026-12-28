@@ -21,7 +21,7 @@ use super::diagram::{DiagramEvent, DiagramView};
 use super::drivers::{self, Database, Secret};
 use super::kept::{self, Kept, Section, Work};
 use super::link::{Leaving, Link};
-use super::{secrets, store};
+use super::{AskTo, secrets, store};
 use crate::features::table_viewer;
 use crate::shared::{data_dir, language, ui};
 
@@ -49,8 +49,8 @@ const LEAVES: Duration = Duration::from_secs(2);
 pub enum DatabaseEvent {
     /// Move it to a window of its own.
     ToWindow,
-    /// Bring it back to a pane.
-    ToPane,
+    /// Bring it back to the main window.
+    ToMain,
     /// Leave this text in a composer for the user to finish. Never send it.
     Ask(String),
 }
@@ -58,7 +58,9 @@ pub enum DatabaseEvent {
 /// Where it is drawn: one place at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    Pane,
+    /// Over the panes of the main window.
+    Main,
+    /// In a window of its own.
     Window,
 }
 
@@ -182,6 +184,8 @@ pub struct DatabaseView {
     data: Option<PathBuf>,
     focus: FocusHandle,
     place: Place,
+    /// Who a question about the rows goes to.
+    ask_to: AskTo,
     connections: Vec<Connection>,
     shown: Shown,
     open: HashMap<String, Open>,
@@ -244,7 +248,8 @@ impl DatabaseView {
             doors,
             data,
             focus: cx.focus_handle(),
-            place: Place::Pane,
+            place: Place::Main,
+            ask_to: AskTo::default(),
             connections,
             shown: if there { Shown::Work } else { Shown::List },
             open: HashMap::new(),
@@ -271,6 +276,17 @@ impl DatabaseView {
     pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
         self.place = place;
         cx.notify();
+    }
+
+    /// A question about the rows goes there: they say so before it is made.
+    pub fn set_ask_to(&mut self, to: AskTo, cx: &mut Context<Self>) {
+        if self.ask_to == to {
+            return;
+        }
+        for rows in self.open.values_mut().flat_map(Open::all_rows) {
+            rows.set_ask_to(&to, cx);
+        }
+        self.ask_to = to;
     }
 
     // ── What is kept ────────────────────────────────────────────────────────

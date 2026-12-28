@@ -136,8 +136,9 @@ impl Workspace {
         if !window.is_window_active() || self.overlay.is_some() {
             return None;
         }
-        if self.home.is_some() {
-            let (view, _) = self.command_center.as_ref()?;
+        if let Some((home, _)) = self.home {
+            let shown = self.command_center.as_ref();
+            let (view, _) = shown.filter(|_| home == Home::CommandCenter)?;
             return match view.read(cx).reading(window, cx)? {
                 SessionKey::Pane(pane) => Some(pane),
                 _ => None,
@@ -295,7 +296,7 @@ impl Workspace {
         let (tabs, shown) = self
             .space()
             .map_or((&[][..], 0), |space| (&space.tabs[..], space.active));
-        // The Command center is the selection while it shows.
+        // The home is the selection while it shows.
         let shown = self.home.is_none().then_some(shown);
         let weak = cx.entity().downgrade();
         // Drawn in the chosen order; `i` stays the tab's own position, which
@@ -1228,8 +1229,10 @@ impl Workspace {
     }
 
     pub(super) fn render_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.home.is_some() {
-            return self.render_command_center(cx);
+        match self.home {
+            Some((Home::CommandCenter, _)) => return self.render_command_center(cx),
+            Some((Home::Databases, _)) => return self.render_databases(cx),
+            None => {}
         }
         match self.tab() {
             Some(tab) => match tab.built_tree() {
@@ -1277,8 +1280,8 @@ pub(super) fn title_button(id: &'static str, icon: IconName) -> ActionButton {
     ActionButton::new(id).ghost().xsmall().icon(Icon::new(icon))
 }
 
-/// The new-tab menu (Agent, Terminal, Canvas, Library, Project, Databases,
-/// Tower), shared by the title bar's + and the vertical navigator's.
+/// The new-tab menu (Agent, Terminal, Canvas, Library, Project, Tower),
+/// shared by the title bar's + and the vertical navigator's.
 pub(super) fn new_tab_menu(
     menu: PopupMenu,
     weak: WeakEntity<Workspace>,
@@ -1291,8 +1294,7 @@ pub(super) fn new_tab_menu(
         })
     };
     let (agent, terminal, canvas) = (weak.clone(), weak.clone(), weak.clone());
-    let (library, project) = (weak.clone(), weak.clone());
-    let (databases, tower) = (weak.clone(), weak);
+    let (library, project, tower) = (weak.clone(), weak.clone(), weak);
     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
@@ -1351,17 +1353,6 @@ pub(super) fn new_tab_menu(
             )
             .on_click(move |_, window, cx| {
                 let _ = project.update(cx, |this, cx| this.open_shown_project(window, cx));
-            }),
-        )
-        .item(
-            item(
-                PaneKind::Database.icon(),
-                language::text(cx, "workspace.new_tab.databases"),
-                language::text(cx, "workspace.new_tab.databases_why"),
-                None,
-            )
-            .on_click(move |_, window, cx| {
-                let _ = databases.update(cx, |this, cx| this.open_databases(window, cx));
             }),
         )
         .item(

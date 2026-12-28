@@ -67,6 +67,12 @@ impl Rows {
         self.end.is_none()
     }
 
+    pub fn set_ask_to(&self, to: &AskTo, cx: &mut App) {
+        if let Some(view) = &self.view {
+            view.update(cx, |view, cx| view.set_ask_to(to.clone(), cx));
+        }
+    }
+
     fn is_of(&self, view: &Entity<TableView>) -> bool {
         self.view.as_ref() == Some(view)
     }
@@ -365,6 +371,7 @@ impl DatabaseView {
             return;
         }
         let mut sink = None;
+        let ask_to = self.ask_to.clone();
         let view = cx.new(|cx| {
             let name = SharedString::from(title.clone());
             let opened = |told| {
@@ -373,6 +380,7 @@ impl DatabaseView {
                 table
             };
             let mut view = TableView::of_result(name, opened, cx);
+            view.set_ask_to(ask_to, cx);
             view.set_panel(settings::summary(cx), cx);
             view
         });

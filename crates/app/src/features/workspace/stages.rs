@@ -699,7 +699,7 @@ impl Workspace {
                         // The user picks on a page they can see: the Command
                         // center would hide it.
                         if matches!(op, Op::Pick { .. }) {
-                            self.leave_command_center(window, cx);
+                            self.leave_home(window, cx);
                             self.set_stage_shown(id, true, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();
@@ -1474,7 +1474,7 @@ fn tray_panel(
               cx: &mut Context<PopoverState>| {
             state.dismiss(window, cx);
             let _ = workspace.update(cx, |this, cx| {
-                this.leave_command_center(window, cx);
+                this.leave_home(window, cx);
                 match id {
                     Some(id) => this.set_stage_shown(id, true, window, cx),
                     None => this.new_page(window, cx),
@@ -1585,7 +1585,7 @@ fn tray_panel(
                             .on_click(move |_, window, cx| {
                                 let _ = toggle.update(cx, |this, cx| {
                                     if !shown {
-                                        this.leave_command_center(window, cx);
+                                        this.leave_home(window, cx);
                                     }
                                     this.set_stage_shown(id, !shown, window, cx)
                                 });

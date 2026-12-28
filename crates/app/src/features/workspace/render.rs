@@ -288,6 +288,7 @@ impl Render for Workspace {
             tab.state.set_focused(inside);
         }
         self.note_used_pane();
+        self.tell_who_is_asked(cx);
         self.sync_sidebar_cwd(cx);
         self.sync_docked(window, cx);
         let has_files_sidebar = self.sidebar.is_some();
@@ -331,9 +332,10 @@ impl Render for Workspace {
             motion.settled_at = motion.requested_at;
             motion.turned_on = false;
         }
-        // The Command center hides the web pages, and the tools not asked for
-        // there (the plan leaves them out).
+        // The home hides the web pages, and the tools not asked for there (the
+        // plan leaves them out).
         let at_home = self.home.is_some();
+        let at_command_center = self.shows_home(Home::CommandCenter);
         let maximized = if at_home {
             None
         } else {
@@ -398,11 +400,11 @@ impl Render for Workspace {
         {
             self.read_notices_of(id, cx);
         }
-        if !at_home && let Some((view, _)) = &self.command_center {
+        if !at_command_center && let Some((view, _)) = &self.command_center {
             view.update(cx, |view, cx| view.hidden(cx));
         }
         crate::features::session::command_center::command_center_shows(
-            at_home && self.overlay.is_none(),
+            at_command_center && self.overlay.is_none(),
             window,
             cx,
         );

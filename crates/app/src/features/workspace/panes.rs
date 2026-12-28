@@ -486,8 +486,7 @@ impl Workspace {
             PaneKind::Project => factories.project,
             PaneKind::Artifacts => factories.artifacts,
             PaneKind::Table => factories.table,
-            PaneKind::Database => factories.database,
-            PaneKind::Agent | PaneKind::Surface | PaneKind::Browser => None,
+            PaneKind::Agent | PaneKind::Surface | PaneKind::Database | PaneKind::Browser => None,
         };
         let Some(factory) = factory else {
             window.push_notification(
@@ -606,7 +605,6 @@ impl Workspace {
         self.follow_project(id, window, cx);
         self.follow_library(id, window, cx);
         self.follow_table(id, window, cx);
-        self.follow_databases(id, window, cx);
         Some(id)
     }
 
@@ -906,8 +904,9 @@ impl Workspace {
             // Register the pane before starting its backend. Activation
             // starts shown agents after the new tab has been inserted.
             PaneKind::Agent => Some(self.new_agent_pane(target, prompt, resume, false, window, cx)),
-            // Only an existing stage or surface can become one.
-            PaneKind::Browser | PaneKind::Surface => None,
+            // Only an existing stage or surface can become one; the databases
+            // are no pane any more.
+            PaneKind::Browser | PaneKind::Surface | PaneKind::Database => None,
             PaneKind::Terminal
             | PaneKind::File
             | PaneKind::History
@@ -915,8 +914,7 @@ impl Workspace {
             | PaneKind::Tower
             | PaneKind::Project
             | PaneKind::Artifacts
-            | PaneKind::Table
-            | PaneKind::Database => self.new_factory_pane(kind, target, window, cx),
+            | PaneKind::Table => self.new_factory_pane(kind, target, window, cx),
         }
     }
 
@@ -965,7 +963,7 @@ impl Workspace {
             instead
         };
         let id = match saved.kind {
-            PaneKind::Browser => return None,
+            PaneKind::Browser | PaneKind::Database => return None,
             PaneKind::Surface => return self.restore_surface_pane(saved, window, cx),
             PaneKind::Agent => {
                 // Kept too when its file isn't there: `SessionView::start` says
@@ -1031,15 +1029,6 @@ impl Workspace {
                 }
                 let cwd = saved.cwd.clone();
                 return self.new_factory_pane_at(PaneKind::Artifacts, cwd, &root, window, cx);
-            }
-            // One for the app: what it had open is in the app's folder.
-            PaneKind::Database => {
-                PaneFactories::get(cx).database.as_ref()?;
-                if self.has_databases() {
-                    return None;
-                }
-                let cwd = saved.cwd.clone();
-                return self.new_factory_pane_at(PaneKind::Database, cwd, &root, window, cx);
             }
             PaneKind::Tower => {
                 PaneFactories::get(cx).tower.as_ref()?;
@@ -1214,6 +1203,9 @@ impl Workspace {
         if self.pane_mode {
             self.pane_mode_focus.focus(window, cx);
             return;
+        }
+        if self.shows_databases() {
+            return self.focus_databases(window, cx);
         }
         // A machine chosen there is drawn in its place.
         if self.home.is_some()
@@ -1401,14 +1393,13 @@ impl Workspace {
                     return;
                 }
                 // Neither a browser page nor a surface is created by
-                // duplicating an existing one, a folder has one project
-                // screen and one library, and the app one of databases.
+                // duplicating an existing one, and a folder has one project
+                // screen and one library.
                 let kind = match pane.item.kind {
                     PaneKind::Browser
                     | PaneKind::Surface
                     | PaneKind::Project
-                    | PaneKind::Artifacts
-                    | PaneKind::Database => PaneKind::Agent,
+                    | PaneKind::Artifacts => PaneKind::Agent,
                     kind => kind,
                 };
                 let target = match (kind, &pane.path) {
@@ -2336,9 +2327,8 @@ impl Workspace {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             // Closing the last tab leaves an empty workspace with no pane to
-            // own the keyboard, and the Command center shows none: keep the
-            // root handle focused so the window-level shortcuts stay
-            // reachable there.
+            // own the keyboard, and the home shows none: keep the root handle
+            // focused so the window-level shortcuts stay reachable there.
             if space == self.current {
                 self.focus_active(window, cx);
             }

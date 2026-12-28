@@ -36,7 +36,6 @@ pub(super) enum SpaceMenuItem {
     NewTowerTab,
     Library,
     Project,
-    Databases,
     NewWorkspace,
     Delete,
 }
@@ -56,7 +55,6 @@ impl SpaceMenuItem {
             Self::NewTowerTab => ("workspace.menu.new_tower_tab", IconName::Building2),
             Self::Library => ("workspace.menu.library", PaneKind::Artifacts.icon()),
             Self::Project => ("workspace.menu.project", PaneKind::Project.icon()),
-            Self::Databases => ("workspace.menu.databases", PaneKind::Database.icon()),
             Self::NewWorkspace => ("workspace.menu.new_workspace", IconName::FolderPlus),
             Self::Delete => ("workspace.menu.delete", IconName::Trash),
         };
@@ -89,15 +87,14 @@ pub(super) fn deferred_item(
 
 /// The items of a workspace's `+` menu ([`Workspace::open_add_menu`]):
 /// without `terminal` New terminal isn't offered; without `resume`,
-/// Continue last session shows greyed; without `library`, `project` or
-/// `databases` (another machine's) that screen isn't offered.
+/// Continue last session shows greyed; without `library` or `project`
+/// (another machine's) that screen isn't offered.
 pub(super) struct AddMenu {
     pub agent: AddMenuAction,
     pub terminal: Option<AddMenuAction>,
     pub resume: Option<AddMenuAction>,
     pub library: Option<AddMenuAction>,
     pub project: Option<AddMenuAction>,
-    pub databases: Option<AddMenuAction>,
 }
 
 /// Where a workspace menu was opened from: the inline rename field draws in
@@ -238,18 +235,13 @@ impl Workspace {
                     this.open_space_project(index, window, cx);
                 }
             })),
-            databases: Some(Rc::new(move |this, window, cx| {
-                if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
-                    this.open_space_databases(index, window, cx);
-                }
-            })),
         };
         self.open_add_menu("workspace-add-menu", position, actions, window, cx);
     }
 
     /// A workspace's `+` menu, local or on another machine: New agent, New
     /// terminal (when `actions` has one), Continue last session (greyed
-    /// without one), its library, what its project loads and the databases (when `actions`
+    /// without one), its library and what its project loads (when `actions`
     /// has them). An item closes the menu, then acts once the popup's event
     /// dispatch is left (it may construct a session and its backend).
     pub(super) fn open_add_menu(
@@ -275,7 +267,6 @@ impl Workspace {
                     resume,
                     library,
                     project,
-                    databases,
                 } = actions;
                 let new_agent = item(
                     "workspace.menu.new_agent",
@@ -304,7 +295,6 @@ impl Workspace {
                 let screens = [
                     (SpaceMenuItem::Library, library),
                     (SpaceMenuItem::Project, project),
-                    (SpaceMenuItem::Databases, databases),
                 ];
                 for (screen, action) in screens {
                     if action.is_some() {
@@ -357,7 +347,6 @@ impl Workspace {
         let canvas = weak.clone();
         let tower = weak.clone();
         let (library, project) = (weak.clone(), weak.clone());
-        let databases = weak.clone();
         let new_space = weak.clone();
         let delete = weak;
         let menu = menu
@@ -471,14 +460,6 @@ impl Workspace {
                 .on_click(move |_, window, cx| {
                     let _ =
                         project.update(cx, |this, cx| this.open_space_project(index, window, cx));
-                }),
-        )
-        .item(
-            SpaceMenuItem::Databases
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = databases
-                        .update(cx, |this, cx| this.open_space_databases(index, window, cx));
                 }),
         )
         .separator()

@@ -84,8 +84,8 @@ pub enum PaneKind {
     /// A table ([`crate::features::table_viewer::TableView`]); the pane's path
     /// is its file, or the app's copy of a table of a conversation.
     Table,
-    /// The user's databases ([`crate::features::database::DatabaseView`]):
-    /// one screen for the app.
+    /// The databases, only in what an older version saved: they are a screen
+    /// of the window by now, and `workspace/databases.rs` takes these out.
     Database,
     /// A live browser stage; never part of a saved workspace.
     #[serde(skip)]
@@ -155,8 +155,6 @@ pub struct PaneFactories {
     pub artifacts: Option<PaneFactory>,
     /// The viewer of a table in a file.
     pub table: Option<PaneFactory>,
-    /// The databases; the folder is only where its tab goes.
-    pub database: Option<PaneFactory>,
 }
 
 impl Global for PaneFactories {}

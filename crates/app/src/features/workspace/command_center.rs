@@ -1,6 +1,7 @@
-//! The Command center as the window's home: when it shows, its entry in the
-//! navigators and what leaves it. While it shows [`Workspace::tab`] is none,
-//! so nothing acts on the tab behind it.
+//! The window's home, what shows in the place of the tabs: the Command center
+//! or the databases ([`Home`]). When it shows and what leaves it; and the
+//! Command center's entry in the navigators. While it shows
+//! [`Workspace::tab`] is none, so nothing acts on the tab behind it.
 
 use std::time::Instant;
 
@@ -28,21 +29,57 @@ pub(super) enum Entry {
 }
 
 impl Workspace {
-    /// Show the Command center in the place of the shown tab, which stays as
-    /// it is behind it.
-    pub(super) fn show_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A tab that was never shown is none the user came from.
-        let from = self.home.is_none().then(|| {
-            let tab = self.tab().filter(|tab| tab.is_built())?;
-            let keyboard = window.focused(cx);
-            Some((tab.id, keyboard.map(|keyboard| keyboard.downgrade())))
-        });
+    /// Show `home` in the place of the shown tab, which stays as it is behind
+    /// it. Its screen is made already.
+    pub(super) fn show_home(&mut self, home: Home, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popups(window, cx);
         self.clear_tab_selection(cx);
         self.finish_workspace_rename(true, window, cx);
         self.pane_mode = false;
         self.take_pane_mode_card(cx);
-        self.home = Some(Instant::now());
+        self.home = Some((home, Instant::now()));
+        // One selection: what shows there, not a machine.
+        self.selected_machine = None;
+        // A web page may own the keyboard.
+        crate::features::browser::reclaim_keyboard(window);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn shows_home(&self, home: Home) -> bool {
+        self.home.is_some_and(|(shown, _)| shown == home)
+    }
+
+    /// The tab on screen and who has the keyboard, to go back to. One that was
+    /// never shown is none the user came from.
+    pub(super) fn shown_now(&self, window: &Window, cx: &App) -> Option<CameFrom> {
+        let tab = self.tab().filter(|tab| tab.is_built())?;
+        let keyboard = window.focused(cx);
+        Some((tab.id, keyboard.map(|keyboard| keyboard.downgrade())))
+    }
+
+    /// Show that tab again, with the keyboard where it was; nothing changes
+    /// once it is closed.
+    pub(super) fn go_back_to(
+        &mut self,
+        (tab, keyboard): CameFrom,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_to_tab(tab, window, cx);
+        let keyboard = keyboard.and_then(|keyboard| keyboard.upgrade());
+        if let Some(keyboard) = keyboard.filter(|_| self.home.is_none()) {
+            keyboard.focus(window, cx);
+        }
+    }
+
+    /// Show the Command center in the place of what shows.
+    pub(super) fn show_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let from = match self.home {
+            None => Some(self.shown_now(window, cx)),
+            Some((Home::Databases, _)) => self.databases.tab_behind(),
+            Some((Home::CommandCenter, _)) => None,
+        };
         self.make_command_center(window, cx);
         self.sync_command_center(cx);
         if let Some((view, _)) = &self.command_center {
@@ -53,12 +90,7 @@ impl Workspace {
                 view.shown(window, cx)
             });
         }
-        // One selection: the Command center, not a machine.
-        self.selected_machine = None;
-        // A web page may own the keyboard.
-        crate::features::browser::reclaim_keyboard(window);
-        self.focus_active(window, cx);
-        cx.notify();
+        self.show_home(Home::CommandCenter, window, cx);
     }
 
     /// Its screen, made the first time.
@@ -221,18 +253,13 @@ impl Workspace {
     /// Show the Command center, or go back from it to the tab the user came
     /// from, with the keyboard where it was. With that one closed, it stays.
     pub(super) fn toggle_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.home.is_none() || self.selected_machine.is_some() {
+        if !self.shows_home(Home::CommandCenter) || self.selected_machine.is_some() {
             self.show_command_center(window, cx);
             return;
         }
         let view = self.command_center.as_ref().map(|(view, _)| view);
-        let Some((tab, keyboard)) = view.and_then(|view| view.read(cx).came_from.clone()) else {
-            return;
-        };
-        self.go_to_tab(tab, window, cx);
-        let keyboard = keyboard.and_then(|keyboard| keyboard.upgrade());
-        if let Some(keyboard) = keyboard.filter(|_| self.home.is_none()) {
-            keyboard.focus(window, cx);
+        if let Some(from) = view.and_then(|view| view.read(cx).came_from.clone()) {
+            self.go_back_to(from, window, cx);
         }
     }
 
@@ -559,27 +586,27 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A page is to be seen, and pages show over the tabs only: go back from
-    /// the Command center to the tab it was on.
-    pub(super) fn leave_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The tabs are to be seen (a page shows over them only): back to the one
+    /// there is.
+    pub(super) fn leave_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.home.take().is_some() {
             let active = self.space().map_or(0, |space| space.active);
             self.activate(active, window, cx);
         }
     }
 
-    /// Whether the Command center hides a tool last asked for at `asked`:
+    /// Whether the home hides a tool last asked for at `asked`:
     /// those open when it came on screen, not one asked for there. Hiding
     /// closes nothing: the tool is back with the tabs.
     pub(super) fn home_hides(&self, asked: Option<Instant>) -> bool {
-        self.home.is_some_and(|since| asked <= Some(since))
+        self.home.is_some_and(|(_, since)| asked <= Some(since))
     }
 
     pub(super) fn home_hides_devices(&self, cx: &App) -> bool {
         self.home_hides(Some(self.devices.read(cx).requested_at()))
     }
 
-    /// Whether the right tool is on, and the Command center doesn't hide it.
+    /// Whether the right tool is on, and the home doesn't hide it.
     pub(super) fn right_tool_on(&self) -> bool {
         self.sidebar_visible && !self.home_hides(self.files_sidebar_motion.requested_at)
     }
@@ -605,7 +632,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // One selection: a machine chosen while it shows is it.
-        let shown = self.home.is_some() && self.selected_machine.is_none();
+        let shown = self.shows_home(Home::CommandCenter) && self.selected_machine.is_none();
         let needs_you = self.sessions_needing_you(cx);
         let name = language::text(cx, "command_center.name");
         let label = if needs_you > 0 {

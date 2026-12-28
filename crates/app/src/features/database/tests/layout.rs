@@ -1,5 +1,6 @@
 //! It lays itself out by the width it gets, at every size of the interface.
 
+use super::super::AskTo;
 use super::*;
 
 /// Whole inside the window, and with nothing over them.
@@ -30,6 +31,10 @@ fn what_is_needed_is_in_sight_at_every_width(cx: &mut TestAppContext) {
     s.new_query("SELECT * FROM pedidos WHERE total > 100 ORDER BY total DESC");
     s.click("database-run");
     s.until("its rows", |s| s.cells().len() == 3);
+    let title = "Una conversación con un título mucho más largo que su sitio";
+    let to = AskTo::Conversation(title.into());
+    s.view.update(&mut s.cx, |view, cx| view.set_ask_to(to, cx));
+    assert_eq!(s.says("table-ask-to"), format!("Para «{title}»"));
     for zoom in ZOOMS {
         s.zoom(zoom);
         for width in WIDTHS {
@@ -49,6 +54,7 @@ fn what_is_needed_is_in_sight_at_every_width(cx: &mut TestAppContext) {
                 width,
                 &["database-run", "database-limit", "database-history"],
             );
+            in_sight(&mut s, width, &["table-ask", "table-ask-to"]);
             assert!(s.at("database-editor").size.height >= px(48.), "{width}");
             assert!(s.shows("table"), "{width} {zoom}");
         }

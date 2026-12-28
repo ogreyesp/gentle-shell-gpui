@@ -210,7 +210,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The tab behind the Command center isn't the one on screen.
+        // The tab behind the home isn't the one on screen.
         let Some(active) = self
             .space()
             .filter(|_| self.home.is_none())
@@ -313,7 +313,7 @@ impl Workspace {
         // A page that was clicked has the keyboard, though the composer kept
         // the app's focus.
         crate::features::browser::reclaim_keyboard(window);
-        if self.home.is_some()
+        if self.shows_home(Home::CommandCenter)
             && self.selected_machine.is_none()
             && let Some((view, _)) = &self.command_center
         {

@@ -24,7 +24,7 @@ pub(crate) mod tests;
 mod view;
 mod window;
 
-pub use view::{Place, TableData, TableEvent, TableView, Told};
+pub use view::{AskTo, Place, TableData, TableEvent, TableView, Told};
 pub use window::{close as close_window, open as open_window};
 
 /// Read what the app keeps of it, and clean what nobody needs any more.

@@ -27,6 +27,8 @@ const TINY: f32 = 420.;
 const PANEL: f32 = 320.;
 const PANEL_OVER: f32 = 340.;
 const IN_SIGHT: f32 = 48.;
+/// The title of the conversation asked, at most.
+const TO: f32 = 220.;
 /// The chips take this much of the height, at most.
 const CHIPS: f32 = 92.;
 
@@ -530,8 +532,20 @@ impl TableView {
             language::text(cx, "tables.ask"),
             true,
         )
-        .disabled(busy || self.ask_goes(cx).is_none())
+        .disabled(busy || self.ask_to == AskTo::Nobody || self.ask_goes(cx).is_none())
         .on_click(cx.listener(|this, _, _, cx| this.ask_agent(cx)));
+        let to = match &self.ask_to {
+            AskTo::Unsaid => None,
+            AskTo::Nobody => Some(language::text(cx, "tables.ask.to.nobody")),
+            AskTo::Conversation(title) => Some(said(cx, "tables.ask.to", &[("title", title)])),
+        };
+        let to = to.map(|to| {
+            let whole = SharedString::from(to.clone());
+            quiet("table-ask-to", to)
+                .max_w(rems(TO / 16.))
+                .truncate()
+                .tooltip(move |window, cx| ui::tooltip(whole.clone()).build(window, cx))
+        });
         let unselect = (picked > 0).then(|| {
             ui::tab_stop(
                 ActionButton::new("table-unselect")
@@ -578,6 +592,7 @@ impl TableView {
         bar.children(selected)
             .children(copy)
             .child(ask)
+            .children(to)
             .children(unselect)
             .children(goes)
             .child(div().flex_1())

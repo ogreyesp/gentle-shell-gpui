@@ -288,7 +288,7 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
         PaneKind::Artifacts => "workspace.pane_kind.artifacts",
         PaneKind::Surface => "workspace.pane_kind.surface",
         PaneKind::Table => "workspace.pane_kind.table",
-        PaneKind::Database => "workspace.pane_kind.database",
+        PaneKind::Database => "database.title",
         PaneKind::Browser => "workspace.pane_kind.browser",
     };
     language::text(cx, key)
@@ -325,7 +325,7 @@ impl Workspace {
     }
 
     /// Whether workspace `index` is the selection. While a machine is
-    /// selected, or the Command center shows, none is: there is one.
+    /// selected, or the home shows, none is: there is one.
     pub(super) fn workspace_selected(&self, index: usize) -> bool {
         index == self.current && self.selected_machine.is_none() && self.home.is_none()
     }

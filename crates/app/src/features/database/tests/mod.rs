@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
@@ -15,7 +16,8 @@ use gentle_core::db::model::{
 };
 use gentle_core::table_query::{Column, Kind};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size,
+    App, AppContext as _, Bounds, Entity, Global, Modifiers, Pixels, TestAppContext,
+    VisualTestContext, px, size,
 };
 
 use super::drivers::{Database, Secret};
@@ -162,6 +164,17 @@ pub(crate) struct Fake {
 
 struct Opened(Arc<Fake>);
 
+/// See [`Fake::is_the_one`].
+struct TheOne(Arc<Fake>, PathBuf);
+
+impl Global for TheOne {}
+
+pub(super) fn the_one(cx: &mut App) -> Option<Entity<DatabaseView>> {
+    let TheOne(fake, data) = cx.try_global()?;
+    let (doors, data) = (fake.doors(), data.clone());
+    Some(cx.new(|cx| DatabaseView::with(doors, Some(data), cx)))
+}
+
 impl Fake {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -254,6 +267,12 @@ impl Fake {
         *self.held_catalog.lock().unwrap() = false;
         *self.held.lock().unwrap() = false;
         self.wake.notify_all();
+    }
+
+    /// The databases that open from now on are this one, with their files in
+    /// `data`.
+    pub fn is_the_one(self: &Arc<Self>, data: &std::path::Path, cx: &mut App) {
+        cx.set_global(TheOne(self.clone(), data.to_owned()));
     }
 
     pub fn ran(&self) -> Vec<String> {

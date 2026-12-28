@@ -17,7 +17,7 @@ pub(super) struct Projects {
     /// Those in a window of their own.
     windows: Vec<InWindow>,
     /// The panes that had the keyboard, the last one first.
-    used: Vec<PaneId>,
+    pub(super) used: Vec<PaneId>,
     /// What each screen asks, heard until it is gone: one closed while it
     /// writes its switches tells how that went after its place is.
     heard: Vec<(WeakEntity<ProjectView>, Subscription)>,

@@ -214,26 +214,25 @@ impl DatabaseView {
             }
         }
         let (go, icon, event) = match self.place {
-            Place::Pane => (
+            Place::Main => (
                 "database-to-window",
                 IconName::PictureInPicture2,
                 DatabaseEvent::ToWindow,
             ),
             Place::Window => (
-                "database-to-pane",
+                "database-to-main",
                 IconName::Columns2,
-                DatabaseEvent::ToPane,
+                DatabaseEvent::ToMain,
             ),
         };
         let label = match self.place {
-            Place::Pane => language::text(cx, "tables.open_window"),
+            Place::Main => language::text(cx, "tables.open_window"),
             Place::Window => language::text(cx, "tables.back_to_pane"),
         };
         ways.push(
             button(go, icon, label)
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
         );
-        ways.extend(crate::shared::pane::close_button(cx.entity_id(), cx));
         ui::screen_header()
             .flex_none()
             .when(fit.narrow, |d| d.px_3().py_2().flex_wrap().gap_2())

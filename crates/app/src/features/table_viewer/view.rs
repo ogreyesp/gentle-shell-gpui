@@ -62,6 +62,18 @@ pub enum Place {
     Window,
 }
 
+/// Who a question about its rows goes to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AskTo {
+    /// The conversation it is from or the one in front: nothing to say.
+    #[default]
+    Unsaid,
+    /// There is no conversation.
+    Nobody,
+    /// The one called so.
+    Conversation(SharedString),
+}
+
 /// How the table tells its reading, from any thread.
 pub type Told = Box<dyn Fn(Progress) + Send>;
 
@@ -145,6 +157,7 @@ pub struct TableView {
     /// Its rows are what a query of a database gave: nothing here asks for
     /// them again.
     result: bool,
+    ask_to: AskTo,
     stage: Stage,
     /// The per cent read, when it is known.
     percent: Option<u8>,
@@ -234,6 +247,7 @@ impl TableView {
             grid: grid::Grid::new(path.is_some(), cx),
             path,
             result: false,
+            ask_to: AskTo::default(),
             stage: Stage::Opening,
             percent: None,
             changed: false,
@@ -296,6 +310,12 @@ impl TableView {
     /// What a table of a conversation is called: a file has its own name.
     pub fn name(&mut self, title: SharedString, cx: &mut Context<Self>) {
         self.title = title;
+        cx.notify();
+    }
+
+    /// It says beside the button who a question goes to.
+    pub fn set_ask_to(&mut self, to: AskTo, cx: &mut Context<Self>) {
+        self.ask_to = to;
         cx.notify();
     }
 

@@ -1,6 +1,6 @@
 //! The databases in a window of their own, for a second monitor: the same
-//! live view their pane had, which the workspace took there, as the viewer of
-//! tables (`table_viewer/window.rs`).
+//! live view the main one had, which the workspace took there, as the viewer
+//! of tables (`table_viewer/window.rs`).
 
 use gpui_kit::component::{TitleBar, v_flex};
 use gpui_kit::*;
@@ -36,7 +36,7 @@ pub fn open(
             Bounds::new(beside.min(&last).max(&screen.origin), size)
         },
     );
-    let title = SharedString::from(language::text(cx, "workspace.pane_kind.database"));
+    let title = SharedString::from(language::text(cx, "database.title"));
     let main = main.window_handle().window_id();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -114,7 +114,7 @@ struct DatabaseWindow {
 
 impl Render for DatabaseWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // On its way back to a pane, only that one draws it.
+        // On its way back to the main window, only that one draws it.
         let here = self.view.read(cx).place() == Place::Window;
         let content = v_flex()
             .size_full()

@@ -196,7 +196,7 @@ workspace/
 ├── closed.rs       # reopening closed panes and tabs where they were
 ├── browser_pane.rs # a browser between its card and a pane; what a pane shows between its place (`Seat`) and a window of its own
 ├── spaces.rs       # named workspaces
-├── command_center.rs # when the Command center shows in place of the tab, its entry in the navigators, what leaves it, the sessions its screen lists, and the ones a message starts or opens behind it (the screen itself: `features/command_center/`)
+├── command_center.rs # what shows in place of the tabs (`Home`: the Command center or the databases) and what leaves it; the Command center's entry in the navigators, the sessions its screen lists, and the ones a message starts or opens behind it (the screen itself: `features/command_center/`)
 ├── all_sessions.rs # every session the app knows, each once (tabs built or not, and what the servers list without a tab), and opening one by its key
 ├── menu.rs         # right-click menus (workspace, tab, empty area) and inline workspace rename
 ├── tabs.rs         # tabs and renaming
@@ -208,7 +208,7 @@ workspace/
 ├── artifacts.rs    # the libraries: one list for each folder, from pane to window and back, and what is opened from them, in a pane or a window
 ├── tables.rs       # the table viewers: one for each file, from pane to window and back, the tables of a conversation and the question about them
 ├── surface_pane.rs # a conversation's surface in a pane: where it goes, what it has while its conversation isn't loaded, restoring it
-├── databases.rs    # the screen of the databases: one for the app, from pane to window and back, and the question about its rows
+├── databases.rs    # the screen of the databases: one for the app, over the panes or in its window, going on behind; taking out what older versions saved of it as a pane, and the question about its rows, to the conversation last shown
 ├── surface_pane.rs # a conversation's surface in a pane: where it goes, waiting for its conversation, restoring it
 ├── view.rs         # title bar, tabs and panes
 └── render.rs       # impl Render
@@ -277,7 +277,7 @@ git/
 project/            # mod.rs: the project's screen (a `PaneKind::Project` pane, or a window of its own); data.rs (reads and writes the files, blocking), view.rs (ProjectView: switches moved, applying, the question of trust; `Files`, the calls it makes, a test's own in tests), view/list.rs (rows, counts and figures, not drawn), view/render.rs, window.rs
 artifacts/          # mod.rs: a project's library (a `PaneKind::Artifacts` pane, or a window of its own); store.rs (its records, one file each, blocking), view.rs (ArtifactsView over a `Library`: the one on disk, or a test's own), view/list.rs (kinds, rows, counts and the looks at what one holds, not drawn), view/render.rs, window.rs; store.rs and store/ (the records on the disk, `kept.rs`: what a conversation has kept and what is on its way there, the pins of before)
 table_viewer/       # mod.rs: the viewer of tables (a `PaneKind::Table` pane, or a window of its own); engine.rs (`open`, the one place that knows who reads the rows), data.rs and data/ (Table on DuckDB, blocking: reading, store, scratch, export), view.rs and view/ (TableView and `TableData`: grid, menus, panel, notes, what is done with the rows), snapshots.rs (the conversations' tables, kept in the data folder), settings.rs (whether the summary opens), window.rs
-database/           # mod.rs: the user's databases (a `PaneKind::Database` pane, or a window of its own); drivers.rs, secrets.rs, store.rs (what leaves the app, blocking), link.rs (a connection's thread), kept.rs, editor.rs, fill.rs (rows to the table viewer), diagram.rs, view.rs and view/ (DatabaseView; `Doors`, the calls it makes, a test's own in tests: connections, form, tree, structure, query, words), window.rs
+database/           # mod.rs: the user's databases (one screen for the app, over the panes or in a window of its own); drivers.rs, secrets.rs, store.rs (what leaves the app, blocking), link.rs (a connection's thread), kept.rs, editor.rs, fill.rs (rows to the table viewer), diagram.rs, view.rs and view/ (DatabaseView; `Doors`, the calls it makes, a test's own in tests: connections, form, tree, structure, query, words), window.rs
 history/            # mod.rs: HistoryView (a `PaneKind::History` pane, the Git pane), scope, paging, filter, selection and its details, the activity strip's read; ops.rs (actions off the UI thread, the inline prompt, confirmations); avatars.rs (authors' pictures: lookup, disk cache); graph.rs (paints a row's lanes), view.rs (header, toolbar, rows and their menus, details, activity strip, hover card, footer)
 
 genui/              # mod.rs: GenUi (surfaces rebuilt from the transcript, live card vs superseded rows, expanded); unsent.rs (edits not sent, kept across restarts); apart.rs (a surface away from its conversation, and its own window); pane.rs (SurfacePane: one in a pane of the workspace); saved.rs (what the library is told of a surface, and what a pane or a window shows of it from there, only to be looked at); store.rs (its files in the data folder); extension.rs + gentle-ui.ts (the Pi extension);

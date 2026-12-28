@@ -477,11 +477,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.is_some() {
+        let covered = self.overlay.is_some();
+        if covered {
             self.close_overlay(window, cx);
         }
         match action {
             PaletteAction::Devices => self.toggle_devices(cx),
+            PaletteAction::Database if self.shows_databases() => {
+                // Under a screen they are asked for, not left.
+                if !covered {
+                    self.leave_databases(window, cx);
+                }
+            }
             PaletteAction::Screen(Screen::Tower) if self.shown_tower().is_some() => {
                 if let Some(id) = self.shown_tower() {
                     self.close_pane(id, window, cx);
@@ -799,7 +806,7 @@ impl Workspace {
         let label = language::text(cx, "workspace.menu.project");
         self.screen_button(
             "rail-project",
-            PaneKind::Project,
+            PaneKind::Project.icon(),
             label,
             self.shows_project(),
             PaletteAction::Project,
@@ -812,7 +819,7 @@ impl Workspace {
         let label = language::text(cx, "workspace.menu.library");
         self.screen_button(
             "rail-artifacts",
-            PaneKind::Artifacts,
+            PaneKind::Artifacts.icon(),
             label,
             self.shows_library(),
             PaletteAction::Library,
@@ -820,12 +827,12 @@ impl Workspace {
         )
     }
 
-    /// The databases, beside what the project loads.
+    /// The databases, of no project: this is their way in, and out.
     fn database_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let label = language::text(cx, "workspace.menu.databases");
+        let label = language::text(cx, "database.title");
         self.screen_button(
             "rail-database",
-            PaneKind::Database,
+            IconName::Database,
             label,
             self.shows_databases(),
             PaletteAction::Database,
@@ -833,11 +840,11 @@ impl Workspace {
         )
     }
 
-    /// The button of a screen that is a pane, `selected` while it shows.
+    /// The button of a screen of the window, `selected` while it shows.
     fn screen_button(
         &self,
         id: &'static str,
-        kind: PaneKind,
+        icon: IconName,
         label: String,
         selected: bool,
         action: PaletteAction,
@@ -867,7 +874,7 @@ impl Workspace {
                 }
                 this.toggle_rail_command(action.clone(), false, window, cx);
             }))
-            .child(Icon::new(kind.icon()))
+            .child(Icon::new(icon))
             .test_support()
             .into_any_element()
     }

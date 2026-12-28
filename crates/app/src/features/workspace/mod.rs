@@ -637,16 +637,27 @@ impl Render for Invisible {
     }
 }
 
+/// What shows in the place of the tabs, over the whole area of the panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Home {
+    CommandCenter,
+    Databases,
+}
+
+/// A tab, by its id, and who had the keyboard as it stopped showing.
+type CameFrom = (usize, Option<WeakFocusHandle>);
+
 pub struct Workspace {
     spaces: Vec<Space>,
     current: usize,
     panes: HashMap<PaneId, Pane>,
     next_id: usize,
-    /// When the Command center went on screen, while it is there
-    /// ([`Self::show_command_center`]). Never saved: every launch shows it.
-    home: Option<std::time::Instant>,
-    /// Its screen, made the first time it shows and kept: what is chosen and
-    /// written there outlives leaving it.
+    /// What shows in the place of the tabs, while it is there, and since when
+    /// ([`Self::show_home`]). Never saved: every launch shows the Command
+    /// center.
+    home: Option<(Home, std::time::Instant)>,
+    /// The Command center's screen, made the first time it shows and kept:
+    /// what is chosen and written there outlives leaving it.
     command_center: Option<(
         Entity<crate::features::command_center::CommandCenter>,
         Subscription,
@@ -802,7 +813,7 @@ pub struct Workspace {
     /// Where each viewer of a table is, and where its table is from
     /// ([`tables`]).
     tables: tables::Tables,
-    /// Where the screen of the databases is ([`databases`]).
+    /// The databases' screen, and where it is ([`databases`]).
     databases: databases::Databases,
     /// Each tab's opening and activity stamps, by tab id ([`tab_order`]).
     tab_stamps: HashMap<usize, workspaces::TabStamps>,
@@ -817,12 +828,16 @@ impl Workspace {
     /// (Profiles' model search when its picker closes, its name field):
     /// nothing in the window has focus then, so the screen's own handle takes
     /// the keyboard back and Esc still reaches CloseOverlay. So can the
-    /// Command center's answer field, when its question goes.
+    /// Command center's answer field, when its question goes, and a field of
+    /// the databases.
     fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.on_focus_lost(window, |this, window, cx| {
             if this.overlay.is_some() {
                 this.focus.focus(window, cx);
             } else if this.home.is_some() && this.selected_machine.is_none() {
+                if this.shows_databases() {
+                    this.databases.forget_keyboard();
+                }
                 this.focus_active(window, cx);
                 // Focus moved from here draws nothing by itself, and a field
                 // takes text only once it is drawn with it.
@@ -841,7 +856,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let saved = workspaces::load();
+        let mut saved = workspaces::load();
+        databases::take_out(&mut saved);
         let layout_profiles = LayoutProfiles::from_saved(&saved);
         let presentation = layout_profiles.current().clone();
         let mut restored = Vec::new();
@@ -1544,12 +1560,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // The Command center gives way only to an agent that takes the text.
+        // The home gives way only to an agent that takes the text.
         let takes = |space: &Space| space.tabs.iter().any(|tab| self.tab_has_agent(tab));
         if self.home.is_some() && !self.space().is_some_and(takes) {
             return false;
         }
-        self.leave_command_center(window, cx);
+        self.leave_home(window, cx);
         self.ensure_agent_built(window, cx);
         let Some(session) = self.active_session() else {
             return false;
