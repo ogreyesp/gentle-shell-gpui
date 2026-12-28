@@ -2,50 +2,71 @@
 //! act on the server, on other sessions, on files or on other machines, run
 //! SQL given as a text, tidy an index or move a sequence.
 
-use super::Engine;
-use std::collections::HashSet;
+use super::{Engine, Volatile};
 
-/// Whether this one does. `known` asks only for the ones known by their whole
-/// name, where it may be a table's or a column's.
-pub(super) fn acts(
-    engine: Engine,
-    schema: Option<&str>,
-    name: &str,
-    known: bool,
-    volatile: &HashSet<String>,
-) -> bool {
+/// How a function is called there.
+#[derive(Clone, Copy)]
+pub(super) enum How<'a> {
+    /// With its arguments; maybe with its schema.
+    Called(Option<&'a str>),
+    /// `a.f`, or `(…).f`, which may be a column.
+    Column { of_a_name: bool },
+}
+
+/// Whether this one does, as far as its name says.
+pub(super) fn acts(engine: Engine, how: How<'_>, name: &str, volatile: &Volatile) -> bool {
     let begins = |all: &[&str]| all.iter().any(|with| name.starts_with(with));
     match engine {
         Engine::Postgres => {
             // The server cuts a longer name, and looks for what is left.
             let name = &name[..name.floor_char_boundary(63)];
-            if volatile.contains(name) && !postgres_harmless(name) || ALONE.contains(&name) {
-                return true;
+            let told = volatile.get(name).filter(|_| !postgres_harmless(name));
+            match how {
+                How::Called(schema) => {
+                    told.is_some() || schema.is_some_and(postgres_acts_in) || postgres_acts(name)
+                }
+                How::Column { .. } if RUNS_A_TEXT.contains(&name) => true,
+                // It said all of its own: any other name is a column's.
+                How::Column { .. } if !volatile.is_empty() => told == Some(&true),
+                How::Column { of_a_name } => {
+                    ALONE.contains(&name) || !of_a_name && postgres_acts(name)
+                }
             }
-            !known && (schema.is_some_and(postgres_acts_in) || postgres_acts(name))
         }
         Engine::MySql => {
+            // The ones of the plugins that nobody else would call so…
             begins(&[
-                "sys_",
                 "group_replication_",
                 "asynchronous_connection_failover_",
-                "audit_",
+                "audit_log_",
+                "audit_api_",
                 "keyring_",
                 "mysql_firewall_",
                 "firewall_",
                 "version_tokens_",
-                "service_",
                 "gen_dictionary_",
                 "masking_dictionary",
                 "mysql_query_attribute_set",
-                "http_",
                 "telemetry_",
-                "test_",
                 "wsrep_",
                 "spider_",
-                // Aurora's.
-                "lambda_",
             ]) || [
+                // … and the rest by their whole name.
+                "http_get",
+                "http_post",
+                "http_put",
+                "http_delete",
+                "service_get_read_locks",
+                "service_get_write_locks",
+                "service_release_locks",
+                "sys_exec",
+                "sys_eval",
+                "sys_get",
+                "sys_set",
+                "sys_bineval",
+                // Aurora's.
+                "lambda_async",
+                "lambda_sync",
                 "get_lock",
                 "release_lock",
                 "release_all_locks",
@@ -96,6 +117,7 @@ fn postgres_acts(name: &str) -> bool {
             "cursor_to_xml",
             "crosstab",
             "connectby",
+            "xpath_table",
             "ts_stat",
             "ts_rewrite",
             "run_command_on_",
@@ -128,9 +150,15 @@ fn postgres_acts(name: &str) -> bool {
         .contains(&name)
 }
 
+/// The ones of a single argument that run it as SQL and aren't marked
+/// `VOLATILE`: a server doesn't tell of them. With `xpath_table` and
+/// `connectby`, which take more, they are all there are in the extensions that
+/// come with PostgreSQL.
+const RUNS_A_TEXT: [&str; 4] = ["crosstab", "crosstab2", "crosstab3", "crosstab4"];
+
 /// The ones that act with a single argument, for a server that didn't tell
 /// its own: they can be called as a column of it.
-const ALONE: [&str; 50] = [
+const ALONE: [&str; 51] = [
     "brin_summarize_new_values",
     "gin_clean_pending_list",
     "dblink",
@@ -181,6 +209,7 @@ const ALONE: [&str; 50] = [
     "pg_try_advisory_lock_shared",
     "pg_try_advisory_xact_lock",
     "pg_try_advisory_xact_lock_shared",
+    "ts_stat",
 ];
 
 /// The volatile ones that change nothing: what they give is different each

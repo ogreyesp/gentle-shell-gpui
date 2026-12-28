@@ -60,11 +60,11 @@ A `.gentletheme` file can carry code, and people import it from links:
 
 The database client (`features/database/`) reaches real servers with the user's own account, and only reads. A change there keeps both walls:
 
-- **The guard** (`gentle_core::db::guard`) lets one statement that reads through. It cuts the text as each engine's lexer does (`db::lex`): a difference in where a comment or a text ends hides a call from it. It is the only wall against functions that act from inside a read-only transaction, so for PostgreSQL it refuses, besides its list, whatever the server says is `VOLATILE` in `pg_catalog` or in an extension and isn't known to be harmless, also called as a column (`(5).pg_cancel_backend`). In doubt it refuses.
+- **The guard** (`gentle_core::db::guard`) lets one statement that reads through. It cuts the text as each engine's lexer does (`db::lex`): a difference in where a comment or a text ends hides a call from it. It is the only wall against functions that act from inside a read-only transaction, so for PostgreSQL it refuses, besides its list, whatever the server says is `VOLATILE` in `pg_catalog`, in an extension or in C and isn't known to be harmless, also called as a column (`(5).pg_cancel_backend`), which only one that can take a single argument is. A few run a text as SQL and aren't marked (`xpath_table`, `crosstab2`…): `guard/acts.rs` has them. A name is taken for a table or a column, and not for a call or a statement, only where the grammar leaves no other way to read it (`guard/shape.rs`: a `FROM` is also of `trim(FROM a)`); a trial makes texts by chance and looks that the server calls nothing the guard let through. In doubt it refuses.
 - **The connection** only reads, whatever the text is: a read-only transaction that ends in `ROLLBACK`, a file opened to be read, or only the commands that look (MongoDB). Each question finds the session as new.
 - **Neither sees** what a view or a function of the database's own does when it is read (`dblink` inside of one writes): only a user that can't write stops that, and the screen says so.
 
-Passwords are only in the system's keychain: no part of a connection is saved with one in it (`db::places`), and a driver's error is cleaned before it is shown. The trials against made-up servers (`drivers/trial/`) try each way of writing with the guard and without it.
+Passwords are only in the system's keychain: no part of a connection is saved with one in it (`db::places`), a driver's error is cleaned before it is shown, and the text of a query is written without the ones it has for sure (`places::hidden`). The trials against made-up servers (`drivers/trial/`) try each way of writing with the guard and without it.
 
 ## Automatic checks
 

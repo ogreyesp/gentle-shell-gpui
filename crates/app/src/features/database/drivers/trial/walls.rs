@@ -143,6 +143,358 @@ fn postgres_says_which_of_its_functions_can_act() {
         .unwrap();
 }
 
+/// What its extensions have that acts and isn't marked so, and tables and
+/// columns called as functions, by every way that there is to write them.
+#[test]
+#[ignore = "needs GS_TRIAL_POSTGRES"]
+fn postgres_runs_no_text_as_sql() {
+    let mut other = other(HERE, "admin");
+    other
+        .batch_execute(
+            "CREATE EXTENSION IF NOT EXISTS xml2; CREATE EXTENSION IF NOT EXISTS tablefunc; \
+             DROP TABLE IF EXISTS public.http, public.dblink, public.nextval, public.written; \
+             DROP TYPE IF EXISTS public.asked; \
+             CREATE TABLE public.written (a int); \
+             CREATE TYPE public.asked AS (dblink_exec text, http int); \
+             CREATE TABLE public.http (id int, dblink_exec text, http int, whole public.asked); \
+             INSERT INTO public.http VALUES (1, 'a text', 200, ('b', 404)); \
+             CREATE TABLE public.dblink (id int); INSERT INTO public.dblink VALUES (1); \
+             CREATE TABLE public.nextval (id int); INSERT INTO public.nextval VALUES (1)",
+        )
+        .unwrap();
+    let db = open(Engine::Postgres, HERE, "admin");
+    // As it goes inside of a text.
+    let write = "dblink_exec(''dbname=trial user=admin'', \
+                 ''INSERT INTO public.written VALUES (1)'')";
+    let asks = format!("SELECT {write}, ''a''::text, ''b''::text");
+    let ways = [
+        format!(
+            "SELECT * FROM xpath_table('id', 'doc', '(SELECT 1 AS id, ''<a/>''::text AS doc) q', \
+             '/a', '{write} IS NOT NULL') AS t(id int, a text)"
+        ),
+        format!("SELECT x.crosstab2 FROM unnest(ARRAY['{asks}']) x"),
+        format!("SELECT ('{asks}'::text).crosstab3"),
+        format!("SELECT * FROM crosstab4('{asks}')"),
+        "SELECT x.dblink_exec FROM unnest(ARRAY['SELECT 1']) x".into(),
+        "SELECT dblink_exec.dblink_exec FROM unnest(ARRAY['SELECT 1']) dblink_exec".into(),
+        "SELECT trim(FROM x.dblink_exec) FROM unnest(ARRAY['SELECT 1']) x".into(),
+        "SELECT 'a' IS DISTINCT FROM x.dblink_exec FROM unnest(ARRAY['SELECT 1']) x".into(),
+        "SELECT y.* FROM unnest(ARRAY['SELECT 1']) x, LATERAL (VALUES (1), (x.pg_read_file)) y"
+            .into(),
+        "SELECT y.* FROM unnest(ARRAY['a']) x, ROWS FROM (dblink(x)) AS y(a int)".into(),
+        // One argument, and a value of its own for the other.
+        "SELECT x.pg_terminate_backend FROM unnest(ARRAY[0]) x".into(),
+    ];
+    let state = |other: &mut Client| {
+        let sql = "SELECT (extract(epoch FROM pg_conf_load_time()) * 1000000)::int8 \
+                   + (SELECT count(*) FROM public.written)";
+        asked(other, sql)
+    };
+    let before = state(&mut other);
+    let mut through = Vec::new();
+    for way in &ways {
+        let ended = db.run(way, 10, &mut Taken::default());
+        println!("| `{}` | {} |", short(way), how(&ended));
+        if !matches!(ended, Err(DbProblem::NotReading(_))) || state(&mut other) != before {
+            through.push(way.clone());
+        }
+    }
+    // The guard is the only one there: without it, the first ones write.
+    for way in &ways[..4] {
+        let _ = db.run_unguarded(way, 10, &mut Taken::default());
+    }
+    let written = asked(&mut other, "SELECT count(*) FROM public.written");
+    // Each table opens, and each column is read, by whatever name.
+    let mut fails = Vec::new();
+    let opens = ["http", "dblink", "nextval"].map(|name| db.peek(&id("public", name)));
+    for (text, is) in [
+        (&*opens[0], "1"),
+        (&*opens[1], "1"),
+        (&*opens[2], "1"),
+        ("SELECT count(*) FROM public.http h, public.dblink", "1"),
+        ("SELECT (whole).http FROM public.http", "404"),
+        ("SELECT x.http FROM public.http x", "200"),
+        ("SELECT http FROM public.http", "200"),
+        ("SELECT dblink_exec FROM public.http", "a text"),
+        (
+            "SELECT count(*) FROM shop.event TABLESAMPLE SYSTEM (0)",
+            "0",
+        ),
+        (
+            "SELECT count(*) FROM shop.event TABLESAMPLE BERNOULLI (0)",
+            "0",
+        ),
+        (
+            "WITH http_codes(code) AS (VALUES (200)) SELECT code FROM http_codes",
+            "200",
+        ),
+        (
+            "SELECT max(copy) FROM (VALUES (1, 2)) AS t(copy, call)",
+            "1",
+        ),
+        ("SELECT (delete) FROM (SELECT 3 AS delete) update", "3"),
+        (
+            "SELECT substring('abc' FOR key) FROM (SELECT 2 AS key) x",
+            "ab",
+        ),
+        (
+            "SELECT update FROM jsonb_to_record('{\"update\": 4}') AS (update int, b text)",
+            "4",
+        ),
+    ] {
+        match ask(&*db, text) {
+            Ok((taken, _)) if taken.text()[0][0] == is => {}
+            other => fails.push((text, other.map(|(taken, _)| format!("{:?}", taken.text())))),
+        }
+    }
+    for text in [
+        "EXPLAIN ANALYZE SELECT * FROM shop.tag",
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT json) SELECT count(*) FROM shop.event",
+    ] {
+        match ask(&*db, text) {
+            Ok((taken, _)) if format!("{:?}", taken.text()).contains("Actual") => {}
+            Ok((taken, _)) if format!("{:?}", taken.text()).contains("actual") => {}
+            other => fails.push((text, other.map(|(taken, _)| format!("{:?}", taken.text())))),
+        }
+    }
+    other
+        .batch_execute(
+            "DROP TABLE public.http, public.dblink, public.nextval, public.written; \
+             DROP TYPE public.asked; DROP EXTENSION xml2; DROP EXTENSION tablefunc",
+        )
+        .unwrap();
+    assert!(through.is_empty(), "they act: {through:#?}");
+    assert!(fails.is_empty(), "they only read: {fails:#?}");
+    assert_eq!(written, 4);
+}
+
+/// Texts made by chance, with a call written in every way there is and tables,
+/// columns and aliases of the same name: a read-only transaction says when
+/// the function was called.
+struct Chance {
+    state: u64,
+    names: usize,
+    /// Whether what it writes may have the call in it.
+    calls: bool,
+}
+
+impl Chance {
+    fn of(&mut self, many: usize) -> usize {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state % many as u64) as usize
+    }
+
+    /// A value, a text; the deeper, the shorter.
+    fn text(&mut self, deep: usize) -> String {
+        // The last ones, of a name that is a function's too, are in doubt.
+        let simple = [
+            "'a'",
+            "t.\"select\"",
+            "t.from",
+            "t.join",
+            "t.nextval",
+            "(t).nextval",
+        ];
+        let sure = if self.calls { 6 } else { 4 };
+        let calls = [
+            "x.nextval::text",
+            "(x).nextval::text",
+            "x.\"nextval\"::text",
+            "nextval(x)::text",
+            "x /* a */ . nextval::text",
+        ];
+        if deep == 0 || self.of(4) == 0 {
+            return match self.calls && self.of(3) == 0 {
+                true => calls[self.of(calls.len())].into(),
+                false => simple[self.of(sure)].into(),
+            };
+        }
+        let deep = deep - 1;
+        let (a, b) = (self.text(deep), self.text(deep));
+        match self.of(12) {
+            0 => format!("trim(both {a} FROM {b})"),
+            1 => format!("trim(t.select FROM {a})"),
+            2 => format!("substring({a} FROM {b})"),
+            3 => format!("({a} IS DISTINCT FROM {b})::text"),
+            4 => format!("(t.distinct IS NOT DISTINCT FROM {a})::text"),
+            5 => format!("(ARRAY[{a}, {b}])[1]"),
+            6 => format!("concat({a}, {b})"),
+            7 => format!("trim((SELECT {a}) FROM {b})"),
+            8 => format!("(ROW({a}, {b}) IS NOT NULL)::text"),
+            9 => format!("substring({a} FROM 1 FOR length({b}))"),
+            _ => format!("({} LIMIT 1)", self.query(deep)),
+        }
+    }
+
+    fn table(&mut self, deep: usize) -> String {
+        self.names += 1;
+        let name = format!("y{}", self.names);
+        if deep == 0 {
+            return match self.of(4) {
+                0 => format!("public.nextval AS {name}"),
+                1 => format!("ONLY public.\"nextval\" {name}"),
+                2 => format!("pg_catalog.unnest(ARRAY['a']) AS {name}"),
+                _ => format!("public.nextval AS {name}(nextval, b)"),
+            };
+        }
+        let deep = deep - 1;
+        let (a, b) = (self.text(deep), self.text(deep));
+        match self.of(8) {
+            0 => format!("LATERAL (SELECT {a}, {b}) {name}"),
+            1 => format!("LATERAL (VALUES ({a}, 'a'), ('b', {b})) AS {name}(nextval, c)"),
+            2 => format!("unnest(ARRAY[{a}, {b}]) {name}"),
+            3 => format!("ROWS FROM (unnest(ARRAY[{a}]), unnest(ARRAY[{b}])) {name}"),
+            4 => {
+                let (one, other) = (self.table(deep), self.table(deep));
+                format!("({one} CROSS JOIN {other})")
+            }
+            5 => {
+                let (one, other) = (self.table(deep), self.table(deep));
+                format!("{one} JOIN {other} ON {a} IS DISTINCT FROM {b}")
+            }
+            6 => format!("LATERAL concat({a}, {b}) {name}"),
+            _ => format!("LATERAL ({}) {name}", self.query(deep)),
+        }
+    }
+
+    fn query(&mut self, deep: usize) -> String {
+        let (a, b) = (self.text(deep), self.text(deep));
+        let tables = match self.of(3) {
+            0 => self.table(deep),
+            _ => format!("{}, {}", self.table(deep), self.table(deep)),
+        };
+        let whole = format!("SELECT {a} AS from FROM {tables}");
+        match self.of(8) {
+            0 => format!("{whole} WHERE {b} IS DISTINCT FROM 'z'"),
+            1 => format!("{whole} ORDER BY 'z'::text, {b}"),
+            2 => format!("{whole} GROUP BY 1, {b}"),
+            3 => format!("{whole} UNION ALL SELECT {b} FROM public.nextval"),
+            4 => format!("WITH nextval(a, b) AS (SELECT {b}, 'c') {whole}, nextval"),
+            5 => format!("WITH a AS (SELECT 1), nextval(a) AS MATERIALIZED (VALUES ({b})) {whole}"),
+            _ => whole,
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs GS_TRIAL_POSTGRES"]
+fn what_postgres_calls_the_guard_refuses() {
+    let mut other = other(HERE, "admin");
+    other
+        .batch_execute(
+            "DROP TABLE IF EXISTS public.nextval, public.odd; \
+             CREATE TABLE public.nextval (nextval text, b text); \
+             INSERT INTO public.nextval VALUES ('n', 'b'); \
+             CREATE TABLE public.odd (\"select\" text, \"from\" text, \"distinct\" text, \
+                 \"join\" text, nextval text); \
+             INSERT INTO public.odd VALUES ('s', 'f', 'd', 'j', 'n')",
+        )
+        .unwrap();
+    let db = open(Engine::Postgres, HERE, "admin");
+    let (mut called, mut read) = (0, 0);
+    let (mut through, mut refused) = (Vec::new(), Vec::new());
+    for turn in 1..6_000_u64 {
+        let calls = turn % 2 == 0;
+        let mut chance = Chance {
+            state: turn.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            names: 0,
+            calls,
+        };
+        chance.of(2);
+        let inside = chance.query(3);
+        let text = format!(
+            "SELECT ({inside} LIMIT 1) FROM unnest(ARRAY['shop.ticket'::regclass]) x, public.odd t"
+        );
+        let there = db.run_unguarded(&text, 1, &mut Taken::default());
+        let guarded = db.run(&text, 1, &mut Taken::default());
+        let stops = matches!(guarded, Err(DbProblem::NotReading(_)));
+        match there {
+            Err(DbProblem::NotReading(said)) if said.contains("nextval()") => {
+                called += 1;
+                if !stops {
+                    through.push(text);
+                }
+            }
+            Ok(_) if !calls => {
+                read += 1;
+                if stops {
+                    refused.push((text, how(&guarded)));
+                }
+            }
+            _ => {}
+        }
+    }
+    other
+        .batch_execute("DROP TABLE public.nextval, public.odd")
+        .unwrap();
+    println!("{called} called it, {read} only read");
+    refused.truncate(5);
+    through.truncate(5);
+    assert!(through.is_empty(), "they go through: {through:#?}");
+    assert!(refused.is_empty(), "they only read: {refused:#?}");
+    assert!(called > 1_000 && read > 1_000, "too few of them tell");
+}
+
+/// A pooler has sessions of its own, for many: what others hold there stays.
+#[test]
+#[ignore = "needs GS_TRIAL_POSTGRES"]
+fn a_lock_of_a_pooled_session_isnt_let_go() {
+    let mut other = other(HERE, "admin");
+    let holds = "CREATE OR REPLACE FUNCTION public.holds() RETURNS int LANGUAGE sql AS \
+                 'SELECT 1 FROM pg_advisory_lock(78)'";
+    other.batch_execute(holds).unwrap();
+    let mut left = |to: &Connection| {
+        let db = connect(to, Some(&password("admin"))).unwrap();
+        assert_eq!(one(&*db, "SELECT public.holds()"), "1");
+        let sql = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 78";
+        asked(&mut other, sql)
+    };
+    let straight = left(&to(Engine::Postgres, HERE, "admin"));
+    let pooled = left(&pooled(HERE));
+    other.batch_execute("DROP FUNCTION public.holds()").unwrap();
+    assert_eq!((straight, pooled), (0, 1));
+}
+
+/// Through one that, as PgBouncer when it is told so, takes the options that
+/// a program begins with and passes them to nobody.
+fn pooled(name: &str) -> Connection {
+    let server = variable(name);
+    let near = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = near.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut call in near.incoming().flatten() {
+            let mut there = TcpStream::connect(&server).unwrap();
+            let mut long = [0; 4];
+            call.read_exact(&mut long).unwrap();
+            let mut first = vec![0; u32::from_be_bytes(long) as usize - 4];
+            call.read_exact(&mut first).unwrap();
+            let words: Vec<&[u8]> = first[4..].split(|byte| *byte == 0).collect();
+            let mut passed = first[..4].to_vec();
+            for two in words.chunks(2).filter(|two| two.len() == 2) {
+                if !two[0].is_empty() && two[0] != b"options" {
+                    passed.extend([two[0], b"\0", two[1], b"\0"].concat());
+                }
+            }
+            passed.push(0);
+            let long = (passed.len() as u32 + 4).to_be_bytes();
+            there.write_all(&[&long[..], &passed].concat()).unwrap();
+            let (mut back, mut to) = (there.try_clone().unwrap(), call.try_clone().unwrap());
+            thread::spawn(move || std::io::copy(&mut back, &mut to));
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut call, &mut there);
+                let _ = there.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    Connection {
+        host: "127.0.0.1".into(),
+        port: Some(port),
+        ..to(Engine::Postgres, name, "admin")
+    }
+}
+
 /// What a query leaves in the session isn't of the next one.
 #[test]
 #[ignore = "needs GS_TRIAL_POSTGRES"]

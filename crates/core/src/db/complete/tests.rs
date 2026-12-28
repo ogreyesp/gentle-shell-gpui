@@ -118,6 +118,25 @@ fn for_mongo_it_is_the_object_under_the_cursor() {
     assert_eq!(under(Engine::Mongo, "{\"a\": |"), "{\"a\":");
 }
 
+/// What is of its console goes whole, to be told so: not only its `{}`.
+#[test]
+fn an_order_of_mongosh_is_whole() {
+    use Engine::Mongo;
+    for text in [
+        "db.user.find({|})",
+        "db.user.find(\n  { a: 1 },|\n  { b: 1 }\n).sort({ a: 1 })",
+        "show collections|",
+    ] {
+        assert_eq!(under(Mongo, text), text.replace('|', ""));
+    }
+    let one = r#"{"collection": "a"}"#;
+    let both = format!("{one}\ndb.b.find({{}})\n\n{one}\n");
+    let at = |at| &both[statement_at(Mongo, &both, at)];
+    assert_eq!(at(3), one);
+    assert_eq!(at(one.len() + 12), "db.b.find({})");
+    assert_eq!(at(both.len() - 3), one);
+}
+
 #[test]
 fn tables_are_offered_where_a_table_goes() {
     use Engine::Postgres;

@@ -78,13 +78,17 @@ pub fn connections(data: &Path) -> Vec<Connection> {
     read(data).connections
 }
 
-/// Puts a file that isn't understood aside, in the place of no other one.
-pub(super) fn aside(file: &Path) -> io::Result<PathBuf> {
+/// Where to put a file that isn't understood, in the place of no other one.
+pub(super) fn free(file: &Path) -> io::Result<PathBuf> {
     let first = file.with_extension("json.unreadable");
     let more = (2..).map(|at| file.with_extension(format!("json.unreadable-{at}")));
     let mut names = std::iter::once(first).chain(more);
     let to = names.find(|to| fs::symlink_metadata(to).is_err());
-    let to = to.ok_or(io::ErrorKind::AlreadyExists)?;
+    to.ok_or(io::ErrorKind::AlreadyExists.into())
+}
+
+pub(super) fn aside(file: &Path) -> io::Result<PathBuf> {
+    let to = free(file)?;
     fs::rename(file, &to)?;
     Ok(to)
 }

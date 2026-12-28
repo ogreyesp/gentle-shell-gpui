@@ -8,7 +8,7 @@
 //! that would hear it. What is written and what was open is kept as it
 //! changes (`kept.rs`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -79,6 +79,32 @@ pub(crate) struct Doors {
     pub keep: Arc<Keeps>,
     pub read: Arc<Reads>,
     pub forget: Arc<Forgets>,
+}
+
+impl Doors {
+    /// Enters with the password just `typed`, or else, when it may be `kept`,
+    /// with the keychain's. If nobody could read that one it is tried without
+    /// any, for not every server asks; when it does, the password isn't what
+    /// was wrong.
+    fn enter(
+        &self,
+        to: &Connection,
+        typed: Option<Secret>,
+        kept: bool,
+    ) -> Result<Arc<dyn Database>, DbProblem> {
+        let read = match typed {
+            None if kept && to.engine != Some(Engine::Sqlite) => (self.read)(&to.id),
+            typed => Ok(typed),
+        };
+        let (secret, unread) = match read {
+            Ok(secret) => (secret, None),
+            Err(problem) => (None, Some(problem)),
+        };
+        (self.connect)(to, secret.as_ref()).map_err(|problem| match (problem, unread) {
+            (DbProblem::Refused(_), Some(unread)) => unread,
+            (problem, _) => problem,
+        })
+    }
 }
 
 impl Default for Doors {
@@ -160,6 +186,8 @@ pub struct DatabaseView {
     shown: Shown,
     open: HashMap<String, Open>,
     kept: Kept,
+    /// The work of each connection as it was last in the file.
+    in_file: BTreeMap<String, Work>,
     /// The connection whose going away is being asked about.
     removing: Option<String>,
     /// What the last thing done came to.
@@ -220,6 +248,7 @@ impl DatabaseView {
             connections,
             shown: if there { Shown::Work } else { Shown::List },
             open: HashMap::new(),
+            in_file: kept.work.clone(),
             kept,
             removing: None,
             said,
@@ -251,7 +280,7 @@ impl DatabaseView {
             return;
         };
         self.unsaved = false;
-        if let Err(err) = kept::write(data, &self.kept) {
+        if let Err(err) = kept::save(data, &mut self.kept, &mut self.in_file) {
             eprintln!("gentle-shell-gpui: could not save what the databases had open: {err}");
         }
     }
@@ -261,7 +290,11 @@ impl DatabaseView {
         self.unsaved = true;
         self._save = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(STILL).await;
-            let _ = this.update(cx, |this, _| this.save());
+            // It may bring what another copy of the app wrote.
+            let _ = this.update(cx, |this, cx| {
+                this.save();
+                cx.notify();
+            });
         });
         cx.notify();
     }
@@ -357,15 +390,7 @@ impl DatabaseView {
         if matches!(open.state, State::Connecting | State::On) {
             return;
         }
-        let (link, connected) = Link::open(move || {
-            // Without one it is tried all the same: not every server asks.
-            let kept = || match to.engine {
-                Some(Engine::Sqlite) => None,
-                _ => (doors.read)(&to.id).ok().flatten(),
-            };
-            let secret = typed.or_else(kept);
-            (doors.connect)(&to, secret.as_ref())
-        });
+        let (link, connected) = Link::open(move || doors.enter(&to, typed, true));
         let catalog = link.ask(|database| database.catalog());
         open.state = State::Connecting;
         open.link = Some(link);
@@ -395,7 +420,8 @@ impl DatabaseView {
             }
             Err(problem) => {
                 open.link = None;
-                open.asks = matches!(problem, DbProblem::Refused(_)).then_some(None);
+                let asks = matches!(problem, DbProblem::Refused(_) | DbProblem::NoSecret(_));
+                open.asks = asks.then_some(None);
                 open.state = State::Failed(problem);
             }
         }
@@ -609,6 +635,9 @@ fn unread(read: &store::Read, kept: &Kept, cx: &App) -> Option<String> {
     if let Some(aside) = &kept.aside {
         let name = aside.file_name().unwrap_or_default().to_string_lossy();
         notes.push(said(cx, "database.unread.open", &[("file", &name)]));
+    }
+    if kept.stuck {
+        notes.push(language::text(cx, "database.unread.stuck"));
     }
     (!notes.is_empty()).then(|| notes.join(" "))
 }

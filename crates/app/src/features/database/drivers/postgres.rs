@@ -33,7 +33,7 @@ use postgres::{
     types::{Kind as Made, Type},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -46,9 +46,10 @@ pub(super) struct Postgres {
     stopper: Stopper,
     clean: Cleaner,
     begin: String,
-    /// The functions that it says that can act, of its own and of its
-    /// extensions: none when it doesn't tell.
-    volatile: HashSet<String>,
+    /// The functions that it says that can act: none when it doesn't tell.
+    volatile: guard::Volatile,
+    /// How each question ends.
+    end: &'static str,
     /// Until then a stop of what ran before may still get to the server.
     echo: Mutex<Option<Instant>>,
 }
@@ -64,15 +65,32 @@ const BEGIN: &str = "BEGIN READ ONLY; \
 /// and not in every system.
 const LOOKS: &str = "; SET LOCAL client_connection_check_interval = 2000";
 
-/// It ends, without the locks that a function of the database's may have left
-/// for the session: they are of no transaction.
-const END: &str = "ROLLBACK; SELECT pg_advisory_unlock_all()";
+const END: &str = "ROLLBACK";
 
-const VOLATILE: &str = "SELECT DISTINCT lower(p.proname::text) FROM pg_catalog.pg_proc p \
+/// The same, without the locks that a function of the database's may have left
+/// for the session, which are of no transaction. Behind a pooler (PgBouncer)
+/// the session is of other programs too, and this would let go of theirs:
+/// there a lock left by a function stays until the pooler closes that session.
+const END_ALONE: &str = "ROLLBACK; SELECT pg_advisory_unlock_all()";
+
+/// Whether the session began with what this asked for in its first words. A
+/// pooler has sessions of its own, and doesn't pass that on.
+const DIRECT: &str = "SELECT source = 'client' AND setting = 'on' \
+    FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only'";
+
+/// The functions that can act, of its own, of its extensions and the ones in
+/// C that somebody made without one, and whether each can be called with one
+/// argument: with a single one, or with values of its own for the others.
+const VOLATILE: &str = "SELECT lower(p.proname::text), \
+        bool_or(p.pronargs > 0 AND p.pronargs - p.pronargdefaults <= 1) \
+    FROM pg_catalog.pg_proc p \
     WHERE p.provolatile = 'v' AND NOT 'internal'::regtype = ANY (p.proargtypes) \
-    AND (p.pronamespace = 'pg_catalog'::regnamespace OR EXISTS (\
-        SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_proc'::regclass \
-        AND d.objid = p.oid AND d.deptype = 'e'))";
+    AND (p.pronamespace = 'pg_catalog'::regnamespace \
+        OR p.prolang = (SELECT l.oid FROM pg_catalog.pg_language l WHERE l.lanname = 'c') \
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+            WHERE d.classid = 'pg_catalog.pg_proc'::regclass \
+            AND d.objid = p.oid AND d.deptype = 'e')) \
+    GROUP BY 1";
 
 const CURSOR: &str = "DECLARE gentle_rows NO SCROLL CURSOR FOR ";
 
@@ -154,7 +172,8 @@ impl Postgres {
             stopper: Stopper::default(),
             clean,
             begin,
-            volatile: HashSet::new(),
+            volatile: guard::Volatile::new(),
+            end: END,
             echo: Mutex::default(),
         };
         // Some speak as PostgreSQL and aren't it: the wall has to be there.
@@ -168,11 +187,20 @@ impl Postgres {
         }
         let told = open.reading(|client, _| client.query(VOLATILE, &[]));
         open.volatile = match told {
-            Ok(rows) => rows.iter().filter_map(|row| row.try_get(0).ok()).collect(),
+            Ok(rows) => rows
+                .iter()
+                .filter_map(|row| Some((row.try_get(0).ok()?, row.try_get(1).ok()?)))
+                .collect(),
             Err(lost @ DbProblem::Lost(_)) => return Err(lost),
             // The guard has a list of its own.
-            Err(_) => HashSet::new(),
+            Err(_) => guard::Volatile::new(),
         };
+        let direct = open.reading(|client, _| client.query_one(DIRECT, &[]));
+        match direct {
+            Ok(row) if row.try_get(0).unwrap_or(false) => open.end = END_ALONE,
+            Err(lost @ DbProblem::Lost(_)) => return Err(lost),
+            _ => {}
+        }
         Ok(open)
     }
 
@@ -203,7 +231,7 @@ impl Postgres {
         let longest = Instant::now() + LONGEST;
         *locked(&self.echo) = echo.map(|until| until.min(longest));
         for _ in 0..3 {
-            if client.is_closed() || client.batch_execute(END).is_ok() {
+            if client.is_closed() || client.batch_execute(self.end).is_ok() {
                 break;
             }
         }

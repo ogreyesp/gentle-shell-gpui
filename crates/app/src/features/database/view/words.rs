@@ -86,6 +86,7 @@ pub fn problem_said(problem: &DbProblem, cx: &App) -> (String, Option<String>) {
         DbProblem::Refused(own) => ("database.problem.refused", own),
         DbProblem::Tls(own) => ("database.problem.tls", own),
         DbProblem::NotReading(own) => ("database.problem.not_reading", own),
+        DbProblem::Console(as_query) => ("database.problem.console", as_query),
         DbProblem::Query { said, .. } => ("database.problem.query", said),
         DbProblem::Cancelled => return (language::text(cx, "database.problem.cancelled"), None),
         DbProblem::Lost(own) => ("database.problem.lost", own),

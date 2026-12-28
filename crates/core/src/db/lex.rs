@@ -2,6 +2,7 @@
 //! a name in quotes or a comment is never taken for a word of the language.
 
 use super::model::Engine;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -118,6 +119,8 @@ pub fn tokens(engine: Engine, text: &str) -> Result<Vec<Token<'_>>, Unclosed> {
                 (Kind::Name, at + close.ok_or(Unclosed(at))? + 1)
             }
             b'$' if postgres && let Some(end) = dollar_end(text, at)? => (Kind::Text, end),
+            // Its `NULL`, which ends there: `\NINTO` is two words.
+            b'\\' if mysql && next == Some(b'N') => (Kind::Number, at + 2),
             byte if byte.is_ascii_digit() => (Kind::Number, number_end(bytes, at)),
             byte if in_word(byte) && byte != b'$' => {
                 let long = bytes[at..].iter().position(|byte| !in_word(*byte));
@@ -136,6 +139,26 @@ pub fn tokens(engine: Engine, text: &str) -> Result<Vec<Token<'_>>, Unclosed> {
         at = end;
     }
     Ok(all)
+}
+
+/// The same statement of MySQL with a blank between a `/` or a `-` and the
+/// quote that touches it. The driver looks for `:names` to give a value to, and
+/// there it doesn't see that a text begins: `6/'3:pm'`.
+pub fn apart(text: &str) -> Cow<'_, str> {
+    let all = tokens(Engine::MySql, text).unwrap_or_default();
+    let mut out = Cow::Borrowed(text);
+    // From the end: the places of the others stay.
+    for two in all.windows(2).rev() {
+        let (mark, next) = (&two[0], &two[1]);
+        let quote = matches!(next.kind, Kind::Text | Kind::Name);
+        // `--` too, or with its blank it would be a comment.
+        let dashes = || mark.is_mark("-") && next.is_mark("-");
+        if mark.end() == next.at && (quote && (mark.is_mark("/") || mark.is_mark("-")) || dashes())
+        {
+            out.to_mut().insert(next.at, ' ');
+        }
+    }
+    out
 }
 
 /// `--` is a comment for MySQL only before a blank; `1--1` is a sum.
@@ -379,6 +402,24 @@ mod tests {
         assert_eq!(words("1.5e-3into"), ["1.5e-3", "into"]);
         assert_eq!(words("1.into"), ["1.", "into"]);
         assert_eq!(words("1e"), ["1", "e"]);
+    }
+
+    #[test]
+    fn a_quote_is_set_apart_from_its_mark() {
+        for (text, is) in [
+            ("SELECT 6/'3:pm'", "SELECT 6/ '3:pm'"),
+            ("6-\"a\"-`b`", "6- \"a\"- `b`"),
+            // Never a comment that wasn't there.
+            ("6--'a'", "6- - 'a'"),
+            ("6---'a'", "6- - - 'a'"),
+        ] {
+            assert_eq!(apart(text), is);
+            let marks = |text| cut(Engine::MySql, text).len();
+            assert_eq!(marks(text), marks(is));
+        }
+        for same in ["6 / 'a'", "6/*'a'*/", "'6/''a'", "6-- 'a'", "'a", "ñ-1/a"] {
+            assert_eq!(apart(same), same);
+        }
     }
 
     #[test]

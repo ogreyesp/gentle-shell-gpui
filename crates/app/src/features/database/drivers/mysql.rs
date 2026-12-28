@@ -235,7 +235,7 @@ impl MySql {
             conn.query_drop(format!("SET SESSION sql_select_limit = {most}"))
                 .map_err(wrong)?;
             // It takes one statement here, and says what it gives.
-            let known = conn.prep(sql).map_err(wrong)?;
+            let known = conn.prep(lex::apart(sql)).map_err(wrong)?;
             if known.num_params() > 0 {
                 return Err(guard::Refused {
                     why: guard::Refusal::Parameter,
@@ -644,6 +644,15 @@ fn problem(clean: &Cleaner, error: &Error, sql: &str) -> DbProblem {
             | DriverError::OldMysqlPasswordDisabled
             | DriverError::CleartextPluginDisabled,
         ) => DbProblem::Refused(words),
+        // Only this statement, which never got to the server.
+        Error::DriverError(
+            DriverError::MixedParams
+            | DriverError::Params(_)
+            | DriverError::MismatchedStmtParams(..),
+        ) => DbProblem::Query {
+            said: words,
+            at: None,
+        },
         // The two ends don't understand each other any more.
         Error::DriverError(_) => DbProblem::Lost(words),
         _ => DbProblem::Other(words),

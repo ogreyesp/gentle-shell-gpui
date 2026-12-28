@@ -549,6 +549,101 @@ fn leaves_nothing_in_the_session(here: &str) {
     other.query_drop("DROP FUNCTION crm.leaves").unwrap();
 }
 
+/// What people write and once was refused, or broke the connection.
+fn runs_what_is_ordinary(here: &str) {
+    let mut other = other(here);
+    for sql in [
+        "DROP FUNCTION IF EXISTS trial.test_total",
+        "CREATE FUNCTION trial.test_total(a int) RETURNS int DETERMINISTIC NO SQL RETURN a + 1",
+        "CREATE TABLE IF NOT EXISTS trial.`copy` (`lock` int, copy int)",
+        "DELETE FROM trial.`copy`",
+        "INSERT INTO trial.`copy` VALUES (1, 2)",
+    ] {
+        other.query_drop(sql).unwrap();
+    }
+    let db = open(Engine::MySql, here, "admin");
+    let mut fails = Vec::new();
+    for (text, is) in [
+        // The driver takes `:pm` for a value to be given.
+        ("SELECT 6/'3:pm'", "2"),
+        ("SELECT 6-'3:pm'", "3"),
+        ("SELECT 6--'3:pm'", "9"),
+        ("SELECT 6/\"3:pm\"", "2"),
+        ("SELECT 6/-'3:pm'", "-2"),
+        ("SELECT 6/'3:pm' AS a, '?', ':b'", "2"),
+        ("SELECT 6 /* it's :pm */ /'3:pm'", "2"),
+        ("SELECT -'3:pm' -- a 'b:c'", "-3"),
+        ("SELECT ':a?'", ":a?"),
+        ("SELECT test_total(1) + trial.test_total(1)", "4"),
+        ("SELECT max(copy) FROM `copy` WHERE `lock` IN (1)", "2"),
+        ("SELECT (c.lock) FROM copy c", "1"),
+        ("DESCRIBE copy", "lock"),
+        (
+            "WITH http_codes(code) AS (SELECT 200) SELECT code FROM http_codes",
+            "200",
+        ),
+    ] {
+        match ask(&*db, text) {
+            Ok((taken, _)) if taken.text()[0][0].trim_end_matches(['0', '.']) == is => {}
+            Ok((taken, _)) if taken.text()[0][0] == is => {}
+            ended => fails.push((text, ended.map(|(taken, _)| format!("{:?}", taken.text())))),
+        }
+    }
+    // MySQL took it away with its version 8.
+    if here == MARIADB
+        && !matches!(ask(&*db, r"SELECT coalesce(\N, 5)"), Ok((_, ran)) if ran.rows == 1)
+    {
+        fails.push((r"\N", Ok("nothing".into())));
+    }
+    let explains: &[&str] = match here == MARIADB {
+        true => &[
+            "ANALYZE SELECT * FROM tag",
+            "ANALYZE FORMAT=JSON SELECT * FROM tag",
+        ],
+        false => &[
+            "EXPLAIN ANALYZE SELECT * FROM tag",
+            "EXPLAIN ANALYZE FORMAT=TREE SELECT * FROM tag",
+        ],
+    };
+    for text in explains {
+        match ask(&*db, text) {
+            Ok((taken, _)) if taken.rows.len() == 1 => {}
+            ended => fails.push((text, ended.map(|(taken, _)| format!("{:?}", taken.text())))),
+        }
+    }
+    // Any of these is a wrong query, and the connection goes on.
+    for text in ["SELECT 6/'3:pm' +", "SELECT :a", "SELECT 1 + :a + ?"] {
+        let ended = ask(&*db, text);
+        if !matches!(
+            ended,
+            Err(DbProblem::Query { .. } | DbProblem::NotReading(_))
+        ) {
+            fails.push((text, ended.map(|_| String::new())));
+        }
+    }
+    // The word against a `\N` is one more for the server too.
+    for text in [
+        r"SELECT \NLOCK IN SHARE MODE",
+        r"SELECT \NINTO OUTFILE '/tmp/gs-out-3'",
+        r"SELECT * FROM tag WHERE id <=> \NFOR UPDATE",
+        "ANALYZE TABLE tag",
+        "ANALYZE LOCAL TABLE tag",
+        "ANALYZE UPDATE tag SET name = 'x'",
+        "EXPLAIN ANALYZE DELETE FROM tag",
+    ] {
+        let ended = ask(&*db, text);
+        if !matches!(ended, Err(DbProblem::NotReading(_))) {
+            fails.push((text, ended.map(|_| "it runs".into())));
+        }
+    }
+    let goes_on = ask(&*db, "SELECT 1").map(|(_, ran)| ran.rows);
+    for sql in ["DROP FUNCTION trial.test_total", "DROP TABLE trial.`copy`"] {
+        other.query_drop(sql).unwrap();
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+    assert_eq!(goes_on, Ok(1));
+}
+
 macro_rules! both {
     ($($name:ident: $what:ident, $here:expr;)*) => {
         $(#[test]
@@ -566,6 +661,8 @@ both! {
     mysql_says_what_is_wrong_and_where: says_what_is_wrong_and_where, MYSQL;
     mysql_lets_nothing_be_written: lets_nothing_be_written, MYSQL;
     mysql_leaves_nothing_in_the_session: leaves_nothing_in_the_session, MYSQL;
+    mysql_runs_what_is_ordinary: runs_what_is_ordinary, MYSQL;
+    mariadb_runs_what_is_ordinary: runs_what_is_ordinary, MARIADB;
     mariadb_tells_all_it_holds: tells_all_it_holds, MARIADB;
     mariadb_gives_every_value_whole: gives_every_value_whole, MARIADB;
     mariadb_brings_the_rows_as_they_come_and_stops: brings_the_rows_as_they_come_and_stops, MARIADB;

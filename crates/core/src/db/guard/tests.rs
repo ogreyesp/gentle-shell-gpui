@@ -247,20 +247,7 @@ fn what_locks_is_refused() {
 }
 
 #[test]
-fn an_explain_that_runs_is_refused() {
-    for (engine, text) in [
-        (Postgres, "EXPLAIN ANALYZE SELECT 1"),
-        (Postgres, "EXPLAIN VERBOSE ANALYSE DELETE FROM t"),
-        (Postgres, "EXPLAIN (ANALYZE) SELECT 1"),
-        (
-            Postgres,
-            "EXPLAIN (COSTS off, \"analyze\" true) DELETE FROM t",
-        ),
-        (MySql, "EXPLAIN ANALYZE SELECT 1"),
-        (MySql, "DESCRIBE ANALYZE SELECT 1"),
-    ] {
-        assert_eq!(why(engine, text), Refusal::Analyze, "{text}");
-    }
+fn an_explain_of_what_writes_is_refused() {
     for (engine, text, word) in [
         (Postgres, "EXPLAIN DELETE FROM t", "DELETE"),
         (Postgres, "EXPLAIN CREATE TABLE a AS SELECT 1", "CREATE"),
@@ -496,7 +483,7 @@ fn what_tidies_an_index_or_leaves_the_server_is_refused() {
 #[test]
 fn a_volatile_function_of_the_server_is_refused() {
     let long = "a_function_whose_name_is_as_long_as_a_name_can_be_for_the_server";
-    let volatile: HashSet<String> = [
+    let volatile: Volatile = [
         "tidy_all",
         "random",
         "pg_sleep",
@@ -507,7 +494,7 @@ fn a_volatile_function_of_the_server_is_refused() {
         "pg_stat_get_xact_numscans",
         &long[..63],
     ]
-    .map(String::from)
+    .map(|name| (name.to_string(), true))
     .into();
     let why = |text: &str| match sql_there(Postgres, text, &volatile) {
         Err(refused) => refused.why,
@@ -550,6 +537,451 @@ fn a_volatile_function_of_the_server_is_refused() {
         Postgres,
         "SELECT tidy_all('t'), setseed(0.1), timeofday(), lastval()",
     );
+}
+
+/// They aren't `VOLATILE`, and run a text as SQL all the same.
+#[test]
+fn what_runs_a_text_as_sql_is_refused() {
+    let told: Volatile = [("nextval".into(), true)].into();
+    for (text, name) in [
+        (
+            "SELECT * FROM xpath_table('a','b','c','d','e') AS t(a int)",
+            "xpath_table",
+        ),
+        ("SELECT xpath_table('a','b','c','d','e')", "xpath_table"),
+        ("SELECT * FROM crosstab4('q')", "crosstab4"),
+        ("SELECT * FROM connectby('a','b','c','d',0)", "connectby"),
+        ("SELECT x.crosstab2 FROM unnest(ARRAY['q']) x", "crosstab2"),
+        ("SELECT ('q'::text).crosstab", "crosstab"),
+        ("SELECT x . \"CROSSTAB3\" FROM t x", "crosstab3"),
+        ("SELECT x.crosstab4 FROM t x", "crosstab4"),
+    ] {
+        for told in [&told, &Volatile::new()] {
+            let why = sql_there(Postgres, text, told).unwrap_err().why;
+            assert_eq!(why, Refusal::Function(name.into()), "{text}");
+        }
+    }
+    let why = why(Postgres, "SELECT x.ts_stat FROM unnest(ARRAY['q']) x");
+    assert_eq!(why, Refusal::Function("ts_stat".into()));
+}
+
+/// What a server with `http`, `dblink` and `pg_cron` tells.
+fn told() -> Volatile {
+    [
+        ("http", true),
+        ("dblink", true),
+        ("dblink_exec", true),
+        ("nextval", true),
+        ("pg_reload_conf", false),
+        ("schedule", false),
+        ("tidy", false),
+    ]
+    .map(|(name, alone)| (name.to_string(), alone))
+    .into()
+}
+
+#[test]
+fn a_table_or_a_column_called_as_a_function_is_read() {
+    // The server told that they need more than one argument, or that they
+    // aren't there: a column of anything can't be them.
+    for text in [
+        "SELECT e.schedule, e.tidy, e.http_get, e.pg_prewarm FROM events e",
+        "SELECT (e.a).schedule, (e).tidy, (e.a).http_status FROM events e",
+        "SELECT * FROM events e WHERE e.schedule > 1 ORDER BY e.schedule",
+    ] {
+        sql_there(Postgres, text, &told()).unwrap_or_else(|why| panic!("{text}: {why:?}"));
+    }
+    for told in [&told(), &Volatile::new()] {
+        for text in [
+            "SELECT * FROM public.http",
+            "SELECT * FROM \"public\".\"http\" LIMIT 1000;",
+            "SELECT http, nextval FROM public.nextval WHERE http IS NOT NULL",
+            "SELECT * FROM ONLY public.dblink AS d",
+            "SELECT * FROM a, public.dblink d, shop.public.nextval",
+            "SELECT * FROM a JOIN public.http USING (id) LEFT JOIN public.dblink b ON a.id = b.id, public.nextval",
+            "SELECT * FROM (public.http h CROSS JOIN public.dblink)",
+            "TABLE public.http",
+            "WITH a AS (SELECT * FROM public.http) TABLE public.dblink",
+            "SELECT (SELECT count(*) FROM public.http) FROM public.dblink UNION SELECT 1 FROM public.http",
+            "SELECT 1 FROM a WHERE EXISTS (SELECT FROM public.http)",
+            // Names that are given there, with their columns.
+            "WITH http_codes(code) AS (VALUES (1)) SELECT * FROM http_codes",
+            "WITH a AS (SELECT 1), dblink(b, \"c\") AS NOT MATERIALIZED (SELECT 1, 2) TABLE dblink",
+            "WITH RECURSIVE http (n) AS ((SELECT 1) UNION SELECT n + 1 FROM http) SELECT * FROM http",
+            "SELECT * FROM a AS dblink(b, c)",
+            "SELECT * FROM (SELECT 1) AS http(b) JOIN x AS nextval(c) ON true",
+        ] {
+            sql_there(Postgres, text, told).unwrap_or_else(|why| panic!("{text}: {why:?}"));
+        }
+    }
+}
+
+/// Where a `FROM`, a comma or an `AS` isn't of a table.
+#[test]
+fn what_only_looks_like_a_table_is_still_a_call() {
+    for text in [
+        "SELECT x.dblink_exec FROM a x",
+        "SELECT x.\"DBLINK_EXEC\" FROM a x",
+        "SELECT (x).dblink_exec, x.* FROM a x",
+        "SELECT ((x.a)).dblink_exec FROM a x",
+        "SELECT x.a[1].dblink_exec FROM a x",
+        "SELECT dblink_exec.dblink_exec FROM unnest(ARRAY['q']) dblink_exec",
+        "SELECT trim(FROM x.dblink_exec) FROM a x",
+        "SELECT trim(both 'a' FROM x.dblink_exec) FROM a x",
+        "SELECT substring('a' FROM x.dblink_exec) FROM a x",
+        "SELECT extract(epoch FROM x.dblink_exec) FROM a x",
+        "SELECT trim(t.select FROM x.dblink_exec) FROM a x",
+        "SELECT trim((SELECT 'a') FROM x.dblink_exec) FROM a x",
+        "SELECT trim((SELECT 'a' FROM a) FROM x.dblink_exec) FROM a x",
+        "SELECT 'a' IS DISTINCT FROM x.dblink_exec FROM a x",
+        "SELECT 'a' IS NOT DISTINCT /* */ FROM x.dblink_exec FROM a x",
+        "SELECT 1 FROM a x JOIN b ON x.a IS DISTINCT FROM x.dblink_exec",
+        "SELECT 1 FROM a x JOIN b ON x.dblink_exec = 'x'",
+        "SELECT 1 FROM a x JOIN b ON (x.a, x.dblink_exec) = (1, 2)",
+        "SELECT 1 FROM a x JOIN b ON x.a = ANY (ARRAY[x.a, x.dblink_exec])",
+        "SELECT 1 FROM a x, unnest(ARRAY[x.a, x.dblink_exec])",
+        "SELECT 1 FROM a x, f(x.a, x.dblink_exec)",
+        "SELECT 1 FROM a x, LATERAL (SELECT x.dblink_exec) y",
+        "SELECT 1 FROM a x, LATERAL (VALUES (x.a, x.dblink_exec)) y",
+        "SELECT 1 FROM a x, LATERAL (VALUES (x.a), (x.dblink_exec)) y",
+        "SELECT 1 FROM a x, (VALUES (1), (x.dblink_exec)) y",
+        "SELECT 1 FROM a x, ROWS FROM (unnest(x.a), unnest(x.dblink_exec)) y",
+        "SELECT 1 FROM a x ORDER BY x.a, x.dblink_exec",
+        "SELECT 1 FROM a x GROUP BY x.a, x.dblink_exec",
+        "SELECT 1 FROM a x WHERE x.a IN (1, x.dblink_exec)",
+        "SELECT 1 FROM a x WINDOW w AS (ORDER BY 1), v AS (ORDER BY x.dblink_exec)",
+        "SELECT 1 FROM a x HAVING x.dblink_exec = '' ORDER BY 1, x.dblink_exec",
+        "SELECT 1 FROM a UNION SELECT x.a, x.dblink_exec FROM a x",
+        "SELECT x.a, x.dblink_exec FROM a x",
+        "SELECT * FROM dblink('q') AS (a int)",
+        "SELECT * FROM a, dblink('q') AS (a int)",
+        "SELECT * FROM a, dblink(q) AS (values int)",
+        "SELECT * FROM a, public.dblink(q) AS dblink(b int)",
+        "SELECT * FROM a, LATERAL dblink(a.b) AS (c int)",
+        "SELECT * FROM a JOIN dblink('q') AS t(a int) ON true",
+        "SELECT * FROM ROWS FROM (dblink('q') AS (a int))",
+        "WITH a(b) AS (SELECT dblink('q')) SELECT * FROM a",
+        "WITH a AS (SELECT 1) SELECT 1, dblink(a) FROM a",
+        "SELECT DISTINCT ON (a) dblink_exec(a) FROM a",
+        "SELECT CAST(dblink_exec('q') AS text)",
+    ] {
+        let why = sql_there(Postgres, text, &told()).map(drop);
+        let why = why.expect_err(text).why;
+        assert!(matches!(why, Refusal::Function(_)), "{text}: {why:?}");
+    }
+}
+
+#[test]
+fn a_sample_of_a_table_is_read() {
+    for told in [&told(), &Volatile::new()] {
+        for text in [
+            "SELECT * FROM a TABLESAMPLE SYSTEM (10)",
+            "SELECT * FROM a b TABLESAMPLE system(0.1) REPEATABLE (3) WHERE b.c = 1",
+            "SELECT * FROM a TABLESAMPLE BERNOULLI (10)",
+        ] {
+            sql_there(Postgres, text, told).unwrap_or_else(|why| panic!("{text}: {why:?}"));
+        }
+    }
+    assert_eq!(
+        why(Postgres, "SELECT system(10)"),
+        Refusal::Function("system".into())
+    );
+    assert_eq!(
+        why(Postgres, "SELECT 1 FROM a TABLESAMPLE SYSTEM (dblink('q'))"),
+        Refusal::Function("dblink".into())
+    );
+}
+
+/// A word that begins a statement is a name anywhere else.
+#[test]
+fn a_column_called_as_a_statement_is_read() {
+    for word in [
+        "copy", "call", "do", "set", "lock", "execute", "truncate", "merge", "insert", "update",
+        "delete", "replace",
+    ] {
+        for text in [
+            "SELECT max({}) FROM t",
+            "SELECT ({}) FROM t",
+            "SELECT {}, t.{}, ({} IS NULL), ({} + 1), (1 + {}) {} FROM t",
+            "SELECT count(*) AS {}, ({}) AS b FROM t WHERE ({} = 1 OR {} IN (1, 2))",
+            "SELECT string_agg({}, ',' ORDER BY {}) FROM t GROUP BY ({}, a) ORDER BY ({})",
+            "SELECT count(*) {} FROM t",
+            "SELECT * FROM (SELECT 1) {} WHERE {} IN (1, 2)",
+            "WITH {} AS (SELECT 1), a AS (SELECT ({}) FROM t) SELECT ({}) FROM {}",
+            "WITH a ({}) AS (SELECT 1) SELECT {} FROM a",
+            "SELECT a FROM t AS x({}, b)",
+        ] {
+            for engine in [Postgres, MySql, Sqlite] {
+                passes(engine, &text.replace("{}", word));
+            }
+        }
+        let text = format!("SELECT * FROM json_to_record(a) AS ({word} int, b text)");
+        passes(Postgres, &text);
+    }
+    for text in [
+        "SELECT substring(a FOR key), substring(a FROM 1 FOR no) FROM t",
+        "SELECT overlay(a PLACING b FROM 1 FOR share) FROM t",
+        "SELECT t.into, t.for FROM t",
+    ] {
+        passes(Postgres, text);
+    }
+    passes(MySql, "DESCRIBE copy");
+    passes(
+        MySql,
+        "SELECT * FROM t WHERE `lock` IN (1) AND t.lock IN (2)",
+    );
+}
+
+#[test]
+fn a_statement_that_writes_is_found_wherever_it_may_be() {
+    for engine in [Postgres, MySql, Sqlite] {
+        for text in [
+            "WITH a AS (UPDATE t SET b = 1) SELECT 1",
+            "WITH a AS (UPDATE t SET b = 1, c = 2 RETURNING *) SELECT 1",
+            "WITH a AS MATERIALIZED (UPDATE ONLY t SET b = 1) SELECT 1",
+            "WITH a AS (UPDATE x.t SET b = 1) SELECT 1",
+            "WITH a (b) AS (SELECT 1) DELETE FROM t",
+            "WITH a AS (SELECT 1), b AS (SELECT 2) UPDATE t SET c = 1",
+            "WITH RECURSIVE a AS (SELECT 1) SEARCH DEPTH FIRST BY b SET c DELETE FROM t",
+            "WITH RECURSIVE a AS (SELECT 1) CYCLE b SET c USING d DELETE FROM t",
+            "SELECT * FROM (WITH a AS (SELECT 1) DELETE FROM t) x",
+            "SELECT * FROM (WITH a AS (DELETE FROM t) SELECT 1) x",
+            "SELECT * FROM (DELETE FROM t RETURNING *) x",
+            "SELECT * FROM (UPDATE t SET b = 1 RETURNING *) x",
+            "WITH a AS (SELECT 1) CALL b()",
+            "EXPLAIN WITH a AS (DELETE FROM t RETURNING *) SELECT 1",
+        ] {
+            let why = why(engine, text);
+            assert!(
+                matches!(why, Refusal::Word(_)),
+                "{engine:?} {text}: {why:?}"
+            );
+        }
+    }
+    assert_eq!(
+        why(Postgres, "WITH a AS (UPDATE \"t\" AS x SET b = 1) SELECT 1"),
+        Refusal::Word("UPDATE".into())
+    );
+    assert_eq!(
+        why(Postgres, "(SELECT * FROM t) FOR UPDATE"),
+        Refusal::Locks
+    );
+    assert_eq!(why(Postgres, "TABLE t FOR SHARE"), Refusal::Locks);
+}
+
+/// It does no more than running it: what it explains is judged as itself.
+#[test]
+fn an_explain_that_runs_is_as_good_as_what_it_runs() {
+    for (engine, text) in [
+        (Postgres, "EXPLAIN ANALYZE SELECT 1"),
+        (
+            Postgres,
+            "EXPLAIN ANALYZE VERBOSE WITH a AS (SELECT 1) TABLE a",
+        ),
+        (Postgres, "EXPLAIN (ANALYZE, BUFFERS, FORMAT json) SELECT 1"),
+        (Postgres, "EXPLAIN (COSTS off, \"analyze\" true) (SELECT 1)"),
+        (MySql, "EXPLAIN ANALYZE SELECT 1"),
+        (MySql, "EXPLAIN ANALYZE FORMAT=TREE SELECT 1"),
+        (MySql, "DESCRIBE ANALYZE WITH a AS (SELECT 1) SELECT 1"),
+        (MySql, "ANALYZE SELECT 1"),
+        (MySql, "ANALYZE FORMAT=JSON SELECT 1"),
+    ] {
+        assert_eq!(passes(engine, text).opens, Opens::Told, "{text}");
+        assert_eq!(opens(engine, text), Opens::Told, "{text}");
+    }
+    for (engine, text, why_not) in [
+        (
+            Postgres,
+            "EXPLAIN ANALYZE DELETE FROM t",
+            Refusal::Begins("DELETE".into()),
+        ),
+        (
+            Postgres,
+            "EXPLAIN VERBOSE ANALYSE DELETE FROM t",
+            Refusal::Begins("DELETE".into()),
+        ),
+        (
+            Postgres,
+            "EXPLAIN (ANALYZE) CREATE TABLE a AS SELECT 1",
+            Refusal::Begins("CREATE".into()),
+        ),
+        (
+            Postgres,
+            "EXPLAIN (ANALYZE) EXECUTE a",
+            Refusal::Begins("EXECUTE".into()),
+        ),
+        (
+            Postgres,
+            "EXPLAIN ANALYZE SELECT pg_reload_conf()",
+            Refusal::Function("pg_reload_conf".into()),
+        ),
+        (
+            Postgres,
+            "EXPLAIN ANALYZE WITH a AS (DELETE FROM t RETURNING *) SELECT 1",
+            Refusal::Word("DELETE".into()),
+        ),
+        (
+            Postgres,
+            "EXPLAIN ANALYZE SELECT 1 INTO a",
+            Refusal::Word("INTO".into()),
+        ),
+        (
+            Postgres,
+            "ANALYZE SELECT 1",
+            Refusal::Begins("ANALYZE".into()),
+        ),
+        (
+            MySql,
+            "EXPLAIN ANALYZE UPDATE t SET a = 1",
+            Refusal::Begins("UPDATE".into()),
+        ),
+        (
+            MySql,
+            "EXPLAIN ANALYZE SELECT load_file('a')",
+            Refusal::Function("load_file".into()),
+        ),
+        (MySql, "EXPLAIN ANALYZE t", Refusal::Begins("T".into())),
+        (
+            MySql,
+            "ANALYZE DELETE FROM t",
+            Refusal::Begins("ANALYZE".into()),
+        ),
+        (
+            MySql,
+            "ANALYZE FORMAT=JSON UPDATE t SET a = 1",
+            Refusal::Begins("ANALYZE".into()),
+        ),
+        // It writes what it counts.
+        (MySql, "ANALYZE TABLE t", Refusal::Begins("ANALYZE".into())),
+        (
+            MySql,
+            "ANALYZE LOCAL TABLE t",
+            Refusal::Begins("ANALYZE".into()),
+        ),
+        (MySql, "ANALYZE", Refusal::Begins("ANALYZE".into())),
+        (
+            Sqlite,
+            "EXPLAIN ANALYZE SELECT 1",
+            Refusal::Begins("ANALYZE".into()),
+        ),
+    ] {
+        assert_eq!(why(engine, text), why_not, "{text}");
+    }
+}
+
+#[test]
+fn a_function_of_the_users_own_in_mysql_runs() {
+    for name in [
+        "test_total",
+        "service_level",
+        "http_status_text",
+        "sys_date",
+        "audit_total",
+        "lambda_calculus",
+    ] {
+        passes(MySql, &format!("SELECT {name}(1), shop.{name}(2)"));
+    }
+    for name in [
+        "http_get",
+        "http_post",
+        "http_put",
+        "http_delete",
+        "service_get_read_locks",
+        "service_get_write_locks",
+        "service_release_locks",
+        "sys_exec",
+        "sys_eval",
+        "sys_set",
+        "audit_log_filter_set_user",
+        "audit_api_message_emit_udf",
+        "lambda_async",
+        "lambda_sync",
+    ] {
+        assert_eq!(
+            why(MySql, &format!("SELECT {name}('a')")),
+            Refusal::Function(name.into())
+        );
+    }
+}
+
+#[test]
+fn the_pragmas_that_only_tell_do_it_without_a_value() {
+    for name in [
+        "journal_mode",
+        "cache_size",
+        "synchronous",
+        "busy_timeout",
+        "locking_mode",
+        "query_only",
+        "main.wal_autocheckpoint",
+        "foreign_key_check",
+    ] {
+        passes(Sqlite, &format!("PRAGMA {name}"));
+    }
+    passes(Sqlite, "PRAGMA foreign_key_check(t)");
+    for text in [
+        "PRAGMA cache_size = 5",
+        "PRAGMA cache_size(5)",
+        "PRAGMA synchronous = OFF",
+        "PRAGMA locking_mode(exclusive)",
+        "PRAGMA optimize",
+        "PRAGMA wal_checkpoint",
+        "PRAGMA incremental_vacuum",
+        "PRAGMA shrink_memory",
+        "PRAGMA case_sensitive_like",
+    ] {
+        assert_eq!(why(Sqlite, text), Refusal::Begins("PRAGMA".into()));
+    }
+}
+
+/// For both servers `\N` ends there, whatever comes against it.
+#[test]
+fn a_null_of_mysql_lets_go_of_the_word_after_it() {
+    assert_eq!(why(MySql, r"SELECT \NLOCK IN SHARE MODE"), Refusal::Locks);
+    for text in [r"SELECT \NINTO OUTFILE '/tmp/a'", r"SELECT 1, \NINTO @a"] {
+        assert_eq!(why(MySql, text), Refusal::Word("INTO".into()), "{text}");
+    }
+    passes(MySql, r"SELECT \N, \N AS a, coalesce(\N, 1)");
+}
+
+/// What is of another program's console is refused, saying how it is asked
+/// here.
+#[test]
+fn an_order_of_a_console_says_how_it_is_asked_here() {
+    for (engine, text) in [
+        (Postgres, "\\dt"),
+        (Postgres, "  \\d+ \"a b"),
+        (Postgres, "\\copy t to 'a.csv'"),
+        (MySql, "\\s"),
+        (Sqlite, ".tables"),
+        (Sqlite, "\n.schema 'x"),
+        (Engine::Mongo, "db.user.find({})"),
+        (Engine::Mongo, " db[\"user\"].find()"),
+        (Engine::Mongo, "db.getCollection('a \"b').deleteMany({})"),
+        (Engine::Mongo, "show collections"),
+        (Engine::Mongo, "use shop"),
+    ] {
+        let refused = check(engine, text).expect_err(text);
+        let Refusal::Console(as_query) = &refused.why else {
+            panic!("{text}: {refused:?}")
+        };
+        assert_eq!(check(engine, as_query), Ok(()), "{as_query}");
+        let as_query = as_query.clone();
+        assert_eq!(DbProblem::from(refused), DbProblem::Console(as_query));
+    }
+    for (text, collection) in [
+        ("db.user.find({a: 1})", "user"),
+        ("db.a.b.aggregate([])", "a.b"),
+        ("db['it is'].find()", "it is"),
+        ("db.getCollection('a \"b').find()", "a \"b"),
+        ("db.stats()", "collection"),
+        ("show dbs", "collection"),
+    ] {
+        let Refusal::Console(as_query) = ask(text).unwrap_err().why else {
+            panic!("{text}")
+        };
+        assert_eq!(ask(&as_query).unwrap().collection, collection, "{text}");
+    }
 }
 
 #[test]
@@ -649,6 +1081,28 @@ mod of_mongo {
         assert!(matches!(asked.unwrap().what, Asked::Pipeline(stages) if stages.len() == 5));
     }
 
+    /// They tell of the collection itself, and only before anything else.
+    #[test]
+    fn the_figures_of_a_collection_are_read_first() {
+        for first in [
+            r#"{"$collStats": {"storageStats": {}}}"#,
+            r#"{"$indexStats": {}}"#,
+        ] {
+            let with = |stages: &str| format!(r#"{{"collection": "a", "pipeline": [{stages}]}}"#);
+            ask(&with(first)).unwrap();
+            ask(&with(&format!(r#"{first}, {{"$limit": 1}}"#))).unwrap();
+            let name = &first[2..first.find("\":").unwrap()];
+            for text in [
+                format!(r#"{{"$limit": 1}}, {first}"#),
+                format!(r#"{{"$facet": {{"a": [{first}]}}}}"#),
+            ] {
+                assert_eq!(why(&with(&text)), Refusal::Stage(name.into()));
+            }
+            let writes = with(&format!(r#"{first}, {{"$out": "b"}}"#));
+            assert_eq!(why(&writes), Refusal::Operator("$out".into()));
+        }
+    }
+
     #[test]
     fn what_writes_or_runs_code_is_refused_at_any_depth() {
         for (inside, name) in [
@@ -701,7 +1155,6 @@ mod of_mongo {
             r#"{"collection": "a", "pipeline": [], "filter": {}}"#,
             r#"{"collection": "a", "pipeline": [{"$facet": []}]}"#,
             r#"{"collection": "a", "pipeline": [{"$lookup": {"pipeline": 1}}]}"#,
-            "db.a.drop()",
         ] {
             assert!(
                 matches!(why(text), Refusal::Form(_) | Refusal::Operator(_)),

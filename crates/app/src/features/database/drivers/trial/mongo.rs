@@ -296,6 +296,31 @@ fn mongo_says_what_is_wrong() {
 
 #[test]
 #[ignore = "needs GS_TRIAL_MONGO"]
+fn mongo_tells_of_a_collection() {
+    let db = open(Engine::Mongo, HERE, "admin");
+    let ask = |stages: &str| {
+        let text = format!(r#"{{"collection": "customers", "pipeline": [{stages}]}}"#);
+        ask(&*db, &text).map(|(taken, _)| {
+            let names = taken.columns.iter().map(|column| column.name.clone());
+            (names.collect::<Vec<_>>(), taken.rows.len())
+        })
+    };
+    let (names, rows) = ask(r#"{"$collStats": {"storageStats": {}, "count": {}}}"#).unwrap();
+    assert!(names.contains(&"storageStats".into()) && rows == 1);
+    let (names, rows) = ask(r#"{"$indexStats": {}}, {"$sort": {"name": 1}}"#).unwrap();
+    assert!(names.contains(&"accesses".into()) && rows >= 2);
+    for text in [
+        r#"{"$match": {}}, {"$indexStats": {}}"#,
+        r#"{"$collStats": {"count": {}}}, {"$out": "a"}"#,
+        r#"{"$indexStats": {}}, {"$merge": "a"}"#,
+    ] {
+        let ended = ask(text);
+        assert!(matches!(ended, Err(DbProblem::NotReading(_))), "{ended:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs GS_TRIAL_MONGO"]
 fn mongo_lets_nothing_be_written() {
     let db = open(Engine::Mongo, HERE, "admin");
     let other = other();
@@ -367,7 +392,7 @@ fn mongo_lets_nothing_be_written() {
         assert!(
             matches!(
                 guarded,
-                Err(DbProblem::NotReading(_) | DbProblem::Query { .. })
+                Err(DbProblem::NotReading(_) | DbProblem::Query { .. } | DbProblem::Console(_))
             ) || way.contains("$cmd"),
             "{way}: {guarded:?}"
         );

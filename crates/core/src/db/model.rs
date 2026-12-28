@@ -143,6 +143,8 @@ pub enum DbProblem {
     Tls(String),
     /// It would change something, or it can't be told that it wouldn't.
     NotReading(String),
+    /// It is written for the engine's own console. A query to begin with.
+    Console(String),
     /// The database's own words, and where in the text, from 0 in bytes.
     Query {
         said: String,

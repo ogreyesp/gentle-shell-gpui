@@ -133,7 +133,7 @@ fn a_pasted_address_fills_the_form(cx: &mut TestAppContext) {
         s.says("database-form-said"),
         "En el portapapeles no hay una dirección como postgres://usuario@servidor/base."
     );
-    let address = format!("postgres://ana:{PASSWORD}@casa.example/libros");
+    let address = format!("postgres://ana:{PASSWORD}@casa.example:6543/libros");
     paste(&mut s, &address);
     s.click("database-save");
     s.until("saved", |s| store::connections(&s.dir.0).len() == 2);
@@ -148,16 +148,132 @@ fn a_pasted_address_fills_the_form(cx: &mut TestAppContext) {
     });
 }
 
-/// Pasted in the field of the server, as many people do.
+/// Pasted in the field of the server, as many people do: at once, and saying
+/// it.
 #[gpui_kit::test]
 fn an_address_in_the_servers_field_is_taken_apart(cx: &mut TestAppContext) {
+    for field in ["host", "name"] {
+        let mut s = screen(cx);
+        s.click("database-new");
+        let address = format!("postgres://ana:{PASSWORD}@casa.example/libros");
+        s.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address));
+        s.click(&format!("database-field-{field}"));
+        s.keys("secondary-v");
+        let tree = s.tree().to_string();
+        assert!(!tree.contains(PASSWORD), "its password was in sight");
+        assert!(tree.contains("casa.example") && !tree.contains("://"));
+        assert!(s.says("database-form-said").contains("en su campo"));
+    }
+}
+
+/// Written by hand it is one only at its end: until then nothing is taken,
+/// and what the other fields had and it doesn't say stays.
+#[gpui_kit::test]
+fn an_address_written_by_hand_loses_nothing(cx: &mut TestAppContext) {
     let mut s = screen(cx);
     s.click("database-new");
-    let address = format!("postgres://ana:{PASSWORD}@casa.example/libros");
-    s.fill("host", &address);
+    s.fill("user", "eva");
+    s.fill("password", PASSWORD);
+    s.fill("database", "libros");
+    s.fill("host", "postgres://");
+    // Left halfway, it is still there, and it is said.
+    s.click("database-field-port");
+    assert!(s.says("database-form-said").contains("Servidor"));
+    s.write("7000");
     let tree = s.tree().to_string();
-    assert!(!tree.contains(PASSWORD), "its password was in sight");
-    assert!(tree.contains("casa.example"));
+    assert!(
+        tree.contains("postgres://") && tree.contains("eva"),
+        "{tree}"
+    );
+    s.fill("host", "postgres://casa.example");
+    let tree = s.tree().to_string();
+    assert!(
+        tree.contains("postgres://casa.example"),
+        "it was taken: {tree}"
+    );
+    s.keys("enter");
+    let tree = s.tree().to_string();
+    assert!(!tree.contains("://"), "{tree}");
+    assert!(s.says("database-form-said").contains("en su campo"));
+    // To be looked at first.
+    assert_eq!(store::connections(&s.dir.0).len(), 1);
+    s.click("database-save");
+    s.until("saved", |s| store::connections(&s.dir.0).len() == 2);
+    let own = store::connections(&s.dir.0).pop().unwrap();
+    assert_eq!((&*own.host, own.port), ("casa.example", Some(7_000)));
+    assert_eq!((&*own.user, &*own.database), ("eva", "libros"));
+    let kept = s.fake.keychain.lock().unwrap().get(&own.id).cloned();
+    assert_eq!(kept.as_deref(), Some(PASSWORD));
+}
+
+#[gpui_kit::test]
+fn a_whole_address_written_by_hand_is_taken_on_leaving_it(cx: &mut TestAppContext) {
+    for field in ["host", "name", "database"] {
+        let mut s = screen(cx);
+        s.click("database-new");
+        s.fill(
+            field,
+            &format!("postgres://ana:{PASSWORD}@casa.example:6543/libros"),
+        );
+        s.click("database-field-user");
+        let tree = s.tree().to_string();
+        assert!(!tree.contains(PASSWORD), "{field}: in sight");
+        assert!(!tree.contains("://"), "{field}: {tree}");
+        for part in ["casa.example", "6543", "ana", "libros"] {
+            assert!(tree.contains(part), "{field}: {part} was lost");
+        }
+        s.click("database-save");
+        s.until("saved", |s| store::connections(&s.dir.0).len() == 2);
+        assert!(!s.files().contains(PASSWORD));
+        let own = store::connections(&s.dir.0).pop().unwrap();
+        assert!(!own.name.is_empty());
+        assert_eq!((&*own.host, own.port), ("casa.example", Some(6_543)));
+    }
+}
+
+/// Neither PostgreSQL nor MySQL would find a server called so.
+#[gpui_kit::test]
+fn a_port_written_with_its_server_goes_to_its_field(cx: &mut TestAppContext) {
+    let mut s = screen(cx);
+    s.click("database-new");
+    s.fill("host", "db.example.com:5433");
+    s.click("database-field-user");
+    let said = s.says("database-form-said");
+    assert!(said.contains("5433") && said.contains("Puerto"), "{said}");
+    // One that takes the place of another has to be looked at.
+    s.fill("host", "[::1]:5434");
+    s.keys("enter");
+    let said = s.says("database-form-said");
+    assert!(said.contains("5434"), "{said}: {}", s.tree());
+    assert_eq!(store::connections(&s.dir.0).len(), 1);
+    // The same one again is nothing new: it is saved.
+    s.fill("host", "[::1]:5434");
+    s.keys("enter");
+    s.until("saved", |s| store::connections(&s.dir.0).len() == 2);
+    let own = store::connections(&s.dir.0).pop().unwrap();
+    assert_eq!((&*own.host, own.port), ("::1", Some(5_434)));
+}
+
+/// A name with a colon is only a name, also while it is written.
+#[gpui_kit::test]
+fn a_name_with_a_colon_stays(cx: &mut TestAppContext) {
+    let mut s = screen(cx);
+    s.click("database-new");
+    s.fill("host", "casa.example");
+    for name in ["Compass: north", "Pass: the good one"] {
+        s.fill("name", name);
+        assert!(s.tree().to_string().contains(name), "{name}");
+        assert!(!s.shows("database-form-said"), "{name}");
+    }
+    // What isn't told while it is written is told when it would be saved.
+    for (field, text) in [("user", "ana/hunter2@casa"), ("name", "pw hunter2")] {
+        s.fill(field, text);
+        s.click("database-save");
+        let said = s.says("database-form-said");
+        assert!(said.contains("contraseña"), "{field}: {said}");
+        assert!(!s.tree().to_string().contains("hunter2"), "{field}");
+    }
+    assert_eq!(store::connections(&s.dir.0).len(), 1);
 }
 
 /// A password where it isn't its place is taken from sight at once, is said,
@@ -195,7 +311,7 @@ fn a_password_in_any_field_is_said_and_never_saved(cx: &mut TestAppContext) {
         ("user", "ana:secreta", "Usuario"),
         ("host", "casa example", "Servidor"),
         ("database", "libros?sslmode=require", "Base de datos"),
-        ("name", "mysql://casa/libros", "Nombre"),
+        ("name", "mysql://", "Nombre"),
     ] {
         s.fill("host", "casa.example");
         s.fill(field, text);
@@ -217,12 +333,14 @@ fn a_password_in_any_field_is_said_and_never_saved(cx: &mut TestAppContext) {
 fn an_ambiguous_address_is_said(cx: &mut TestAppContext) {
     let mut s = screen(cx);
     s.click("database-new");
-    let address = format!("postgres://ana:{PASSWORD}?x@casa.example/libros");
+    let address = format!("postgres://ana:{PASSWORD}@x?y@casa.example/libros");
     s.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address.clone()));
     s.click("database-paste");
     assert!(s.says("database-form-said").contains("%40"));
-    s.fill("host", &address);
-    assert!(s.says("database-form-said").contains("%40"));
+    s.click("database-field-host");
+    s.keys("secondary-v");
+    let said = s.says("database-form-said");
+    assert!(said.contains("%40") && said.contains("Servidor"), "{said}");
     assert!(!s.tree().to_string().contains(PASSWORD));
 }
 
@@ -249,6 +367,21 @@ fn connections_that_cant_be_read_are_said(cx: &mut TestAppContext) {
         said.contains("connections.json") && said.contains("open.json"),
         "{said}"
     );
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn queries_that_cant_be_read_nor_put_aside_are_said(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let s = screen(cx);
+    let folder = s.dir.0.join("database");
+    std::fs::write(folder.join("open.json"), "{").unwrap();
+    let may = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    may(0o500);
+    let mut s = s.again(cx);
+    let said = s.says("database-said");
+    may(0o700);
+    assert!(said.contains("Siguen en open.json"), "{said}");
 }
 
 #[gpui_kit::test]
@@ -354,6 +487,82 @@ fn without_a_keychain_it_asks_each_time(cx: &mut TestAppContext) {
     assert!(!s.files().contains(PASSWORD));
 }
 
+/// It isn't that the password is wrong: nobody read it.
+#[gpui_kit::test]
+fn a_keychain_that_says_no_is_said(cx: &mut TestAppContext) {
+    let mut s = screen(cx);
+    *s.fake.no_keychain.lock().unwrap() = true;
+    *s.fake.password.lock().unwrap() = Some(PASSWORD.into());
+    let is_said = |s: &mut Screen| {
+        let said = s.says("database-problem");
+        assert!(
+            said.contains("llavero") && said.contains("no secret service"),
+            "{said}"
+        );
+    };
+    s.click("database-edit-c-1");
+    s.click("database-try");
+    s.until("why", |s| s.shows("database-problem"));
+    is_said(&mut s);
+    s.click("database-form-cancel");
+    s.click("database-connect-c-1");
+    s.until("it asks", |s| s.shows("database-field-ask"));
+    is_said(&mut s);
+    // One that was read and isn't good is still that.
+    *s.fake.no_keychain.lock().unwrap() = false;
+    s.fill("ask", "otra");
+    s.keys("enter");
+    s.until("it isn't good", |s| {
+        s.says("database-problem")
+            .starts_with("El usuario o la contraseña")
+    });
+    // A server that wants none opens all the same.
+    *s.fake.no_keychain.lock().unwrap() = true;
+    *s.fake.password.lock().unwrap() = None;
+    s.click("database-connect");
+    s.until("its tables", |s| s.shows("database-row-0"));
+}
+
+/// He goes away from the form while the system asks him about the keychain,
+/// and then says yes.
+#[gpui_kit::test]
+fn a_form_cancelled_while_the_keychain_asks_leaves_nothing(cx: &mut TestAppContext) {
+    for known in [false, true] {
+        let mut s = screen(cx);
+        match known {
+            true => s.click("database-edit-c-1"),
+            false => s.click("database-new"),
+        }
+        s.fill("name", "Otra");
+        s.fill("host", "casa.example");
+        s.fill("password", PASSWORD);
+        let cancel = s.at("database-form-cancel").center();
+        let mut own = s.cx.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            own.simulate_event(gpui_kit::MouseDownEvent {
+                position: cancel,
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            });
+            own.simulate_event(gpui_kit::MouseUpEvent {
+                position: cancel,
+                button: gpui_kit::MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            });
+        })));
+        s.click("database-save");
+        s.wait(100);
+        assert!(!s.shows("database-save"), "{known}: it was cancelled");
+        assert!(s.shows("database-connection-c-1"));
+        assert_eq!(store::connections(&s.dir.0), [saved()], "{known}");
+        let kept = s.fake.keychain.lock().unwrap().clone();
+        assert!(kept.is_empty(), "{known}: a password of nothing");
+        assert!(!s.tree().to_string().contains("Otra"));
+    }
+}
+
 #[gpui_kit::test]
 fn taking_one_away_asks_first(cx: &mut TestAppContext) {
     let mut s = screen(cx);
@@ -381,6 +590,7 @@ fn each_problem_has_words_of_its_own_and_the_servers_below(cx: &mut TestAppConte
         DbProblem::Refused(own()),
         DbProblem::Tls(own()),
         DbProblem::NotReading(own()),
+        DbProblem::Console(own()),
         DbProblem::Query {
             said: own(),
             at: None,

@@ -140,8 +140,10 @@ fn a_result_cut_by_its_size_says_so(cx: &mut TestAppContext) {
     s.new_query("SELECT * FROM pedidos");
     s.run("secondary-enter");
     let said = s.says("database-ended");
-    assert!(said.contains("Hay más") && !said.contains("10"), "{said}");
-    assert!(said.contains("ocupan demasiado"), "{said}");
+    // Without the time it took, which may have any figure.
+    let (_, more) = said.split_once("Hay más").expect(&said);
+    assert!(!more.contains("10"), "{said}");
+    assert!(more.contains("ocupan demasiado"), "{said}");
     s.click("database-row-1");
     s.click("database-tab-data");
     s.until("its rows", |s| {
@@ -300,6 +302,28 @@ fn what_is_written_is_there_the_next_time_and_nothing_runs(cx: &mut TestAppConte
     s.click("database-tab-query-1");
     s.click("database-history");
     assert_eq!(s.says("database-past-0"), "SELECT dos");
+}
+
+/// Pasted by mistake where the queries go, or inside of one.
+#[gpui_kit::test]
+fn the_password_of_an_address_in_a_query_gets_to_no_file(cx: &mut TestAppContext) {
+    let mut s = connected(cx);
+    let address = format!("postgres://ana:{PASSWORD}@casa.example/libros");
+    let inside = format!("SELECT dblink('host=casa user=ana password={PASSWORD}', 'x')");
+    for text in [&address, &inside] {
+        s.new_query(text);
+        s.run("secondary-enter");
+        assert_eq!(s.fake.ran().last(), Some(text), "it runs as it is written");
+        assert_eq!(s.text(), *text);
+    }
+    s.click("database-query-close-2");
+    s.wait(1_000);
+    let files = s.files();
+    assert!(!files.contains(PASSWORD), "{files}");
+    assert!(files.contains("casa.example/libros") && files.contains("SELECT dblink"));
+    let mut s = s.again(cx);
+    s.click("database-tab-query-1");
+    assert_eq!(s.text(), "postgres://ana:•••@casa.example/libros");
 }
 
 #[gpui_kit::test]

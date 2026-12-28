@@ -1,13 +1,16 @@
 //! What the screen keeps for the next time, in `<data>/database/open.json`:
 //! which connection was shown, what was open in each one, the texts of its
-//! queries and their history. Never a password, an address nor a row.
+//! queries and their history. Never a row, nor a password that is known to be
+//! one ([`hidden`]). Two copies of the app may have it open: what one saves
+//! never takes away what the other did.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use gentle_core::db::model::TableId;
-use serde::{Deserialize, Serialize};
+use gentle_core::db::places::hidden;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use super::store;
@@ -56,6 +59,8 @@ pub struct Past {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Work {
+    /// A newer version may have others: the rest is as good as ever.
+    #[serde(deserialize_with = "known")]
     pub section: Section,
     pub table: Option<TableId>,
     pub queries: Vec<Written>,
@@ -70,7 +75,40 @@ pub struct Work {
     more: Map<String, Value>,
 }
 
+fn known<'a, D: Deserializer<'a>>(from: D) -> Result<Section, D::Error> {
+    let said = Value::deserialize(from)?;
+    Ok(serde_json::from_value(said).unwrap_or_default())
+}
+
 impl Work {
+    /// Adds what another copy of the app wrote since `before`: its queries,
+    /// with numbers of here, and what it ran.
+    fn join(&mut self, other: Self, before: Option<&Self>) {
+        let old = before.map_or(&[][..], |before| &before.queries);
+        for query in other.queries {
+            let here = self
+                .queries
+                .iter()
+                .any(|one| hidden(&one.text) == query.text);
+            if !here && !old.contains(&query) && !query.text.trim().is_empty() {
+                let last = self.queries.iter().map(|one| one.number).max();
+                let number = last.unwrap_or(0) + 1;
+                self.queries.push(Written { number, ..query });
+            }
+        }
+        for past in other.history {
+            if !self
+                .history
+                .iter()
+                .any(|one| hidden(&one.text) == past.text)
+            {
+                self.history.push(past);
+            }
+        }
+        self.history.sort_by_key(|past| std::cmp::Reverse(past.at));
+        self.history.truncate(PAST);
+    }
+
     /// Put `text` at the top of the history, once.
     pub fn remember(&mut self, text: &str, at: u64) {
         let text = text.trim();
@@ -103,9 +141,12 @@ pub struct Kept {
     pub work: BTreeMap<String, Work>,
     #[serde(flatten)]
     more: Map<String, Value>,
-    /// Where the one that couldn't be read is now.
+    /// Where what couldn't be read is now.
     #[serde(skip)]
     pub aside: Option<PathBuf>,
+    /// It can't be read, nor put aside: it is still in its place.
+    #[serde(skip)]
+    pub stuck: bool,
 }
 
 fn file(data: &Path) -> PathBuf {
@@ -115,20 +156,110 @@ fn file(data: &Path) -> PathBuf {
 /// What was kept; one that can't be read is put aside, for the next save
 /// takes its place.
 pub fn read(data: &Path) -> Kept {
+    there(data).unwrap_or_default()
+}
+
+/// The same, or none when there is no file.
+fn there(data: &Path) -> Option<Kept> {
     let file = file(data);
     let read = match std::fs::read(&file) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Kept::default(),
-        read => read.and_then(|text| Ok(serde_json::from_slice(&text)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        read => read.and_then(|text| understood(&text)),
     };
-    read.unwrap_or_else(|_: io::Error| Kept {
-        aside: store::aside(&file).ok(),
-        ..Kept::default()
-    })
+    let Ok((mut kept, whole)) = read else {
+        let aside = store::aside(&file).ok();
+        return Some(Kept {
+            stuck: aside.is_none(),
+            aside,
+            ..Kept::default()
+        });
+    };
+    if !whole {
+        // Only what isn't understood of it goes: a copy has it all.
+        kept.aside = store::free(&file)
+            .and_then(|to| std::fs::copy(&file, &to).map(|_| to))
+            .ok();
+        kept.stuck = kept.aside.is_none() || write(data, &kept).is_err();
+    }
+    Some(kept)
+}
+
+/// What it says, and whether all of it: the work of one connection that can't
+/// be read takes nothing from the others.
+fn understood(text: &[u8]) -> io::Result<(Kept, bool)> {
+    let mut all: Map<String, Value> = serde_json::from_slice(text)?;
+    let mut whole = true;
+    if let Some(Value::Object(work)) = all.get_mut("work") {
+        let many = work.len();
+        work.retain(|_, one| serde_json::from_value::<Work>(one.clone()).is_ok());
+        whole = work.len() == many;
+    }
+    Ok((serde_json::from_value(Value::Object(all))?, whole))
+}
+
+/// Saves it, with what another copy of the app saved meanwhile. `before` is
+/// the work that was last known to be in the file, and is again.
+pub fn save(data: &Path, kept: &mut Kept, before: &mut BTreeMap<String, Work>) -> io::Result<()> {
+    let theirs = there(data);
+    if theirs.as_ref().is_some_and(|theirs| theirs.stuck) {
+        return Err(io::Error::other("what there was can't be put aside"));
+    }
+    // Of one put aside just now there is nothing to join: it is all there.
+    if let Some(theirs) = theirs.filter(|theirs| theirs.aside.is_none()) {
+        for (key, value) in theirs.more {
+            kept.more.entry(key).or_insert(value);
+        }
+        let mut theirs = theirs.work;
+        let mine = clean(kept).work;
+        let ids: BTreeSet<&String> = before.keys().chain(mine.keys()).collect();
+        let mut new = Vec::new();
+        for id in ids {
+            let (own, was, other) = (mine.get(id), before.get(id), theirs.remove(id));
+            if other.as_ref() == was {
+                continue;
+            }
+            match other {
+                // Only there it changed.
+                other if own == was => new.push((id.clone(), other)),
+                Some(other) if own.is_some() => {
+                    if let Some(work) = kept.work.get_mut(id) {
+                        work.join(other, was);
+                    }
+                }
+                // What one took away and the other went on with.
+                _ => {}
+            }
+        }
+        new.extend(theirs.into_iter().map(|(id, work)| (id, Some(work))));
+        for (id, work) in new {
+            match work {
+                Some(work) => kept.work.insert(id, work),
+                None => kept.work.remove(&id),
+            };
+        }
+    }
+    write(data, kept)?;
+    *before = clean(kept).work;
+    Ok(())
+}
+
+/// As it may be in a file.
+fn clean(kept: &Kept) -> Kept {
+    let mut kept = kept.clone();
+    for work in kept.work.values_mut() {
+        let queries = work.queries.iter_mut().map(|one| &mut one.text);
+        let history = work.history.iter_mut().map(|past| &mut past.text);
+        for text in queries.chain(history) {
+            *text = hidden(text);
+        }
+    }
+    kept
 }
 
 /// Written whole or not at all, and only for this user: a text may have
 /// something of his data.
-pub fn write(data: &Path, kept: &Kept) -> io::Result<()> {
+fn write(data: &Path, kept: &Kept) -> io::Result<()> {
+    let kept = &clean(kept);
     let file = file(data);
     std::fs::create_dir_all(data.join("database"))?;
     let half = file.with_extension(format!("json.{}.part", std::process::id()));
@@ -221,5 +352,125 @@ mod tests {
             text.contains(r#""later":1"#) && text.contains(r#""pinned":["a"]"#),
             "{text}"
         );
+    }
+
+    fn with(queries: &[&str]) -> Work {
+        let mut work = Work::default();
+        for (at, text) in queries.iter().enumerate() {
+            work.queries.push(Written {
+                number: at as u32 + 1,
+                text: (*text).into(),
+                limit: 1_000,
+            });
+        }
+        work
+    }
+
+    fn texts(work: &Work) -> Vec<(u32, &str)> {
+        let queries = work.queries.iter();
+        queries.map(|one| (one.number, &*one.text)).collect()
+    }
+
+    #[test]
+    fn what_one_connection_has_and_isnt_known_takes_nothing_from_the_others() {
+        let dir = crate::TestDir::new();
+        std::fs::create_dir_all(dir.0.join("database")).unwrap();
+        let newer = r#"{"work": {
+            "a": {"section": "tomorrow", "queries": [{"number": 1, "text": "SELECT 1"}]},
+            "b": {"section": {"plan": 3}, "history": [{"text": "SELECT 2"}]},
+            "c": {"queries": "all"}}}"#;
+        std::fs::write(file(&dir.0), newer).unwrap();
+        let kept = read(&dir.0);
+        assert_eq!(texts(&kept.work["a"]), [(1, "SELECT 1")]);
+        assert_eq!(kept.work["b"].history[0].text, "SELECT 2");
+        // The one that is lost for this version is told, and is in a copy.
+        assert!(!kept.work.contains_key("c") && !kept.stuck);
+        let aside = kept.aside.expect("it is told");
+        assert_eq!(std::fs::read_to_string(aside).unwrap(), newer);
+        let again = read(&dir.0);
+        assert!(again.aside.is_none() && again.work.len() == 2, "only once");
+    }
+
+    #[test]
+    fn two_copies_of_the_app_lose_nothing_of_each_other() {
+        let dir = crate::TestDir::new();
+        let mut first = Kept::default();
+        first.work.insert("a".into(), with(&["SELECT 1"]));
+        first.work.insert("b".into(), with(&["SELECT 2"]));
+        first.work.insert("gone".into(), with(&["SELECT 0"]));
+        let (mut one, mut one_was) = (first, BTreeMap::new());
+        save(&dir.0, &mut one, &mut one_was).unwrap();
+        let mut other = read(&dir.0);
+        let mut other_was = other.work.clone();
+
+        // Each in a connection of its own, and both in the same.
+        one.work
+            .insert("a".into(), with(&["SELECT 1", "SELECT 11"]));
+        one.work.get_mut("a").unwrap().remember("ran here", 5);
+        one.work.insert("new".into(), with(&["SELECT 3"]));
+        one.work.remove("gone");
+        save(&dir.0, &mut one, &mut one_was).unwrap();
+        other.work.insert("b".into(), with(&["SELECT 22"]));
+        other
+            .work
+            .insert("a".into(), with(&["SELECT 1", "SELECT 'other'"]));
+        other.work.get_mut("a").unwrap().remember("ran there", 7);
+        save(&dir.0, &mut other, &mut other_was).unwrap();
+        save(&dir.0, &mut one, &mut one_was).unwrap();
+        for kept in [&read(&dir.0), &one, &other] {
+            let all = texts(&kept.work["a"]);
+            assert_eq!(all[0], (1, "SELECT 1"));
+            assert_eq!(all.len(), 3, "{all:?}");
+            for text in ["SELECT 11", "SELECT 'other'"] {
+                assert!(all.iter().any(|(_, one)| *one == text), "{text}: {all:?}");
+            }
+            let ran: Vec<_> = kept.work["a"].history.iter().map(|it| &*it.text).collect();
+            assert_eq!(ran, ["ran there", "ran here"]);
+            assert_eq!(texts(&kept.work["b"]), [(1, "SELECT 22")]);
+            assert_eq!(texts(&kept.work["new"]), [(1, "SELECT 3")]);
+            assert!(!kept.work.contains_key("gone"));
+        }
+        // What one closes stays closed, and saving again adds nothing.
+        one.work.get_mut("a").unwrap().queries.truncate(1);
+        save(&dir.0, &mut one, &mut one_was).unwrap();
+        save(&dir.0, &mut other, &mut other_was).unwrap();
+        save(&dir.0, &mut one, &mut one_was).unwrap();
+        assert_eq!(texts(&read(&dir.0).work["a"]), [(1, "SELECT 1")]);
+    }
+
+    /// A text that is hidden in the file isn't another one.
+    #[test]
+    fn a_password_in_a_query_is_only_in_the_screen() {
+        let dir = crate::TestDir::new();
+        let text = "postgres://ana:hunter2@h/db";
+        let (mut kept, mut was) = (Kept::default(), BTreeMap::new());
+        let mut work = with(&[text]);
+        work.remember(text, 1);
+        kept.work.insert("a".into(), work);
+        for _ in 0..3 {
+            save(&dir.0, &mut kept, &mut was).unwrap();
+        }
+        assert_eq!(texts(&kept.work["a"]), [(1, text)]);
+        assert_eq!(kept.work["a"].history.len(), 1);
+        let there = std::fs::read_to_string(file(&dir.0)).unwrap();
+        assert!(!there.contains("hunter2") && there.contains("ana"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_that_cant_be_read_nor_put_aside_stays_and_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::TestDir::new();
+        let folder = dir.0.join("database");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(file(&dir.0), "{").unwrap();
+        let may = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode));
+        may(0o500).unwrap();
+        let mut kept = read(&dir.0);
+        let told = kept.stuck && kept.aside.is_none();
+        let saved = save(&dir.0, &mut kept, &mut BTreeMap::new());
+        may(0o700).unwrap();
+        assert!(told && saved.is_err());
+        assert_eq!(std::fs::read_to_string(file(&dir.0)).unwrap(), "{");
     }
 }

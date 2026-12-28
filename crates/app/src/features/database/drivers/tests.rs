@@ -463,6 +463,44 @@ fn nothing_is_written_with_the_guard_or_without_it() {
 }
 
 #[test]
+fn the_pragmas_that_tell_run_and_change_nothing() {
+    let folder = Folder::new();
+    let path = made(&folder, SHOP);
+    let (before, names) = (copy_of(&path), folder.names());
+    let db = connect(&to_file(path.clone()), None).unwrap();
+    let mut fails = Vec::new();
+    for (name, is) in [
+        ("journal_mode", "delete"),
+        ("main.journal_mode", "delete"),
+        ("cache_size", "-2000"),
+        ("synchronous", "2"),
+        ("foreign_keys", "1"),
+        ("busy_timeout", "3000"),
+        ("locking_mode", "normal"),
+        ("temp_store", "2"),
+        ("query_only", "1"),
+        ("wal_autocheckpoint", "1000"),
+        ("journal_size_limit", "-1"),
+        ("writable_schema", "0"),
+        ("page_count", ""),
+        ("max_page_count", ""),
+        ("mmap_size", ""),
+        ("data_version", ""),
+    ] {
+        match ask(&*db, &format!("PRAGMA {name}")) {
+            Ok((taken, _)) if is.is_empty() || taken.text()[0][0] == is => {}
+            ended => fails.push((name, ended.map(|(taken, _)| format!("{:?}", taken.text())))),
+        }
+    }
+    // Of nothing to say, in a file as good as this one.
+    let checked = ask(&*db, "PRAGMA foreign_key_check").map(|(_, ran)| ran.rows);
+    drop(db);
+    assert!(fails.is_empty(), "{fails:#?}");
+    assert_eq!(checked, Ok(0));
+    assert_eq!((copy_of(&path), folder.names()), (before, names));
+}
+
+#[test]
 fn a_file_that_another_program_writes_is_read() {
     let folder = Folder::new();
     let path = folder.path("the wal ñ%41?#.db");

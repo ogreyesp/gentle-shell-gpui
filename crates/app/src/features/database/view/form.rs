@@ -3,7 +3,7 @@
 //! and nowhere else: what is mirrored of the fields leaves it out.
 
 use gentle_core::db::model::Tls;
-use gentle_core::db::places::{Part, Wrong, has_password, misplaced};
+use gentle_core::db::places::{Part, Wrong, has_password, misplaced, split_port};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
@@ -28,6 +28,16 @@ enum What {
 }
 
 impl What {
+    const ALL: [Self; 7] = [
+        Self::Name,
+        Self::Host,
+        Self::Port,
+        Self::User,
+        Self::Password,
+        Self::Database,
+        Self::Authority,
+    ];
+
     fn id(self) -> &'static str {
         match self {
             Self::Name => "name",
@@ -88,6 +98,10 @@ pub(super) struct Form {
     problem: Option<DbProblem>,
     /// It is being tried or saved.
     busy: Option<(bool, Task<()>)>,
+    /// While it is on screen: what is saved asks for it.
+    here: Arc<()>,
+    /// Its fields are about to show what it has now.
+    shows: bool,
 }
 
 impl Form {
@@ -100,6 +114,8 @@ impl Form {
             said: None,
             problem: None,
             busy: None,
+            here: Arc::default(),
+            shows: false,
         }
     }
 
@@ -137,7 +153,11 @@ impl Form {
     /// What the screen is called while it is open.
     pub fn title(&self, cx: &App) -> String {
         match self.known {
-            true => said(cx, "database.edit", &[("name", &self.to.name)]),
+            true => {
+                // Without the address that may be on its way there.
+                let name = self.to.name.split("://").next().unwrap_or_default();
+                said(cx, "database.edit", &[("name", name)])
+            }
             false => language::text(cx, "database.new"),
         }
     }
@@ -174,6 +194,7 @@ impl Form {
     /// What is wrong with it, or the connection as it is saved.
     fn whole(&self, cx: &App) -> Result<Connection, Refused> {
         let mut to = self.to.clone();
+        let mut port_said = self.port.clone();
         for text in [&mut to.name, &mut to.host, &mut to.user, &mut to.database] {
             *text = text.trim().to_string();
         }
@@ -187,7 +208,10 @@ impl Form {
             if to.host.is_empty() {
                 return Err(language::text(cx, "database.form.no_host").into());
             }
-            to.port = match self.port.trim() {
+            if let Some((host, port)) = split_port(&to.host) {
+                (port_said, to.host) = (port.to_string(), host.into());
+            }
+            to.port = match port_said.trim() {
                 "" => None,
                 port => match port.parse::<u16>() {
                     Ok(port) if port > 0 => Some(port),
@@ -269,40 +293,85 @@ impl DatabaseView {
         }
     }
 
-    /// Fill it with an address, whose password goes to its field.
-    fn fill_form(
-        &mut self,
-        to: Connection,
-        secret: Option<Secret>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Fill it with an address, whose password goes to its field. What the
+    /// address doesn't say stays as it was, and what came of it is said.
+    fn fill_form(&mut self, to: Connection, secret: Option<Secret>, cx: &mut Context<Self>) {
+        let taken = language::text(cx, "database.form.taken");
         let Some(form) = self.form() else { return };
-        let (id, name) = (form.to.id.clone(), form.to.name.clone());
-        let own = Connection {
-            id,
-            name: if name.is_empty() {
-                to.name.clone()
-            } else {
-                name
+        // The usual port of another engine is another one.
+        if to.port.is_some() || form.to.engine != to.engine {
+            form.port = to.port.map(|port| port.to_string()).unwrap_or_default();
+        }
+        let or = |new: String, old: &mut String| match new.is_empty() {
+            true => std::mem::take(old),
+            false => new,
+        };
+        let old = &mut form.to;
+        form.to = Connection {
+            id: std::mem::take(&mut old.id),
+            name: match old.name.trim().is_empty() {
+                true => to.name,
+                false => std::mem::take(&mut old.name),
             },
+            user: or(to.user, &mut old.user),
+            database: or(to.database, &mut old.database),
+            authority: to.authority.or(old.authority.take()),
             ..to
         };
-        *form = Form::new(own, form.known);
-        if let Some(secret) = secret {
-            let input = self.form_field(What::Password, window, cx);
-            input.update(cx, |input, cx| {
-                input.set_value(secret.reveal().to_string(), window, cx)
-            });
-        }
-        cx.notify();
+        (form.said, form.problem) = (Some(taken), None);
+        self.show_values(secret, cx);
     }
 
-    fn paste_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// What the form has goes to its fields, that keep the keyboard; and a
+    /// password, if there is one, to its own.
+    fn show_values(&mut self, secret: Option<Secret>, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(form) = self.form() else { return };
+        let here = form.fields.values().flatten().next();
+        let here = here.map(|field| field.window);
+        form.shows = true;
+        let this = cx.weak_entity();
+        // From where there is no window at hand.
+        cx.defer(move |cx| {
+            let window = match here {
+                Some(here) => cx.windows().into_iter().find(|one| one.window_id() == here),
+                None => cx.active_window(),
+            };
+            let _ = this.update(cx, |this, _| {
+                if let Some(form) = this.form() {
+                    form.shows = false;
+                }
+            });
+            let Some(window) = window else { return };
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    for what in What::ALL {
+                        let Some(form) = this.form() else { return };
+                        let known = form.fields.get(&what).is_some_and(Option::is_some);
+                        let value = match (what, &secret) {
+                            (What::Password, None) => continue,
+                            (What::Password, Some(secret)) => secret.reveal().to_string(),
+                            _ if !known => continue,
+                            _ => form.value(what).to_string(),
+                        };
+                        let input = this.form_field(what, window, cx);
+                        if input.read(cx).value() != value.as_str() {
+                            input.update(cx, |input, cx| input.set_value(value, window, cx));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn paste_address(&mut self, cx: &mut Context<Self>) {
+        if self.form().is_none_or(|form| form.busy.is_some()) {
+            return;
+        }
         let pasted = cx.read_from_clipboard().and_then(|item| item.text());
         let taken = (self.doors.address)(pasted.unwrap_or_default().trim());
         let none = match taken {
-            Ok((to, secret)) => return self.fill_form(to, secret, window, cx),
+            Ok((to, secret)) => return self.fill_form(to, secret, cx),
             Err(NoAddress::Ambiguous) => language::text(cx, "database.form.ambiguous"),
             Err(NoAddress::Other) => language::text(cx, "database.form.no_address"),
         };
@@ -352,62 +421,108 @@ impl DatabaseView {
     ) {
         match event {
             InputEvent::Change => {
-                // A password, by itself or in a whole address, doesn't stay
-                // in sight in any other field.
-                let open = what != What::Password;
-                let has = open && has_password(&value);
-                let address = value.contains("://") && (has || what == What::Host);
-                let taken = match address {
-                    true => (self.doors.address)(value.trim()),
-                    false => Err(NoAddress::Other),
+                // Enter also changes the field, for the same text it had.
+                let Some(form) = self.form().filter(|form| !form.shows) else {
+                    return;
                 };
-                if taken.as_ref().err() != Some(&NoAddress::Other) {
-                    let said = language::text(cx, "database.form.ambiguous");
-                    let empties = Some(what);
-                    if let Some(form) = self.form() {
-                        form.say(Refused { said, empties });
-                    }
-                    return match taken {
-                        // What it says then is the form's, filled again.
-                        Ok((to, secret)) => self.fill_later(to, secret, cx),
-                        Err(_) => cx.notify(),
-                    };
-                }
-                // An address may still be on its way in the server's.
-                if has && !(address && what == What::Host) {
-                    if let Some(form) = self.form() {
-                        let refused = form.refused(what, Wrong::Password, cx);
-                        form.say(refused);
-                    }
-                    return cx.notify();
-                }
-                if let Some(form) = self.form() {
+                let before = form.value(what).chars().count();
+                let password = what != What::Password && has_password(&value);
+                (form.said, form.problem) = (None, None);
+                if value.contains("://") {
+                    // Written by hand it is an address only at its end: it is
+                    // waited for. More than a letter at once was pasted.
+                    let pasted = value.chars().count() > before + 1;
                     form.set(what, value);
-                    (form.said, form.problem) = (None, None);
+                    if pasted {
+                        self.take_address(what, false, cx);
+                    }
+                } else if password {
+                    // It doesn't stay in sight.
+                    let refused = form.refused(what, Wrong::Password, cx);
+                    form.say(refused);
+                } else {
+                    form.set(what, value);
                 }
                 cx.notify();
+            }
+            InputEvent::Blur => {
+                self.settle(what, cx);
             }
             InputEvent::PressEnter { .. } => self.save_form(cx),
             _ => {}
         }
     }
 
-    /// [`Self::fill_form`] from where there is no window at hand.
-    fn fill_later(&mut self, to: Connection, secret: Option<Secret>, cx: &mut Context<Self>) {
-        let this = cx.weak_entity();
-        cx.defer(move |cx| {
-            let Some(window) = cx.active_window() else {
-                return;
-            };
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.fill_form(to, secret, window, cx));
-            });
-        });
-        cx.notify();
+    /// The field is as the user wants it: an address in it goes each part to
+    /// its place, and so does a port written with its server. Whether
+    /// something changed that he has to look at.
+    fn settle(&mut self, what: What, cx: &mut Context<Self>) -> bool {
+        let Some(form) = self.form().filter(|form| form.busy.is_none()) else {
+            return false;
+        };
+        if form.value(what).contains("://") {
+            return self.take_address(what, true, cx);
+        }
+        let Some((host, port)) = split_port(&form.to.host).filter(|_| what == What::Host) else {
+            return false;
+        };
+        let (host, port) = (host.to_string(), port.to_string());
+        let other = !["", &*port].contains(&form.port.trim());
+        let label = What::Port.label(false, cx);
+        let values = [("port", port.as_str()), ("field", label.as_str())];
+        form.said = Some(said(cx, "database.form.port_moved", &values));
+        (form.to.host, form.port) = (host, port);
+        self.show_values(None, cx);
+        other
+    }
+
+    /// Takes apart the address in `what`, if it is whole. One that isn't
+    /// stays there, and at its `end` it is said.
+    fn take_address(&mut self, what: What, end: bool, cx: &mut Context<Self>) -> bool {
+        let address = self.doors.address.clone();
+        let Some(form) = self.form() else {
+            return false;
+        };
+        let value = form.value(what).to_string();
+        let mut refused = match address(value.trim()) {
+            Ok((to, secret)) if !to.host.is_empty() || to.engine == Some(Engine::Sqlite) => {
+                form.set(what, String::new());
+                self.fill_form(to, secret, cx);
+                return true;
+            }
+            Err(NoAddress::Ambiguous) => {
+                // A piece of it may be the password.
+                let emptied = form.refused(what, Wrong::Password, cx);
+                let why = language::text(cx, "database.form.ambiguous");
+                Refused {
+                    said: format!("{why} {}", emptied.said),
+                    ..emptied
+                }
+            }
+            _ if has_password(&value) => form.refused(what, Wrong::Password, cx),
+            _ if end => form.refused(what, Wrong::Address, cx),
+            _ => return false,
+        };
+        // The field empties where it is, with the keyboard in it.
+        if let Some(what) = refused.empties.take() {
+            form.set(what, String::new());
+        }
+        form.say(refused);
+        self.show_values(None, cx);
+        true
+    }
+
+    /// Whether some field had to be put right first: it isn't saved nor tried
+    /// before the user sees it.
+    fn settles(&mut self, cx: &mut Context<Self>) -> bool {
+        What::ALL.into_iter().any(|what| self.settle(what, cx))
     }
 
     /// Enter with it and leave: nothing is saved.
     fn try_form(&mut self, cx: &mut Context<Self>) {
+        if self.settles(cx) {
+            return;
+        }
         let doors = self.doors.clone();
         let Some(form) = self.form() else { return };
         if form.busy.is_some() {
@@ -423,14 +538,9 @@ impl DatabaseView {
         };
         let (typed, known) = (form.secret(cx), form.known);
         let id = to.id.clone();
-        let tried = cx.background_executor().spawn(async move {
-            let kept = || match known {
-                true => (doors.read)(&to.id).ok().flatten(),
-                false => None,
-            };
-            let secret = typed.or_else(kept);
-            (doors.connect)(&to, secret.as_ref()).map(drop)
-        });
+        let tried = cx
+            .background_executor()
+            .spawn(async move { doors.enter(&to, typed, known).map(drop) });
         let task = cx.spawn(async move |this, cx| {
             let tried = tried.await;
             let _ = this.update(cx, |this, cx| {
@@ -450,7 +560,12 @@ impl DatabaseView {
     }
 
     /// Keep it: its password in the keychain, the rest in the app's folder.
+    /// The system may ask about the first, for long: if the user leaves the
+    /// form meanwhile, neither is kept.
     fn save_form(&mut self, cx: &mut Context<Self>) {
+        if self.settles(cx) {
+            return;
+        }
         let (doors, data) = (self.doors.clone(), self.data.clone());
         let Some(form) = self.form() else { return };
         if form.busy.is_some() {
@@ -465,19 +580,36 @@ impl DatabaseView {
             }
         };
         let secret = form.secret(cx).filter(|_| !form.is_file());
-        let saving = {
-            let to = to.clone();
-            cx.background_executor().spawn(async move {
-                let kept = secret.map_or(Ok(()), |secret| (doors.keep)(&to.id, &secret));
-                let saved = data.map_or(Ok(()), |data| store::save_connection(&data, &to));
-                (kept, saved)
-            })
-        };
-        let task = cx.spawn(async move |this, cx| {
-            let (kept, saved) = saving.await;
-            let _ = this.update(cx, |this, cx| this.was_saved(to, kept, saved, cx));
+        let here = Arc::downgrade(&form.here);
+        form.busy = Some((false, Task::ready(())));
+        let (keep, id) = (doors.keep.clone(), to.id.clone());
+        let keeping = secret.map(|secret| {
+            cx.background_executor()
+                .spawn(async move { keep(&id, &secret) })
         });
-        form.busy = Some((false, task));
+        let background = cx.background_executor().clone();
+        // It goes on without the form, or nobody would undo what it did.
+        cx.spawn(async move |this, cx| {
+            let kept = match keeping {
+                Some(keeping) => Some(keeping.await),
+                None => None,
+            };
+            if here.upgrade().is_none() {
+                if let Some(Ok(())) = kept {
+                    let forget = async move { (doors.forget)(&to.id) };
+                    let _ = background.spawn(forget).await;
+                }
+                return;
+            }
+            let own = to.clone();
+            let save = async move { data.map_or(Ok(()), |it| store::save_connection(&it, &own)) };
+            let saved = background.spawn(save).await;
+            let _ = this.update(cx, |this, cx| {
+                let shown = here.upgrade().is_some();
+                this.was_saved(to, kept.unwrap_or(Ok(())), saved, shown, cx)
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -486,11 +618,12 @@ impl DatabaseView {
         to: Connection,
         kept: Result<(), DbProblem>,
         saved: std::io::Result<()>,
+        shown: bool,
         cx: &mut Context<Self>,
     ) {
         if let Err(err) = saved {
             let why = said(cx, "database.not_saved", &[("why", &err.to_string())]);
-            if let Some(form) = self.form() {
+            if let Some(form) = self.form().filter(|_| shown) {
                 (form.busy, form.said) = (None, Some(why));
             }
             return cx.notify();
@@ -520,7 +653,11 @@ impl DatabaseView {
         self.said = kept
             .is_err()
             .then(|| language::text(cx, "database.password.not_kept"));
-        self.show_connection(&id, cx);
+        // He may have gone elsewhere while it was written.
+        if shown {
+            self.show_connection(&id, cx);
+        }
+        cx.notify();
     }
 
     /// Choose a file for `what`.
@@ -682,7 +819,7 @@ impl DatabaseView {
             Some(IconName::ClipboardPaste),
             text("database.form.paste", cx),
         )
-        .on_click(cx.listener(|this, _, window, cx| this.paste_address(window, cx)));
+        .on_click(cx.listener(|this, _, _, cx| this.paste_address(cx)));
         let told = told.map(|told| {
             div()
                 .id("database-form-said")

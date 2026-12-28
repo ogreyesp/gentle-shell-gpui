@@ -5,7 +5,10 @@
 
 use std::ops::Range;
 
-use super::model::{Catalog, Engine, TableInfo};
+use super::{
+    guard,
+    model::{Catalog, Engine, TableInfo},
+};
 
 mod cut;
 mod form;
@@ -71,6 +74,11 @@ fn floor(text: &str, at: usize) -> usize {
 /// Mongo, the object.
 pub fn statement_at(engine: Engine, text: &str, cursor: usize) -> Range<usize> {
     let cursor = floor(text, cursor);
+    if engine == Engine::Mongo
+        && let Some(order) = order_at(text, cursor)
+    {
+        return order;
+    }
     let pieces = cut::pieces(engine, text);
     let (parts, ends) = match engine {
         Engine::Mongo => form::objects(text, &pieces),
@@ -83,6 +91,23 @@ pub fn statement_at(engine: Engine, text: &str, cursor: usize) -> Range<usize> {
     let before = || parts.iter().rfind(|part| part.end <= cursor);
     let found = own.map(|(part, _)| part).or_else(before);
     found.or(parts.first()).cloned().unwrap_or(0..0)
+}
+
+/// An order of `mongosh` with the cursor in it, to be refused as what it is:
+/// from its line to the next one or the next object.
+fn order_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let mut lines = 0;
+    let begins = text.split_inclusive('\n').filter_map(|line| {
+        lines += line.len();
+        let begins = line.starts_with('{') || guard::is_of_console(line);
+        begins.then_some(lines - line.len())
+    });
+    let begins: Vec<usize> = begins.collect();
+    let at = begins.iter().rposition(|from| *from <= cursor)?;
+    let from = begins[at];
+    let to = begins.get(at + 1).copied().unwrap_or(text.len());
+    let order = text[from..to].trim_end();
+    guard::is_of_console(order).then(|| from..from + order.len())
 }
 
 /// Each statement, and where the cursor is still in it: up to its `;`.

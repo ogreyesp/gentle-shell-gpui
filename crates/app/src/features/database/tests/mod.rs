@@ -2,6 +2,7 @@
 //! a person would, over one that exists only here ([`Fake`]). Its connections
 //! have a real thread each, so what comes from there is waited for.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,7 +19,7 @@ use gpui_kit::{
 };
 
 use super::drivers::{Database, Secret};
-use super::secrets::NoAddress;
+use super::secrets::parse_address;
 use super::view::Doors;
 use super::{DatabaseEvent, DatabaseView, store};
 use crate::shared::language;
@@ -29,6 +30,11 @@ mod layout;
 mod query;
 mod structure;
 mod tree;
+
+thread_local! {
+    /// What the user does while the keychain asks him, the next time.
+    static MEANWHILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
 
 /// What nobody may ever see.
 pub(crate) const PASSWORD: &str = "hunter2-secreta";
@@ -203,29 +209,9 @@ impl Fake {
                 connects.open.fetch_add(1, Ordering::SeqCst);
                 Ok(Arc::new(Opened(connects.clone())))
             }),
-            address: Arc::new(|text| {
-                let parts = || {
-                    let (_, rest) = text.split_once("postgres://")?;
-                    let (user, rest) = rest.split_once(':')?;
-                    let (password, rest) = rest.split_once('@')?;
-                    let (host, database) = rest.split_once('/')?;
-                    Some((user, password, host, database))
-                };
-                let (user, password, host, database) = parts().ok_or(NoAddress::Other)?;
-                if password.contains('?') {
-                    return Err(NoAddress::Ambiguous);
-                }
-                let to = Connection {
-                    engine: Some(Engine::Postgres),
-                    host: host.into(),
-                    port: Some(6_543),
-                    user: user.into(),
-                    database: database.into(),
-                    ..Default::default()
-                };
-                Ok((to, Some(Secret::new(password))))
-            }),
+            address: Arc::new(parse_address),
             keep: Arc::new(move |id, secret| {
+                MEANWHILE.with_borrow_mut(|meanwhile| meanwhile.take().map(|does| does()));
                 if *keeps.no_keychain.lock().unwrap() {
                     return Err(none());
                 }

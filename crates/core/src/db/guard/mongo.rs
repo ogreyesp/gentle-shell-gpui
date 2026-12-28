@@ -58,6 +58,9 @@ const STAGES: [&str; 28] = [
     "$vectorSearch",
 ];
 
+/// What tells of the collection itself, before any other stage.
+const FIRST: [&str; 2] = ["$collStats", "$indexStats"];
+
 /// What runs code or writes, wherever it is.
 const NEVER: [&str; 10] = [
     "$out",
@@ -85,6 +88,12 @@ pub fn ask(text: &str) -> Result<Ask, Refused> {
         return Err(Refused {
             why: Refusal::Empty,
             at: None,
+        });
+    }
+    if let Some(as_query) = console(text) {
+        return Err(Refused {
+            why: Refusal::Console(as_query),
+            at: Some(0),
         });
     }
     let whole: Value = serde_json::from_str(text).map_err(|error| {
@@ -139,6 +148,45 @@ pub fn ask(text: &str) -> Result<Ask, Refused> {
     Ok(Ask { collection, what })
 }
 
+/// Whether a text is an order of `mongosh`.
+pub fn is_of_console(text: &str) -> bool {
+    console(text).is_some()
+}
+
+/// What `mongosh` takes: `db.orders.find({})`, `show collections`. A query to
+/// begin with, of the same collection.
+fn console(text: &str) -> Option<String> {
+    let text = text.trim();
+    let begins = ["show ", "use ", "rs.", "sh."];
+    let rest = match text.strip_prefix("db") {
+        Some(rest) if rest.starts_with(['.', '[']) => rest,
+        _ if begins.iter().any(|with| text.starts_with(with)) => "",
+        _ => return None,
+    };
+    let quoted = rest
+        .strip_prefix(".getCollection(")
+        .or_else(|| rest.strip_prefix('['));
+    let collection = match quoted {
+        Some(quoted) => quoted.trim_start().chars().next().and_then(|quote| {
+            let inside = quoted.trim_start().strip_prefix(['"', '\'', '`'])?;
+            inside.split(quote).next()
+        }),
+        // All but what is asked of it.
+        None => rest
+            .split('(')
+            .next()
+            .and_then(|path| path.rsplit_once('.'))
+            .and_then(|(name, _)| name.strip_prefix('.')),
+    };
+    let collection = collection
+        .filter(|name| !name.is_empty())
+        .unwrap_or("collection");
+    Some(format!(
+        r#"{{"collection": {}, "filter": {{}}}}"#,
+        Value::from(collection)
+    ))
+}
+
 fn floor(text: &str, at: usize) -> usize {
     let mut at = at.min(text.len());
     while !text.is_char_boundary(at) {
@@ -168,7 +216,10 @@ fn stages(pipeline: Value) -> Result<Vec<Value>, Refused> {
     let Value::Array(all) = pipeline else {
         return Err(form("\"pipeline\" is a list of stages"));
     };
-    all.iter().try_for_each(stage)?;
+    let first = all.first().and_then(Value::as_object);
+    let tells = first
+        .is_some_and(|first| first.len() == 1 && first.keys().all(|name| FIRST.contains(&&**name)));
+    all.iter().skip(usize::from(tells)).try_for_each(stage)?;
     Ok(all)
 }
 

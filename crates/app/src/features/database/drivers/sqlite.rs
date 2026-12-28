@@ -86,7 +86,13 @@ impl Sqlite {
         let running = self.stopper.begin();
         let mut ask = || -> Result<Ran, DbProblem> {
             let mut asked = db.prepare(sql).map_err(problem)?;
-            if !asked.readonly() || asked.column_count() == 0 {
+            // It says that `PRAGMA journal_mode` writes, also when it only tells:
+            // the authorizer let no value go by.
+            let tells = || {
+                let told = guard::sql(Engine::Sqlite, sql);
+                told.is_ok_and(|reading| reading.opens == guard::Opens::Told)
+            };
+            if !(asked.readonly() || tells()) || asked.column_count() == 0 {
                 return Err(DbProblem::NotReading("it isn't a reading statement".into()));
             }
             if asked.parameter_count() > 0 {

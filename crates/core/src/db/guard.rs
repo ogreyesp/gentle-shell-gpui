@@ -6,14 +6,16 @@ use super::{
     lex::{self, Kind, Token},
     model::{DbProblem, Engine},
 };
-use std::{collections::HashSet, fmt};
+use std::{collections::HashMap, fmt};
 
 mod acts;
 mod mongo;
+mod shape;
 #[cfg(test)]
 mod tests;
 
-pub use mongo::{Ask, Asked, ask};
+pub use mongo::{Ask, Asked, ask, is_of_console};
+use shape::Is;
 
 /// Why a text isn't run. Its words, in English, are the ones of
 /// [`DbProblem::NotReading`]; the screen may say each in its own.
@@ -32,8 +34,6 @@ pub enum Refusal {
     Function(String),
     /// It locks the rows it reads.
     Locks,
-    /// `EXPLAIN ANALYZE` runs what it explains.
-    Analyze,
     /// MySQL runs what is inside of `/*! … */`.
     Comment,
     /// It has a place for a value, and nobody gives it.
@@ -44,6 +44,9 @@ pub enum Refusal {
     Operator(String),
     /// What isn't the form of a query, said in full.
     Form(String),
+    /// An order of the engine's own console. How something like it is asked
+    /// here, as a query.
+    Console(String),
 }
 
 impl fmt::Display for Refusal {
@@ -56,12 +59,12 @@ impl fmt::Display for Refusal {
             Self::Word(word) => write!(to, "{word} changes something there"),
             Self::Function(name) => write!(to, "{name}() does more than reading"),
             Self::Locks => write!(to, "it would lock the rows it reads"),
-            Self::Analyze => write!(to, "EXPLAIN ANALYZE runs what it explains"),
             Self::Comment => write!(to, "the server runs what is inside of /*! */"),
             Self::Parameter => write!(to, "it has a parameter without a value"),
             Self::Stage(name) => write!(to, "the stage {name} isn't a reading one"),
             Self::Operator(name) => write!(to, "{name} writes, or runs code in the server"),
             Self::Form(said) => write!(to, "{said}"),
+            Self::Console(_) => write!(to, "it is of the database's console, not a query"),
         }
     }
 }
@@ -82,6 +85,7 @@ impl From<Refused> for DbProblem {
                 said,
                 at: refused.at,
             },
+            Refusal::Console(as_query) => Self::Console(as_query),
             _ => Self::NotReading(said),
         }
     }
@@ -118,7 +122,7 @@ pub fn opens(engine: Engine, text: &str) -> Opens {
     let all = lex::tokens(engine, text).unwrap_or_default();
     let mut words = all.iter().filter(|token| token.kind != Kind::Comment);
     let told = words.next().is_some_and(|first| {
-        ["SHOW", "DESCRIBE", "DESC", "EXPLAIN", "PRAGMA"]
+        ["SHOW", "DESCRIBE", "DESC", "EXPLAIN", "ANALYZE", "PRAGMA"]
             .iter()
             .any(|word| first.is(word))
     });
@@ -126,14 +130,14 @@ pub fn opens(engine: Engine, text: &str) -> Opens {
 }
 
 const READS: [&str; 4] = ["SELECT", "WITH", "VALUES", "TABLE"];
-/// What changes something, after a parenthesis: in a `WITH`, or after it.
+/// What changes something, where a statement can be: in a `WITH`, or after it.
 const CHANGES: [&str; 9] = [
     "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "TRUNCATE", "CALL", "COPY", "EXECUTE",
 ];
 
-/// The pragmas of SQLite that only tell, and the ones of them that take what
-/// they tell of.
-const PRAGMAS: [&str; 16] = [
+/// The pragmas of SQLite that only tell when they are given no value, and the
+/// ones that take what they tell of.
+const PRAGMAS: [&str; 45] = [
     "user_version",
     "schema_version",
     "application_id",
@@ -150,8 +154,37 @@ const PRAGMAS: [&str; 16] = [
     "function_list",
     "module_list",
     "pragma_list",
+    "analysis_limit",
+    "automatic_index",
+    "busy_timeout",
+    "cache_size",
+    "cache_spill",
+    "cell_size_check",
+    "checkpoint_fullfsync",
+    "data_version",
+    "defer_foreign_keys",
+    "fullfsync",
+    "hard_heap_limit",
+    "ignore_check_constraints",
+    "journal_size_limit",
+    "legacy_alter_table",
+    "locking_mode",
+    "max_page_count",
+    "mmap_size",
+    "query_only",
+    "read_uncommitted",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+    "secure_delete",
+    "soft_heap_limit",
+    "synchronous",
+    "temp_store",
+    "threads",
+    "trusted_schema",
+    "wal_autocheckpoint",
+    "writable_schema",
 ];
-const PRAGMAS_OF: [&str; 9] = [
+const PRAGMAS_OF: [&str; 10] = [
     "table_info",
     "table_xinfo",
     "table_list",
@@ -159,6 +192,7 @@ const PRAGMAS_OF: [&str; 9] = [
     "index_info",
     "index_xinfo",
     "foreign_key_list",
+    "foreign_key_check",
     "integrity_check",
     "quick_check",
 ];
@@ -169,20 +203,33 @@ pub fn pragma_reads(name: &str, argument: Option<&str>) -> bool {
     PRAGMAS_OF.contains(&&*name) || argument.is_none() && PRAGMAS.contains(&&*name)
 }
 
+/// The functions of a PostgreSQL's own and of its extensions that it says that
+/// are `VOLATILE`, in small letters, and whether each can be called with one
+/// argument. None at all is a server that didn't tell.
+pub type Volatile = HashMap<String, bool>;
+
 /// The statement of an engine that speaks SQL, if it only reads.
 pub fn sql(engine: Engine, text: &str) -> Result<Reading<'_>, Refused> {
-    sql_there(engine, text, &HashSet::new())
+    sql_there(engine, text, &Volatile::new())
 }
 
-/// The same, for a PostgreSQL that told which functions of its own and of its
-/// extensions are `VOLATILE`, in small letters: only those can act, and one
-/// that isn't known here to be harmless is refused.
+/// The same, for a PostgreSQL that told its functions: only those can act, but
+/// for a few, and one that isn't known here to be harmless is refused.
 pub fn sql_there<'a>(
     engine: Engine,
     text: &'a str,
-    volatile: &HashSet<String>,
+    volatile: &Volatile,
 ) -> Result<Reading<'a>, Refused> {
     let refused = |why, at| Err(Refused { why, at: Some(at) });
+    // As the console of each has its own orders: `\dt`, `.tables`.
+    if text.trim_start().starts_with(['\\', '.']) {
+        let as_query = match engine {
+            Engine::MySql => "SHOW TABLES",
+            Engine::Sqlite => "SELECT name, sql FROM sqlite_schema",
+            _ => "SELECT * FROM pg_catalog.pg_tables",
+        };
+        return refused(Refusal::Console(as_query.into()), 0);
+    }
     if let Some(at) = text.find('\0') {
         return refused(Refusal::Unclosed, at);
     }
@@ -212,8 +259,9 @@ pub fn sql_there<'a>(
         return refused(Refusal::Several, cut.at);
     }
     let opens = opening(engine, &words)?;
+    let places = shape::places(&words);
     for (at, token) in words.iter().enumerate() {
-        if let Some(why) = wrong(engine, &words, at, volatile) {
+        if let Some(why) = wrong(engine, &words, at, places[at], volatile) {
             return refused(why, token.at);
         }
     }
@@ -286,33 +334,31 @@ fn opening(engine: Engine, words: &[Token<'_>]) -> Result<Opens, Refused> {
                     from += 1;
                 }
             }
-            let runs = words[..from.min(words.len())]
-                .iter()
-                .find(|token| matches!(token.name().as_deref(), Some("analyze" | "analyse")));
-            if let Some(runs) = runs {
-                return Err(Refused {
-                    why: Refusal::Analyze,
-                    at: Some(runs.at),
-                });
-            }
+            // With `ANALYZE` it runs it: no more than running it alone.
             reads(from).map(|_| Opens::Told)
+        }
+        // MariaDB's `EXPLAIN ANALYZE`. Of a table, it writes what it counts.
+        Engine::MySql if first.is("ANALYZE") => {
+            let from = if is("FORMAT") { 4 } else { 1 };
+            match words.get(from) {
+                Some(of) if !of.is("TABLE") => reads(from).map(|_| Opens::Told),
+                _ => Err(begins(Some(first))),
+            }
+            .map_err(|_| begins(Some(first)))
         }
         Engine::MySql
             if ["EXPLAIN", "DESCRIBE", "DESC"]
                 .iter()
                 .any(|word| first.is(word)) =>
         {
-            if let Some(runs) = second.filter(|second| second.is("ANALYZE")) {
-                return Err(Refused {
-                    why: Refusal::Analyze,
-                    at: Some(runs.at),
-                });
-            }
-            let mut from = 1;
+            let runs = is("ANALYZE");
+            let mut from = if runs { 2 } else { 1 };
             if is("EXTENDED") || is("PARTITIONS") {
                 from = 2;
-            } else if is("FORMAT") && words.get(2).is_some_and(|mark| mark.is_mark("=")) {
-                from = 4;
+            } else if words.get(from).is_some_and(|word| word.is("FORMAT"))
+                && words.get(from + 1).is_some_and(|mark| mark.is_mark("="))
+            {
+                from += 3;
             }
             // Of a table, or of what another connection runs.
             let one = words.get(from);
@@ -320,12 +366,14 @@ fn opening(engine: Engine, words: &[Token<'_>]) -> Result<Opens, Refused> {
             let of_table = one.is_some_and(|one| {
                 one.kind == Kind::Name
                     || one.kind == Kind::Word
-                        && !READS.iter().chain(&CHANGES).any(|word| one.is(word))
+                        && !READS.iter().any(|word| one.is(word))
                         && !one.is("FOR")
+                        // One alone is a table called so: `DESCRIBE copy`.
+                        && (connection.is_none() || !CHANGES.iter().any(|word| one.is(word)))
             });
             let of_other = one.is_some_and(|one| one.is("FOR"))
                 && connection.is_some_and(|next| next.is("CONNECTION"));
-            if of_table || of_other {
+            if !runs && (of_table || of_other) {
                 return Ok(Opens::Told);
             }
             reads(from).map(|_| Opens::Told)
@@ -360,7 +408,8 @@ fn wrong(
     engine: Engine,
     words: &[Token<'_>],
     at: usize,
-    volatile: &HashSet<String>,
+    place: Is,
+    volatile: &Volatile,
 ) -> Option<Refusal> {
     let token = &words[at];
     let next = |by: usize| words.get(at + by);
@@ -385,22 +434,19 @@ fn wrong(
         // `U&"\0070g_…"` hides the name it gives.
         return Some(Refusal::Word("U&\"\"".into()));
     }
-    if token.kind == Kind::Word {
-        if token.is("INTO") {
-            return Some(Refusal::Word("INTO".into()));
-        }
-        // `REPLACE(…)` and `INSERT(…)` are functions of texts too.
-        let function = called && (token.is("REPLACE") || token.is("INSERT"));
-        let opened = before.is_some_and(|before| before.is_mark("(") || before.is_mark(")"));
-        if opened && !function {
-            let change = CHANGES.iter().find(|word| token.is(word));
-            if let Some(change) = change {
-                return Some(Refusal::Word((*change).into()));
-            }
+    let dotted = before.is_some_and(|before| before.is_mark("."));
+    // After a dot any word is a name.
+    if token.kind == Kind::Word && !dotted {
+        if token.is("INTO") || place == Is::Statement {
+            return Some(Refusal::Word(token.text.to_uppercase()));
         }
         let locks = |word: &str| next(1).is_some_and(|next| next.is(word));
-        if token.is("FOR") && ["UPDATE", "SHARE", "NO", "KEY"].into_iter().any(locks)
-            || token.is("LOCK") && locks("IN")
+        let rows = token.is("FOR") && place != Is::Length;
+        if rows && ["UPDATE", "SHARE", "NO", "KEY"].into_iter().any(locks)
+            || engine == Engine::MySql
+                && token.is("LOCK")
+                && locks("IN")
+                && next(2).is_some_and(|word| word.is("SHARE"))
         {
             return Some(Refusal::Locks);
         }
@@ -408,21 +454,24 @@ fn wrong(
             return Some(Refusal::Function("NEXT VALUE FOR".into()));
         }
     }
-    let dot = at
-        .checked_sub(2)
-        .filter(|_| before.is_some_and(|before| before.is_mark(".")));
-    let owner = dot.map(|at| &words[at]);
+    if matches!(place, Is::Table | Is::Given) {
+        return None;
+    }
+    let owner = at.checked_sub(2).filter(|_| dotted).map(|at| &words[at]);
     // PostgreSQL calls one of a single argument as a column of it too:
     // `(5).f`, `a[1].f`, and `x.f` where `x` is of a `FROM`.
     let column = engine == Engine::Postgres && owner.is_some() && !called;
     if (called || column)
         && let Some(name) = token.name()
     {
-        let schema = owner.filter(|_| called).and_then(Token::name);
-        // Of a name nobody knows whether it is a table's: only the functions
-        // that are known count there.
-        let known = column && owner.is_some_and(|owner| owner.name().is_some());
-        if acts::acts(engine, schema.as_deref(), &name, known, volatile) {
+        let owner = owner.and_then(Token::name);
+        let how = match called {
+            true => acts::How::Called(owner.as_deref()),
+            false => acts::How::Column {
+                of_a_name: owner.is_some(),
+            },
+        };
+        if acts::acts(engine, how, &name, volatile) {
             return Some(Refusal::Function(name.chars().take(60).collect()));
         }
     }
