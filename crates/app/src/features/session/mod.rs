@@ -27,6 +27,7 @@ mod fork;
 mod history;
 mod identity;
 pub mod input_style;
+mod library;
 mod lifecycle;
 
 // A UI test can keep a real session view without launching an RPC process.
@@ -518,11 +519,13 @@ impl SessionView {
         // Quitting exits before any tab is released.
         cx.on_app_quit(|this, cx| {
             this.genui.save_edits(cx);
+            this.finish_library(cx);
             async {}
         })
         .detach();
         let weak = cx.entity().downgrade();
         crate::features::diagnostics::watch_tab(weak.clone());
+        crate::features::artifacts::store::adopt(cx);
         let subscriptions = vec![
             cx.subscribe_in(
                 &composer,
@@ -627,6 +630,10 @@ impl SessionView {
             todo_style::follow(cx),
             // Thinking shown or hidden (the effort card): every tab follows.
             thinking_view::follow(cx),
+            // Something went in the project's library or was taken out.
+            cx.observe_global::<crate::features::artifacts::store::Changed>(|this, cx| {
+                this.library_changed(cx)
+            }),
             // A language chosen later: the composer and the pickers keep
             // the prompt they were made with until they are given the new one,
             // and the live line its title.

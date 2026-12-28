@@ -729,6 +729,24 @@ impl PanelView {
         &self.kind
     }
 
+    /// The agent's version, for the project's library; a diagram of an
+    /// answer, its source.
+    pub(super) fn written(&self) -> Snapshot {
+        let spec = match &self.body {
+            Some(body @ Body::Mermaid(_)) => body.spec()["source"].take(),
+            Some(body) => body.base_value(),
+            None => Value::Null,
+        };
+        Snapshot {
+            id: self.id.clone(),
+            version: self.version,
+            kind: self.kind.clone(),
+            title: self.title.clone(),
+            spec,
+            closed: false,
+        }
+    }
+
     /// A newer version from the transcript (see `DiagramView::set_snapshot`);
     /// whether it is another than the one shown.
     pub fn set_snapshot(

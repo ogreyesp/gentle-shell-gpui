@@ -226,6 +226,18 @@ impl HtmlView {
         }
     }
 
+    /// The agent's version, for the project's library.
+    pub(super) fn written(&self) -> Snapshot {
+        Snapshot {
+            id: self.id.clone(),
+            version: self.version,
+            kind: "html".into(),
+            title: self.title.clone(),
+            spec: self.spec_value.clone(),
+            closed: false,
+        }
+    }
+
     fn read_spec(&mut self, value: &Value) {
         self.spec_value = value.clone();
         match HtmlSpec::parse(value) {

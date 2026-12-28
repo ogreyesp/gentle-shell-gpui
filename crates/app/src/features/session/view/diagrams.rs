@@ -1,7 +1,7 @@
 //! The Mermaid diagrams of the answers, taken away from them: a quiet row
-//! under the answer for each one that is drawn, with the tools that open it
-//! in a pane or in a window of its own (`genui/mermaid.rs`). Its picture
-//! stays in the answer.
+//! under the answer for each one that is drawn, with the tools that keep it
+//! in the project's library and open it in a pane or in a window of its own
+//! (`genui/mermaid.rs`). Its picture stays in the answer.
 
 use gentle_core::markdown::{MermaidBlock, mermaid_blocks, mermaid_keys};
 use gpui_kit::assets::IconName;
@@ -67,6 +67,15 @@ impl SessionView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let source: SharedString = source.to_string().into();
+        let library = {
+            let (id, source) = (id.clone(), source.clone());
+            genui::library_tool(self.genui.kept.has(&id), cx).on_click(
+                cx.listener(move |this, _, _, cx| this.keep_diagram(id.clone(), &source, cx)),
+            )
+        };
+        let library = div()
+            .debug_selector(move || format!("answer-diagram-{nth}-library"))
+            .child(library);
         let tools = genui::diagram_places(cx).map(|(event, button)| {
             let (id, source) = (id.clone(), source.clone());
             let to = match event {
@@ -86,7 +95,13 @@ impl SessionView {
             .text_color(ui::muted())
             .child(Icon::new(IconName::Workflow).xsmall().flex_none())
             .child(div().min_w_0().truncate().child(title.to_string()))
-            .child(h_flex().flex_none().gap_0p5().children(tools))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .child(library)
+                    .children(tools),
+            )
             .into_any_element()
     }
 

@@ -323,6 +323,7 @@ impl SessionView {
         let session = resuming.or_else(|| self.session_file());
         let items = &self.transcript.items;
         self.genui.keep_edits_for(session.as_deref(), items, cx);
+        self.place_library(session.as_deref());
         self.genui.leave_others(cx);
         let (file, _) = self.conversation_here();
         self.genui.name_panes(file.as_deref(), cx);
@@ -386,6 +387,7 @@ impl SessionView {
             self.genui.restore_pins(session.as_deref(), cx);
         }
         self.watch_surfaces(cx);
+        self.sync_library(cx);
         if self.genui.take_news() {
             cx.emit(super::SessionEvent::SurfacesChanged);
         }
@@ -616,8 +618,7 @@ impl SessionView {
                     })
                     .when(!self.is_remote(), local_paths)
                     .when(tables && !code, |view| {
-                        let session = cx.entity().downgrade();
-                        tables::table_buttons(view, session, segment_key, segment.range.start)
+                        self.table_buttons(view, segment_key, segment.range.start, cx)
                     });
                     column = if code {
                         if let Some(block) = block {
@@ -777,10 +778,7 @@ impl SessionView {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
                         .when(!self.is_remote(), local_paths)
-                        .when(tables, |view| {
-                            let session = cx.entity().downgrade();
-                            tables::table_buttons(view, session, segment_key, 0)
-                        }),
+                        .when(tables, |view| self.table_buttons(view, segment_key, 0, cx)),
                 );
             }
         }

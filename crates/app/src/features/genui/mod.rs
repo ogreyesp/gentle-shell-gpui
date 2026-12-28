@@ -72,11 +72,13 @@ pub use mermaid::{MERMAID, mermaid_title};
 pub use pane::{Left, SurfacePane, SurfacePaneEvent, is_surface_id};
 pub use panel::PanelView;
 use pinned::Place;
-pub use share::diagram_places;
+pub use share::{diagram_places, library_tool};
 #[cfg(test)]
 pub use store::StoreDir;
+pub use store::dir as data_dir;
 pub use templates::{TemplatesEvent, TemplatesView};
 
+use crate::features::artifacts::store::Kept;
 use crate::shared::language;
 
 /// The id of the app's own todo checklist (never a `gentle_ui` id: those
@@ -279,7 +281,39 @@ impl Surface {
         }
     }
 
-    fn title(&self, cx: &App) -> String {
+    /// Whether the project's library has it, for the button that says so.
+    pub fn set_kept(&self, kept: bool, cx: &mut App) {
+        let tell = |env: &mut share::Env| std::mem::replace(&mut env.kept, kept) != kept;
+        match self {
+            Self::Diagram(view) => view.update(cx, |view, cx| {
+                if tell(&mut view.env) {
+                    cx.notify();
+                }
+            }),
+            Self::Panel(view) => view.update(cx, |view, cx| {
+                if tell(&mut view.env) {
+                    cx.notify();
+                }
+            }),
+            Self::Html(view) => view.update(cx, |view, cx| {
+                if tell(&mut view.env) {
+                    cx.notify();
+                }
+            }),
+        }
+    }
+
+    /// The version it shows, without the user's edits: as the agent wrote it,
+    /// but for what the app puts in order as it reads it.
+    pub fn written(&self, cx: &App) -> Snapshot {
+        match self {
+            Self::Diagram(view) => view.read(cx).written(),
+            Self::Panel(view) => view.read(cx).written(),
+            Self::Html(view) => view.read(cx).written(),
+        }
+    }
+
+    pub fn title(&self, cx: &App) -> String {
         match self {
             Self::Diagram(view) => view.read(cx).title.clone(),
             Self::Panel(view) => view.read(cx).title(cx),
@@ -356,6 +390,29 @@ pub struct GenUi {
     named: Option<PathBuf>,
     /// See [`Self::take_news`].
     news: bool,
+    /// Which of them the project's library has.
+    pub kept: Kept,
+}
+
+/// The last version `items` have of each surface whose id `wanted` says, as
+/// the agent wrote it. Closed, it is the one before that.
+pub fn latest(items: &[Item], wanted: impl Fn(&str) -> bool) -> HashMap<String, Snapshot> {
+    let mut found = HashMap::new();
+    for item in items.iter().rev() {
+        let details = match item {
+            Item::Tool { name, details, .. } if name == genui::TOOL => details,
+            Item::Custom { kind, details, .. } if kind == genui::EVENT_MESSAGE => details,
+            _ => continue,
+        };
+        let id = details["id"].as_str().unwrap_or_default();
+        if details["closed"] == true || found.contains_key(id) || !wanted(id) {
+            continue;
+        }
+        if let Some(snapshot) = genui::snapshot(details) {
+            found.insert(snapshot.id.clone(), snapshot);
+        }
+    }
+    found
 }
 
 /// Whether `item` carries a surface version (or will).
@@ -457,7 +514,15 @@ impl GenUi {
         for (id, snapshot) in latest {
             if snapshot.closed {
                 self.unsent.forget(&id);
+                // Its record stays, with the last one before that.
+                if !self.older && self.kept.follows(&id) {
+                    let last = self::latest(items, |other| other == id);
+                    last.values().for_each(|last| self.kept.follow(last));
+                }
                 continue;
+            }
+            if !self.older {
+                self.kept.follow(&snapshot);
             }
             match self.surfaces.get(&id) {
                 Some(surface) if surface.fits(&snapshot.kind, cx) => {
@@ -471,6 +536,8 @@ impl GenUi {
                     }
                     let surface = Surface::new(&snapshot, cx);
                     surface.set_env(self.root.as_deref(), self.pins.contains(&id), cx);
+                    self.kept.meet(&id);
+                    surface.set_kept(self.kept.has(&id), cx);
                     if let Surface::Panel(view) = &surface {
                         let env = self.live.clone();
                         view.update(cx, |view, cx| view.attach(env, cx));
@@ -496,8 +563,20 @@ impl GenUi {
         self.older = older;
     }
 
+    /// The agent's surfaces there are, by their ids.
+    pub fn ids(&self) -> impl Iterator<Item = &String> {
+        self.surfaces.keys()
+    }
+
+    /// What the library has changed: each one's button says it.
+    pub fn tell_kept(&self, cx: &mut App) {
+        for (id, surface) in self.surfaces.iter().chain(&self.mermaid) {
+            surface.set_kept(self.kept.has(id), cx);
+        }
+    }
+
     /// The surface `id`: the agent's, or one of the app's own.
-    fn surface(&self, id: &str) -> Option<&Surface> {
+    pub fn surface(&self, id: &str) -> Option<&Surface> {
         match id {
             TODO_SURFACE => self.todo.as_ref(),
             TODO_BOARD => self.todo_board.as_ref(),
@@ -590,6 +669,7 @@ impl GenUi {
         let surface = Surface::Panel(view);
         self.fresh.push(surface.clone());
         surface.set_env(self.root.as_deref(), false, cx);
+        surface.set_kept(self.kept.has(id), cx);
         self.mermaid.insert(id.to_string(), surface.clone());
         surface
     }

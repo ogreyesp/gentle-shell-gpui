@@ -41,6 +41,8 @@ pub enum DiagramEvent {
     OpenWeb(String),
     /// Pin the surface to the conversation's side panel (`false`: unpin).
     Pin(bool),
+    /// Keep the surface in the project's library (`features/artifacts`).
+    Keep,
     /// Take the surface to a window of its own (`false`: bring it back,
     /// from there or from its pane).
     Apart(bool),
@@ -320,6 +322,18 @@ impl DiagramView {
             title: self.title.clone(),
             spec: self.working.to_value(),
             root: self.env.root.clone(),
+        }
+    }
+
+    /// The agent's version, for the project's library.
+    pub(super) fn written(&self) -> Snapshot {
+        Snapshot {
+            id: self.id.clone(),
+            version: self.version,
+            kind: "diagram".into(),
+            title: self.title.clone(),
+            spec: self.base.to_value(),
+            closed: false,
         }
     }
 

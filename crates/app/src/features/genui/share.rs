@@ -1,5 +1,5 @@
-//! What every surface's toolbar offers besides editing: pinning it to the
-//! conversation's side panel, a window of its own, a pane of the workspace,
+//! What every surface's toolbar offers besides editing: keeping it in the
+//! project's library, pinning it to the conversation's side panel, a window of its own, a pane of the workspace,
 //! and the Export menu (copy to the clipboard, save to a file, ask the agent
 //! to add it to the docs, save it as a template). The files themselves come from `gentle_core::genui::export`.
 
@@ -33,6 +33,8 @@ const CHECK_FOR: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct Env {
     pub pinned: bool,
+    /// In the project's library.
+    pub kept: bool,
     /// In a window of its own, or in a pane.
     pub apart: bool,
     /// Of the two, in a pane.
@@ -326,6 +328,39 @@ pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Any
     named(env, button, tip, |button| button)
 }
 
+/// How the library's button is: to keep it, or saying that it is there.
+fn library_look(kept: bool) -> (&'static str, IconName, &'static str, Hsla) {
+    match kept {
+        false => (
+            "genui-library-save",
+            IconName::BookmarkPlus,
+            "genui.library.save",
+            ui::muted(),
+        ),
+        true => (
+            "genui-library-kept",
+            IconName::BookmarkCheck,
+            "genui.library.kept",
+            ui::accent(),
+        ),
+    }
+}
+
+/// The toolbar's button that keeps view `V` in the project's library.
+fn library<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> AnyElement {
+    let (id, icon, tip, color) = library_look(env.kept);
+    let button = bare(id, icon)
+        .text_color(color)
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(DiagramEvent::Keep)));
+    named(env, button, language::text(cx, tip), |button| button)
+}
+
+/// The same button for a diagram or a table of an answer.
+pub fn library_tool(kept: bool, cx: &App) -> ActionButton {
+    let (id, icon, tip, color) = library_look(kept);
+    tool(id, icon, tip, cx).text_color(color)
+}
+
 /// A toolbar's button, without its tooltip.
 pub(super) fn bare(id: &'static str, icon: IconName) -> ActionButton {
     ActionButton::new(id)
@@ -404,8 +439,8 @@ pub fn named<E: IntoElement>(
     }
 }
 
-/// The toolbar's pin button (not away from the conversation) and Export menu
-/// for view `V`; `source` reads what the view shows when a menu entry is
+/// The toolbar's library button, pin button (not away from the conversation)
+/// and Export menu for view `V`; `source` reads what the view shows when a menu entry is
 /// picked. A diagram of an answer, only seen away from it, has a button for
 /// its source, and is nobody's template.
 pub fn tools<V: EventEmitter<DiagramEvent>>(
@@ -438,6 +473,7 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
     h_flex()
         .flex_shrink_0()
         .gap_0p5()
+        .child(library(env, cx))
         .children((!env.apart).then(|| pin(env, cx)))
         .children(of_answer.then(|| {
             tool(
