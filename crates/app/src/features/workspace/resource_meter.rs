@@ -142,8 +142,8 @@ mod tests {
         Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px, size,
     };
 
-    use super::super::render::tests::drawn_workspace;
-    use super::super::{PaletteAction, Space, Workspace};
+    use super::super::render::tests::{drawn_workspace, long_named_space};
+    use super::super::{PaletteAction, TabLayout, Workspace};
     use crate::features::resource_meter::tests::{
         APP, GB, MB, SERVER, Told, app_alone, drawn, is_open, measuring, on, process, rows, says,
         watch,
@@ -181,7 +181,8 @@ mod tests {
         draw(cx);
     }
 
-    /// A workspace drawn `width` px wide with the meter off.
+    /// A workspace with more tabs than fit, drawn `width` px wide with the
+    /// meter off.
     fn window(
         told: &Told,
         store: Option<PathBuf>,
@@ -190,8 +191,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, VisualTestContext) {
         cx.update(|cx| watch(store, told, cx));
-        let space = Space::new("A workspace with a long name".into(), std::env::temp_dir());
-        let (workspace, mut cx) = drawn_workspace(cx, space, width, scale);
+        let (workspace, mut cx) = drawn_workspace(cx, long_named_space(6), width, scale);
         cx.update(|window, cx| {
             cx.set_reduce_motion(true);
             language::use_for_test("es", cx);
@@ -222,17 +222,100 @@ mod tests {
             .into()
     }
 
+    /// How wide the tab strip is, and how much of each fixed part of the title
+    /// bar's left is in sight: what goes past the buttons' room is cut.
+    fn left(
+        workspace: &Entity<Workspace>,
+        scale: f32,
+        cx: &mut VisualTestContext,
+    ) -> (Pixels, Vec<Option<Pixels>>) {
+        let strip = workspace.read_with(cx, |ws, _| ws.tab_list.strip.bounds().size.width);
+        let cut = cx.debug_bounds("title-bar-actions").unwrap().left() - px(12. * scale);
+        let parts = [
+            "command-center-entry",
+            "workspace-chip",
+            "title-new-workspace",
+        ]
+        .map(|selector| {
+            let part = cx.debug_bounds(selector)?;
+            Some((part.right().min(cut) - part.left()).max(px(0.)))
+        });
+        (strip, parts.into())
+    }
+
+    /// S7: the meter gives way before anything at the title bar's left: the
+    /// tab strip keeps room for its widest tab, or all it has without the
+    /// meter, and the workspace's button and the "+" stay as whole as without
+    /// it.
+    #[gpui_kit::test]
+    fn it_yields_before_the_tabs_and_the_workspaces_buttons(cx: &mut TestAppContext) {
+        // 720 px is the window's minimum width.
+        let widths = || (720..=1600).step_by(40).map(|width| width as f32);
+        let mut cut = Vec::new();
+        for scale in [0.8, 1., 1.25, 1.5] {
+            for tabs in [TabLayout::Horizontal, TabLayout::Vertical] {
+                for language in ["en", "es"] {
+                    let told = Told::default();
+                    told.say(app_alone(9., 2600 * MB));
+                    let (workspace, mut cx) = window(&told, None, 1600., scale, cx);
+                    cx.update(|_, cx| {
+                        language::use_for_test(language, cx);
+                        workspace.update(cx, |ws, cx| ws.set_tab_layout(tabs, cx));
+                    });
+                    let shown = |cx: &mut VisualTestContext| -> Vec<_> {
+                        widths()
+                            .map(|width| {
+                                cx.simulate_resize(size(px(width), px(600.)));
+                                draw(cx);
+                                left(&workspace, scale, cx)
+                            })
+                            .collect()
+                    };
+                    let off = shown(&mut cx);
+                    turn(on(), &mut cx);
+                    let with = shown(&mut cx);
+                    assert_eq!(cx.update(|_, cx| drawn(cx)), Fit::Full, "the widest");
+                    for (width, (off, on)) in widths().zip(off.iter().zip(&with)) {
+                        let at = format!("{width} px at {scale}, {tabs:?}, {language}");
+                        if on.1 != off.1 {
+                            cut.push(format!("{at}: buttons {:?} of {:?}", on.1, off.1));
+                        }
+                        if tabs == TabLayout::Horizontal && on.0 < off.0.min(px(200. * scale)) {
+                            cut.push(format!("{at}: tabs {:?} of {:?}", on.0, off.0));
+                        }
+                    }
+                    close(&mut cx);
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{}:\n{}", cut.len(), cut.join("\n"));
+    }
+
+    /// The window's width where the title bar has `room` (px at 100 %): each
+    /// system's own window buttons take some more.
+    fn with_room(room: f32, scale: f32, cx: &mut VisualTestContext) -> Pixels {
+        let window = cx.update(|window, _| window.viewport_size().width);
+        let left = cx.debug_bounds("command-center-entry").unwrap().left();
+        let right = cx.debug_bounds("title-bar-actions").unwrap().right();
+        let system = window - (right - left) - px(8. * scale);
+        system + px(room * scale)
+    }
+
     /// S1, S7: beside the other buttons, in every window and interface size.
     /// Where there is little room the figures go first, then the icons, and
     /// no button is lost or moved by it, whatever the figures say.
     #[gpui_kit::test]
     fn it_yields_before_any_button_and_moves_none(cx: &mut TestAppContext) {
-        let mut found = Vec::new();
+        use Fit::{Full, Hidden, Icons};
+        let rooms = [(1300., Full), (1150., Full), (840., Icons), (700., Hidden)];
         for scale in [0.8, 1., 1.5] {
-            for width in [1400., 1100., 800., 480.] {
+            for (room, expected) in rooms {
                 let told = Told::default();
                 told.say(app_alone(9., 2600 * MB));
-                let (_, mut cx) = window(&told, None, width, scale, cx);
+                let (_, mut cx) = window(&told, None, 1600., scale, cx);
+                let width = with_room(room, scale, &mut cx);
+                cx.simulate_resize(size(width, px(600.)));
+                draw(&mut cx);
                 let off = essentials(&mut cx);
                 let rem = cx.update(|window, _| window.rem_size());
                 assert_eq!(rem, px(16. * scale));
@@ -240,8 +323,8 @@ mod tests {
                 wait(2, &mut cx);
                 let small = essentials(&mut cx);
                 let fit = cx.update(|_, cx| drawn(cx));
-                found.push((scale, width, fit));
-                let at = format!("{width} px at {scale}: {fit:?}");
+                let at = format!("{room} px at {scale}");
+                assert_eq!(fit, expected, "{at}");
                 for ((before, whole), (now, still)) in off.iter().zip(&small) {
                     assert!(!whole || *still, "{at}: a button is lost");
                     assert_eq!(before.right(), now.right(), "{at}: a button moved");
@@ -254,8 +337,6 @@ mod tests {
                 );
                 if let Some(meter) = cx.debug_bounds("resource-meter") {
                     assert!(meter.right() <= small[0].0.left(), "{at}");
-                    // The workspace keeps its place at the left.
-                    assert!(small[1].0.left() >= px(150. * scale), "{at}");
                 }
 
                 told.say(app_alone(100., 15900 * MB));
@@ -267,14 +348,6 @@ mod tests {
                 close(&mut cx);
             }
         }
-        use Fit::{Full, Hidden, Icons};
-        let of = |scale: f32| -> Vec<Fit> {
-            let of = found.iter().filter(|(own, ..)| *own == scale);
-            of.map(|(.., fit)| *fit).collect()
-        };
-        assert_eq!(of(0.8), [Full, Full, Full, Icons]);
-        assert_eq!(of(1.), [Full, Full, Full, Icons]);
-        assert_eq!(of(1.5), [Full, Full, Icons, Hidden]);
     }
 
     /// S7: following a window resized, in both directions.
@@ -284,25 +357,27 @@ mod tests {
         told.say(app_alone(9., GB));
         let (_, mut cx) = window(&told, None, 1200., 1., cx);
         turn(on(), &mut cx);
+        let rooms = (0..=16).map(|step| 1180. - 50. * step as f32);
         let mut seen = Vec::new();
-        let widths = (0..=14).map(|step| 1000. - 50. * step as f32);
-        for width in widths.clone().chain(widths.rev()) {
-            cx.simulate_resize(size(px(width), px(600.)));
+        for room in rooms.clone().chain(rooms.rev()) {
+            let width = with_room(room, 1., &mut cx);
+            cx.simulate_resize(size(width, px(600.)));
             draw(&mut cx);
             let fit = cx.update(|_, cx| drawn(cx));
             assert_eq!(
                 cx.debug_bounds("resource-meter").is_some(),
                 fit != Fit::Hidden
             );
-            if seen.last() != Some(&fit) {
-                seen.push(fit);
-            }
+            seen.push(fit);
             // Out of sight, it isn't measured.
             let every = cx.update(|_, cx| measuring(cx));
-            assert_eq!(every.is_some(), fit != Fit::Hidden, "{width}");
+            assert_eq!(every.is_some(), fit != Fit::Hidden, "{room}");
         }
-        use Fit::{Full, Hidden, Icons};
-        assert_eq!(seen, [Full, Icons, Hidden, Icons, Full]);
+        // The same on the way back.
+        let back: Vec<Fit> = seen.iter().rev().copied().collect();
+        assert_eq!(seen, back);
+        assert_eq!((seen[0], seen[16]), (Fit::Full, Fit::Hidden));
+        assert!(seen.contains(&Fit::Icons));
     }
 
     /// S8, S10: whatever the width, one draw after it changes settles what
@@ -310,10 +385,18 @@ mod tests {
     /// the whole window again and starting to measure anew.
     #[gpui_kit::test]
     fn what_fits_settles_at_every_width(cx: &mut TestAppContext) {
-        for (scale, widths) in [(1., 300..640), (1.1, 330..700), (1.5, 460..960)] {
+        // Around where it changes, with the tabs at the top and at the side.
+        use TabLayout::{Horizontal, Vertical};
+        for (scale, tabs, widths) in [
+            (1., Horizontal, 720..1130),
+            (1.1, Horizontal, 900..1260),
+            (1.5, Horizontal, 1220..1640),
+            (1.5, Vertical, 760..1060),
+        ] {
             let told = Told::default();
             told.say(app_alone(9., GB));
             let (workspace, mut cx) = window(&told, None, 1000., scale, cx);
+            cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_tab_layout(tabs, cx)));
             turn(on(), &mut cx);
             let asked = Rc::new(Cell::new((0, 0)));
             let _asked = cx.update(|_, cx| {
@@ -456,14 +539,26 @@ mod tests {
         assert!(shown(&mut cx));
     }
 
-    /// S4, S7: the detail fits in a narrow window and with a big interface.
+    /// S4, S7: the detail fits in the narrowest window with the meter in
+    /// sight and with a big interface.
     #[gpui_kit::test]
     fn the_detail_stays_in_the_window(cx: &mut TestAppContext) {
-        for (width, scale) in [(480., 0.8), (480., 1.), (800., 1.5), (1400., 1.5)] {
+        for (from, scale) in [(400, 0.8), (400, 1.), (400, 1.5), (1400, 1.5)] {
             let told = Told::default();
             told.say(app_alone(9., GB));
-            let (_, mut cx) = window(&told, None, width, scale, cx);
+            let (workspace, mut cx) = window(&told, None, 1400., scale, cx);
+            // The tabs at the side leave it the most room.
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+            });
             turn(on(), &mut cx);
+            let mut widths = (from..=1400).step_by(20).map(|width| width as f32);
+            let shows = |width: &f32| {
+                cx.simulate_resize(size(px(*width), px(600.)));
+                draw(&mut cx);
+                cx.update(|_, cx| drawn(cx)) != Fit::Hidden
+            };
+            let width = widths.find(shows).expect("it shows");
             press("resource-meter", &mut cx);
             let at = format!("{width} px at {scale}");
             let state = cx.update(|_, cx| (is_open(cx), drawn(cx)));
@@ -578,7 +673,7 @@ mod tests {
 
         use super::super::super::all_sessions::tests::{listed, serve};
         use super::super::super::command_center::tests::{act, change_saved, launched};
-        use super::super::super::{NewTerminalTab, PaneKind};
+        use super::super::super::{NewTerminalTab, PaneKind, Space};
         use super::*;
         use crate::features::terminal::TerminalView;
 

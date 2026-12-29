@@ -25,7 +25,7 @@ mod sampler;
 pub(crate) mod tests;
 mod window;
 
-pub(crate) use bar::{Part, probe, title_meter};
+pub(crate) use bar::{Part, measure_left, probe, title_meter};
 use sampler::{Computer, Sample, Sampler, Source};
 
 /// How often it measures with only the figures of the bar in sight, and with
