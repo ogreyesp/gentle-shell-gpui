@@ -880,8 +880,7 @@ impl GenUi {
 
     /// How many surfaces the side panel has a tab for.
     pub fn pinned_count(&self) -> usize {
-        let at_side = |id: &&String| self.at_side(id).is_some();
-        self.pins.iter().filter(at_side).count()
+        self.pins.iter().filter(|id| self.in_side_panel(id)).count()
     }
 
     /// Where the side panel goes this frame. One that has room again, has
@@ -907,23 +906,28 @@ impl GenUi {
         self.pinned_open
     }
 
+    /// The surface the side panel shows: the chosen tab's or, with that one
+    /// expanded or closed, the last one's.
+    fn shown_in_panel(&self) -> Option<&String> {
+        let here = |id: &&String| self.in_side_panel(id);
+        let chosen = self.pinned_shown.as_ref().filter(here);
+        chosen.or_else(|| self.pins.iter().rfind(here))
+    }
+
     /// Whether the side panel's shown surface has the keyboard.
     pub fn pinned_has_focus(&self, window: &Window, cx: &App) -> bool {
-        let shown = self.pinned_shown.as_ref().or(self.pins.last());
-        shown
+        self.shown_in_panel()
             .and_then(|id| self.at_side(id))
             .is_some_and(|surface| surface.has_focus(window, cx))
     }
 
     /// Whether the keyboard is on something `place` keeps out of sight: the
-    /// folded panel's surface, or the button where there is none.
+    /// folded panel's surface, also beside an expanded one, or the button
+    /// where there is none.
     pub fn pinned_lost_focus(&self, place: Place, window: &Window, cx: &App) -> bool {
         let button = place != Place::Beside && self.expanded.is_none() && self.pinned_count() > 0;
-        if button {
-            place == Place::Folded && self.pinned_has_focus(window, cx)
-        } else {
-            self.toggle_focused(window)
-        }
+        (place == Place::Folded && self.pinned_has_focus(window, cx))
+            || (!button && self.toggle_focused(window))
     }
 
     /// Whether the keyboard is on the button that opens the side panel.
@@ -944,7 +948,7 @@ impl GenUi {
     /// Whether the pinned surface `id` is in the side panel now: a view is
     /// drawn in one place, and the expanded one isn't here.
     fn in_side_panel(&self, id: &str) -> bool {
-        self.expanded.as_deref() != Some(id)
+        self.expanded.as_deref() != Some(id) && self.at_side(id).is_some()
     }
 
     /// The side panel with the pinned surfaces (tabs when there are
@@ -961,23 +965,16 @@ impl GenUi {
             .iter()
             .filter(|id| self.in_side_panel(id))
             .filter_map(|id| {
-                let surface = self.at_side(id)?;
+                let surface = self.surface(id)?;
                 Some((id.clone(), surface.clone(), surface.title(cx)))
             })
             .collect();
         if pinned.is_empty() {
             return None;
         }
-        let shown = self
-            .pinned_shown
-            .as_ref()
-            .filter(|id| pinned.iter().any(|(p, ..)| p == *id))
-            .or_else(|| pinned.last().map(|(id, ..)| id))
-            .cloned()
-            .unwrap_or_default();
         Some(pinned::panel(
             &pinned,
-            &shown,
+            self.shown_in_panel()?,
             pinned::Frame {
                 owner,
                 place,
