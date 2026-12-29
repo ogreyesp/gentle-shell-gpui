@@ -300,7 +300,7 @@ impl Diagrams {
             blocks: blocks.len(),
             jobs: Vec::new(),
         };
-        let Some(cli) = cli.filter(|_| !blocks.is_empty()) else {
+        let Some(cli) = cli else {
             prepared.text.push_str(text);
             return prepared;
         };
@@ -662,6 +662,26 @@ mod tests {
         // One that never closes isn't a front matter.
         let open = "---\ntitle: Buy\n";
         assert_eq!(with(open), format!("{init}{open}"));
+    }
+
+    #[test]
+    fn a_text_left_without_diagrams_lets_go_of_the_drawn_ones() {
+        let left = |diagrams: Diagrams| {
+            let text: String = (0..KEEP + 6).map(doc).collect();
+            draw_all(&diagrams, &text);
+            let cli = "merman-cli".into();
+            // Still being drawn when its block goes.
+            diagrams.prepare(&doc(KEEP + 6), true, Some(&cli));
+            draw_all(&diagrams, &text);
+            assert_eq!(
+                diagrams.prepare("no more", true, Some(&cli)).text,
+                "no more"
+            );
+            diagrams.lock().len()
+        };
+        assert_eq!(left(Diagrams::default()), 1, "a preview's");
+        let all = KEEP + 7;
+        assert_eq!(left(Diagrams::of_a_conversation()), all, "a conversation's");
     }
 
     #[test]

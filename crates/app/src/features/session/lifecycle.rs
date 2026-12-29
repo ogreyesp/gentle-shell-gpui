@@ -38,6 +38,16 @@ pub(super) const LISTS_WAIT: Duration = Duration::from_secs(30);
 /// How often a tab waiting for setup looks whether it is done.
 const SETUP_POLL: Duration = Duration::from_millis(500);
 
+/// The session the file at `path` is of, by its header: its name may say
+/// another (a copy).
+fn file_session(path: &std::path::Path) -> Option<String> {
+    use std::io::BufRead as _;
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let header = file.lines().next()?.ok()?;
+    let header: serde_json::Value = serde_json::from_str(&header).ok()?;
+    header["id"].as_str().map(str::to_string)
+}
+
 /// What a `reload_credentials` answer means for the tab.
 #[derive(Debug, PartialEq, Eq)]
 enum Settled {
@@ -1149,13 +1159,14 @@ impl SessionView {
             let read = cx.background_executor().spawn(async move {
                 let runs_on = runs_on.unwrap_or_else(|| crate::features::backend::for_tab(&cwd));
                 use gentle_core::backend::Backend;
-                match runs_on {
+                let messages = match runs_on {
                     Backend::Local => crate::features::sessions::server_preload(&path),
                     Backend::Wsl { .. } => crate::features::sessions::resumed_messages(&path),
                     Backend::Command { .. } => None,
-                }
+                };
+                Some((messages?, file_session(&path)))
             });
-            let Some(messages) = read.await else {
+            let Some((messages, session)) = read.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -1165,6 +1176,9 @@ impl SessionView {
                     this.genui.keep_edits_for(Some(&file), &[], cx);
                 }
                 this.show_preloaded(messages, cx);
+                if matches!(this.backend.preload, Preload::Shown(_)) {
+                    this.diagrams_file = session;
+                }
                 // A pane has its surface before the tab is drawn without it.
                 this.sync_view(cx);
             });
@@ -1255,6 +1269,7 @@ impl SessionView {
     pub(super) fn renew_diagrams(&mut self) {
         self.diagrams =
             std::sync::Arc::new(crate::features::files::MermaidDiagrams::of_a_conversation());
+        self.diagrams_file = None;
         // What it shows drawn names images of the old ones.
         self.markdown.clear();
     }
