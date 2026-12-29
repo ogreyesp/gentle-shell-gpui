@@ -4,6 +4,7 @@
 
 pub(in crate::features) mod command_center;
 mod conversation_only;
+mod diagrams;
 mod library;
 mod lost_message;
 mod pinned_fold;
