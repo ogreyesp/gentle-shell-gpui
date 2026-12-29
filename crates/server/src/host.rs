@@ -4095,6 +4095,11 @@ impl Server {
         } else {
             gate.lock().unwrap()
         };
+        self.hibernate_held(id, sweep)
+    }
+
+    /// [`Self::hibernate`], by a caller that holds its wake lock.
+    fn hibernate_held(self: &Arc<Self>, id: &str, sweep: bool) -> Result<(), String> {
         {
             let launching = self.assignment_writes.lock().unwrap();
             let mut state = self.state.lock().unwrap();
@@ -4305,12 +4310,12 @@ impl Server {
     /// given to client `number` that `asked` to open it: one closed with its
     /// window open, left in the background, asleep or just started. In another
     /// folder or by another launch than `launch` (when stated) it is given as
-    /// it is while it works ([`Self::works`]), keeps files sent to it (asleep,
-    /// its next agent starts as asked), waits for the client it was given to or
-    /// has a tab on it left asleep (`hold`). The others are ended, so the
-    /// caller has the only agent on the file: an idle one, one still on its way
-    /// to or from it ([`Switch`]), and one ending already. The caller holds the
-    /// file's lock ([`Self::file_lock`]).
+    /// it is while it works ([`Self::works`]), waits for the client it was
+    /// given to or has a tab on it left asleep (`hold`); idle with files sent
+    /// to it, it is put to sleep and wakes as asked. The others are ended, so
+    /// the caller has the only agent on the file: an idle one, one still on its
+    /// way to or from it ([`Switch`]), and one ending already. The caller holds
+    /// the file's lock ([`Self::file_lock`]).
     fn kept_running(
         self: &Arc<Self>,
         number: u64,
@@ -4346,10 +4351,14 @@ impl Server {
                 (session.closing, leaving, as_asked, spared)
             };
             let first = given.is_none();
-            // Its conversation names them, and its end deletes them.
-            let files = crate::uploads::kept(&self.paths.dir, id);
             let works = || self.works(id, doubled.iter().map(|(id, ..)| id.as_str()));
-            let stays = !ending && (spared || !leaving && (first && as_asked || files || works()));
+            let mut stays = !ending && (spared || !leaving && (first && as_asked || works()));
+            // Its conversation names the files sent to it, and its end deletes
+            // them: it sleeps instead, to start again as asked. One that can't
+            // sleep now is given as it is.
+            let files = !(stays || ending || leaving) && crate::uploads::kept(&self.paths.dir, id);
+            let sleeps = files && self.hibernate_held(id, false).is_ok();
+            stays |= files;
             let mut state = self.state.lock().unwrap();
             let Some(session) = state.session(id) else {
                 continue;
@@ -4367,8 +4376,7 @@ impl Server {
                 // Its tab is on its way: too long asleep, it isn't closed now.
                 session.last_followed = Instant::now();
                 session.given = Some(Instant::now());
-                // Its next agent starts as asked: its own folder may be gone.
-                if files && !spared && !session.awake() {
+                if sleeps {
                     session.cwd = cwd.into();
                     session.launch = launch.cloned().or(session.launch.take());
                 }
@@ -4380,6 +4388,11 @@ impl Server {
                     self.close_later(id, cancelled, *window);
                 }
                 given = Some(id.clone());
+                if sleeps {
+                    state.refresh(id);
+                    state.persist(&self.saved_path());
+                    state.announce();
+                }
                 continue;
             }
             session.closing = true;
