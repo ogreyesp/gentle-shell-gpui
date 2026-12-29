@@ -110,6 +110,17 @@ pub struct Cli {
     too_slow: String,
 }
 
+/// The renderer at a path, for tests.
+#[cfg(test)]
+impl From<&str> for Cli {
+    fn from(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            too_slow: "Too slow".into(),
+        }
+    }
+}
+
 /// The diagram renderer, once installed.
 pub fn ready_cli(cx: &App) -> Option<Cli> {
     match renderer(cx) {

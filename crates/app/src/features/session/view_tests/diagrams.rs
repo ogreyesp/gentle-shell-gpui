@@ -17,7 +17,10 @@ const DRAWN: &str = "<svg>drawn</svg>";
 /// Start drawing [`DOC`] with `cli`; whether there was anything to draw. The
 /// drawing ends when the test next lets the app run.
 fn draw(view: &mut SessionView, cli: &Path, cx: &mut gpui_kit::Context<SessionView>) -> bool {
-    let jobs = view.diagrams.prepare(DOC, true, Some(&cli.into())).jobs;
+    let jobs = view
+        .diagrams
+        .prepare(DOC, true, Some(&cli.to_str().unwrap().into()))
+        .jobs;
     let any = !jobs.is_empty();
     view.draw_diagrams(jobs, cx);
     any
