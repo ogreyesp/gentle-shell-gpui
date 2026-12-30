@@ -1219,7 +1219,8 @@ impl Workspace {
         for session in self.sessions() {
             let shown = session
                 .read(cx)
-                .session_file()
+                .conversation_here()
+                .0
                 .is_some_and(|file| files.contains(&file));
             if shown {
                 session.update(cx, |s, cx| s.renamed_on_disk(name.to_string(), cx));

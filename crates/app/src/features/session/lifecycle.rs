@@ -215,6 +215,26 @@ impl SessionView {
         !self.owes_new_agent && (served || follows && !self.listed_failed(cx))
     }
 
+    /// A start that failed, tried again on a session its server lists as
+    /// ended: a new agent is asked for, not to follow it. The file it is
+    /// listed with, which the server doesn't open by itself, is the tab's when
+    /// it knows no other. `None` when it isn't so, or the tab was moved to
+    /// another folder, which takes no conversation along.
+    fn restarts_ended(&mut self, cx: &App) -> Option<Option<PathBuf>> {
+        if self.owes_new_agent || !self.listed_failed(cx) {
+            return None;
+        }
+        self.attach_served = false;
+        self.backend.restart_pending = false;
+        self.backend.restart_spares_work = false;
+        let file = listed_file(self.served.as_deref(), cx);
+        if self.backend.wanted_session.is_none() {
+            self.backend.launching_session = file.clone();
+            self.backend.wanted_session = file.clone();
+        }
+        Some(file)
+    }
+
     /// The "stopped" card's Restart: a backend that exited or could not
     /// start comes back on the tab's conversation. The composer is disabled
     /// while there's no backend, so this is the way back short of closing
@@ -578,6 +598,7 @@ impl SessionView {
         }
         self.shown_attachment = None;
         self.backend.started = true;
+        let failed = matches!(self.backend.status, BackendStatus::Failed(_));
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
         self.backend.opening = false;
@@ -652,7 +673,7 @@ impl SessionView {
         let resume = self.backend.pending_session.take();
         // A session of this machine's server shows its file while it wakes,
         // and is resumed from it only when it no longer runs there.
-        let resume = resume.or(self.served_file.take());
+        let mut resume = resume.or(self.served_file.take());
         let mut launched = resume.clone();
         // One known to have had messages is lost when its file isn't there.
         let had_messages = self.had_messages.clone();
@@ -691,7 +712,7 @@ impl SessionView {
         // its conversation there, wherever new tabs go now.
         let runs_on = self.runs_on.clone();
         // Kept until it is followed: a retry has to follow it too.
-        let attach = self.attach_served;
+        let mut attach = self.attach_served;
         let refused = self.refused_session.clone().filter(|_| attach);
         let served = self.served.clone();
         let title = cwd
@@ -722,6 +743,18 @@ impl SessionView {
                     cx.notify();
                 });
                 return;
+            }
+            if here && failed {
+                // Its agent ended meanwhile: followed, it would only be
+                // refused. Asked now, when the list is known.
+                let ended = this.update(cx, |this, cx| this.restarts_ended(cx));
+                if let Ok(Some(file)) = ended {
+                    attach = false;
+                    if resume.is_none() {
+                        resume = file;
+                        launched = resume.clone();
+                    }
+                }
             }
             let built = cx
                 .background_executor()
@@ -3098,6 +3131,89 @@ done"#;
                 assert_eq!(first_asked(&server, cx), "attach running");
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session whose agent ended refuses to be followed: a retry starts it
+    /// again on its conversation, also when the list that says so comes after
+    /// the press. A first start still follows it, and so shows why it ended.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_retry_starts_again_the_session_whose_agent_ended(cx: &mut gpui::TestAppContext) {
+        use crate::features::remote::{MachineState, set_this_machine};
+        use pi_rpc::remote::relay::{Activity, SessionInfo};
+
+        let dir = temp_dir("retry-ended");
+        let name = "a_retry_starts_again_the_session_whose_agent_ended";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("one.jsonl");
+        let ended = SessionInfo {
+            activity: Some(Activity::Error),
+            session_file: Some(file.display().to_string()),
+            ..SessionInfo::named("ended", "ended")
+        };
+        // Saved only with its session, or with its file.
+        for saved in [None, Some(file.clone())] {
+            for (listed_first, changed) in [(true, false), (false, false), (false, true)] {
+                for again in [
+                    super::SessionView::retry_start,
+                    super::SessionView::restart_stopped,
+                ] {
+                    let case = format!("{saved:?}, listed first: {listed_first}, {changed}");
+                    let start = |cx: &mut gpui::VisualTestContext| {
+                        view.update_in(cx, |view, window, cx| {
+                            view.session_file = None;
+                            view.follow_served(Some("ended".into()));
+                            view.backend.pending_session = saved.clone();
+                            view.start(window, cx);
+                        });
+                    };
+                    let server = serve(vec![ended.clone()], cx);
+                    start(cx);
+                    assert_eq!(first_asked(&server, cx), "attach ended", "{case}");
+
+                    cx.update(|_, cx| set_this_machine(MachineState::Refused("down.".into()), cx));
+                    start(cx);
+                    fails_with(&view, "down.", cx);
+                    if changed {
+                        view.update_in(cx, |view, window, cx| view.reload_models(window, cx));
+                        fails_with(&view, "down.", cx);
+                    }
+                    let server = if listed_first {
+                        let server = serve(vec![ended.clone()], cx);
+                        view.update_in(cx, again);
+                        server
+                    } else {
+                        cx.update(|_, cx| set_this_machine(MachineState::Connecting, cx));
+                        view.update_in(cx, again);
+                        cx.run_until_parked();
+                        let server = serve(vec![ended.clone()], cx);
+                        // It looks for its server again after a moment.
+                        cx.executor()
+                            .advance_clock(std::time::Duration::from_millis(100));
+                        server
+                    };
+                    let restarts = format!("restart ended {}", file.display());
+                    assert_eq!(first_asked(&server, cx), restarts, "{case}");
+                    // The new agent already has the changed setting.
+                    view.read_with(cx, |view, _| {
+                        assert!(!view.backend.restart_pending, "{case}")
+                    });
+                }
+            }
+        }
+        // Moved to another folder, it leaves the listed conversation behind.
+        cx.update(|_, cx| set_this_machine(MachineState::Refused("down.".into()), cx));
+        view.update_in(cx, |view, window, cx| {
+            view.follow_served(Some("ended".into()));
+            view.change_cwd(dir.clone(), window, cx);
+        });
+        fails_with(&view, "down.", cx);
+        let server = serve(vec![ended], cx);
+        view.update_in(cx, |view, window, cx| view.retry_start(window, cx));
+        assert_eq!(first_asked(&server, cx), "restart ended");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

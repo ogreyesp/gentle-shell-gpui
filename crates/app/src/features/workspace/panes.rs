@@ -3157,6 +3157,7 @@ mod tests {
 
     /// A restored tab is saved with its conversation and its server's session
     /// all along: before it starts, while it does, and once that failed.
+    /// Renamed from Sessions, it is saved with that name, also tried again.
     #[cfg(unix)]
     #[gpui::test]
     fn a_restored_agent_is_saved_with_its_conversation_while_it_starts(cx: &mut TestAppContext) {
@@ -3202,18 +3203,37 @@ mod tests {
             });
             assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
             set_this_machine(MachineState::Refused("down.".into()), cx);
-            *shown.borrow_mut() = Some((cx.entity(), session, id));
+            *shown.borrow_mut() = Some((cx.entity(), session, id, window.window_handle()));
         });
-        let (workspace, session, id) = tab.take().unwrap();
-        let began = std::time::Instant::now();
-        while !session.read_with(cx, |session, _| session.backend_settled()) {
-            assert!(began.elapsed().as_secs() < 10, "it never failed");
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(100));
-            cx.run_until_parked();
-        }
-        workspace.read_with(cx, |workspace, cx| {
+        let (workspace, session, id, window) = tab.take().unwrap();
+        let fails = |cx: &mut TestAppContext| {
+            let began = std::time::Instant::now();
+            while !session.read_with(cx, |session, _| session.backend_settled()) {
+                assert!(began.elapsed().as_secs() < 10, "it never failed");
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(100));
+                cx.run_until_parked();
+            }
+        };
+        fails(cx);
+        let files = Vec::from_iter(expected.session.clone());
+        let renamed = Some(SavedPane {
+            title: Some("Renamed".into()),
+            ..expected.clone()
+        });
+        workspace.update(cx, |workspace, cx| {
             assert_eq!(workspace.saved_pane(id, cx), Some(expected));
+            workspace.show_renamed(&files, "Renamed", cx);
+            assert_eq!(workspace.saved_pane(id, cx), renamed);
+        });
+        cx.update_window(window, |_, window, cx| {
+            session.update(cx, |session, cx| session.retry_start(window, cx));
+            assert!(session.read(cx).backend_booting(), "it was not tried again");
+        })
+        .unwrap();
+        fails(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.saved_pane(id, cx), renamed);
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
