@@ -3,6 +3,7 @@
 //! process, and going to one of them.
 
 use gentle_core::remote_machines::THIS_MACHINE;
+use gentle_core::resource_meter::Known;
 use pi_rpc::remote::relay::SessionInfo;
 
 use super::*;
@@ -17,9 +18,19 @@ fn served(cx: &App) -> &[SessionInfo] {
         .map_or(&[], |machine| &machine.sessions)
 }
 
+/// How the processes of a terminal of this computer are told, while its shell
+/// runs.
+fn terminal_known(terminal: &TerminalView) -> Option<Known> {
+    Some(Known {
+        pid: Some(terminal.shell_pid()?),
+        mark: Some(terminal.mark().to_owned()),
+    })
+}
+
 impl Workspace {
-    /// Every conversation and terminal of this computer with a process now:
-    /// never those of another machine. An agent asleep has none.
+    /// Every conversation and terminal of this computer, never those of
+    /// another machine. An agent asleep has no process, but something it
+    /// left running may be there.
     pub(crate) fn measured_places(&self, cx: &App) -> Places {
         let served = served(cx);
         let (sessions, spaces) = self.all_sessions(cx);
@@ -27,7 +38,7 @@ impl Workspace {
             .into_iter()
             .filter(|session| session.machine.is_none())
             .filter_map(|session| {
-                let pid = self.session_process(&session.key, served, cx)?;
+                let known = self.session_known(&session.key, served, cx)?;
                 let working = match session.running_subagents {
                     0 => None,
                     1 => Some(language::text(cx, "meter.helpers.one")),
@@ -38,7 +49,7 @@ impl Workspace {
                 };
                 Some(Place {
                     key: PlaceKey::Session(session.key),
-                    pid,
+                    known,
                     title: session.title,
                     about: [Some(session.workspace.name), working]
                         .into_iter()
@@ -54,7 +65,7 @@ impl Workspace {
             let (space, _) = self.pane_location(*id)?;
             Some(Place {
                 key: PlaceKey::Terminal(*id),
-                pid: terminal.read(cx).shell_pid()?,
+                known: terminal_known(terminal.read(cx))?,
                 title: language::text(cx, "meter.terminal"),
                 about: vec![spaces[space].name.clone(), pane.title.to_string()],
             })
@@ -63,7 +74,7 @@ impl Workspace {
             let terminal = float.view.read(cx);
             Some(Place {
                 key: PlaceKey::FloatingTerminal,
-                pid: terminal.shell_pid()?,
+                known: terminal_known(terminal)?,
                 title: language::text(cx, "meter.floating_terminal"),
                 about: vec![terminal.title().to_string()],
             })
@@ -78,31 +89,44 @@ impl Workspace {
         }
     }
 
-    /// The process of the agent of session `key`: its tab's own, or the one
-    /// this computer's server says.
-    fn session_process(&self, key: &SessionKey, served: &[SessionInfo], cx: &App) -> Option<u32> {
-        let listed = |id: &str| served.iter().find(|info| info.id == id)?.pid;
-        match key {
+    /// How the processes of session `key` are told: its agent, its tab's own
+    /// or the one this computer's server says, and its conversation's file.
+    fn session_known(&self, key: &SessionKey, served: &[SessionInfo], cx: &App) -> Option<Known> {
+        let listed = |id: &str| served.iter().find(|info| info.id == id);
+        let (pid, info, file) = match key {
             SessionKey::Pane(id) => {
                 let agent = self.pane_agent(*id, cx)?;
                 let agent = agent.read(cx);
-                if let Some((pid, ..)) = agent.resources().backend {
-                    return Some(pid);
-                }
                 let followed = agent.remote_session().map(|at| at.session.as_str());
-                listed(agent.served().or(followed)?)
+                (
+                    agent.resources().backend.map(|(pid, ..)| pid),
+                    agent.served().or(followed).and_then(listed),
+                    agent.session_file(),
+                )
             }
             SessionKey::Saved { tab, leaf } => {
                 let mut tabs = self.spaces.iter().flat_map(|space| &space.tabs);
                 let TabState::Unbuilt(saved) = &tabs.find(|found| found.id == *tab)?.state else {
                     return None;
                 };
-                listed(saved.layout.leaves().get(*leaf)?.served.as_deref()?)
+                let leaves = saved.layout.leaves();
+                let pane = leaves.get(*leaf)?;
+                let info = pane.served.as_deref().and_then(listed);
+                (None, info, pane.session.clone())
             }
             SessionKey::Detached { machine, session } => {
-                (machine == THIS_MACHINE).then(|| listed(session)).flatten()
+                let here = machine == THIS_MACHINE;
+                (None, here.then(|| listed(session)).flatten(), None)
             }
-        }
+        };
+        // The server's words first: they are the agent's own, which it gives
+        // to what it runs.
+        let said = info.and_then(|info| info.session_file.clone());
+        let known = Known {
+            pid: pid.or_else(|| info?.pid),
+            mark: said.or_else(|| file?.into_os_string().into_string().ok()),
+        };
+        (known != Known::default()).then_some(known)
     }
 
     /// Show what `key` names, over which nothing stays: it may be asked from
@@ -137,16 +161,17 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use gentle_core::resource_meter::Fit;
+    use gentle_core::resource_meter::{Fit, Said};
     use gpui_kit::{
-        Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px, size,
+        AnyWindowHandle, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext,
+        WindowVisibility, point, px, size,
     };
 
     use super::super::render::tests::{drawn_workspace, long_named_space};
     use super::super::{PaletteAction, TabLayout, Workspace};
     use crate::features::resource_meter::tests::{
-        APP, GB, MB, SERVER, Told, app_alone, drawn, is_open, measuring, on, process, rows, says,
-        watch,
+        APP, GB, MB, SERVER, Told, app_alone, drawn, is_open, measuring, on, on_this_system,
+        process, rows, says, watch,
     };
     use crate::features::resource_meter::{self, setting};
     use crate::shared::{language, themes};
@@ -445,6 +470,120 @@ mod tests {
         assert_eq!((meter.get(), whole.get()), (1, 0));
     }
 
+    /// Minimized or covered whole, nobody sees the figures: nothing is
+    /// measured until the window is seen again, and what it said stays
+    /// meanwhile.
+    #[gpui_kit::test]
+    fn it_rests_while_the_window_is_not_seen(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (_, mut cx) = window(&told, None, 1400., 1., cx);
+        turn(on(), &mut cx);
+        wait(7, &mut cx);
+        let every = |cx: &mut VisualTestContext| cx.update(|_, cx| measuring(cx));
+        let (reads, before) = (told.reads(), cx.update(|_, cx| says(cx)));
+
+        cx.simulate_visibility_change(WindowVisibility::Hidden);
+        assert_eq!(every(&mut cx), None);
+        told.say(app_alone(50., 2 * GB));
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(told.reads(), reads);
+        assert_eq!(cx.update(|_, cx| rows(cx)).len(), 1, "what it knew stays");
+
+        cx.simulate_visibility_change(WindowVisibility::Visible);
+        draw(&mut cx);
+        assert_eq!(every(&mut cx), Some(Duration::from_secs(5)));
+        // The CPU takes two readings: until then, the last figures.
+        assert_eq!(told.reads(), reads + 1);
+        assert_eq!(cx.update(|_, cx| says(cx)), before);
+        wait(1, &mut cx);
+        assert_eq!(told.reads(), reads + 2);
+        let now = cx.update(|_, cx| says(cx));
+        assert!(now.contains("50\u{a0}%"), "{now}");
+
+        // Turned off meanwhile, it stays off.
+        cx.simulate_visibility_change(WindowVisibility::Hidden);
+        cx.update(|_, cx| resource_meter::set(on().turned(false), cx));
+        cx.simulate_visibility_change(WindowVisibility::Visible);
+        draw(&mut cx);
+        assert_eq!(every(&mut cx), None);
+        assert!(cx.update(|_, cx| rows(cx)).is_empty());
+    }
+
+    /// What it saw before resting, it knows after: a process that can't tell
+    /// who started it was under the app.
+    #[gpui_kit::test]
+    fn after_resting_it_knows_whom_it_saw(cx: &mut TestAppContext) {
+        let told = Told::default();
+        let app = || process(APP, 1, 0., 99 * MB);
+        let last = || process(12, 11, 0., 30 * MB);
+        told.say(vec![app(), process(11, APP, 0., MB), last()]);
+        told.asks(12, Said::Unknown);
+        let (_, mut cx) = window(&told, None, 1400., 1., cx);
+        turn(on(), &mut cx);
+        wait(1, &mut cx);
+        cx.simulate_visibility_change(WindowVisibility::Hidden);
+        told.say(vec![app(), last()]);
+        wait(10, &mut cx);
+        cx.simulate_visibility_change(WindowVisibility::Visible);
+        wait(2, &mut cx);
+        let row = |name: &str, about: &str, mb| (name.into(), about.into(), mb);
+        assert_eq!(
+            cx.update(|_, cx| rows(cx)),
+            [
+                row("La app", "ventanas y dibujo", 99),
+                row("Quedó en marcha", "de comandos que ya terminaron", 30),
+            ]
+        );
+    }
+
+    /// The detail's own window, opened from the bar's one.
+    fn own_window(cx: &mut VisualTestContext) -> AnyWindowHandle {
+        press("resource-meter", cx);
+        press("resource-meter-window", cx);
+        cx.update(|_, cx| {
+            let mut own = cx.windows().into_iter();
+            own.find(|own| crate::shared::ui::is_side_window(own.window_id(), cx))
+                .expect("its window")
+        })
+    }
+
+    /// With the main window minimized and the detail's own in sight somebody
+    /// looks: it goes on. It rests with neither in sight.
+    #[gpui_kit::test]
+    fn it_goes_on_while_the_details_window_is_seen(cx: &mut TestAppContext) {
+        let told = Told::default();
+        told.say(app_alone(9., GB));
+        let (_, mut cx) = window(&told, None, 1400., 1., cx);
+        turn(on(), &mut cx);
+        let own = own_window(&mut cx);
+        let there = VisualTestContext::from_window(own, &cx);
+        wait(2, &mut cx);
+        let seconds = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| measuring(cx))
+                .map(|every| every.as_secs())
+        };
+        use WindowVisibility::{Hidden, Visible};
+        cx.simulate_visibility_change(Hidden);
+        assert_eq!(seconds(&mut cx), Some(2));
+        let reads = told.reads();
+        wait(4, &mut cx);
+        assert_eq!(told.reads(), reads + 2);
+
+        there.simulate_visibility_change(Hidden);
+        assert_eq!(seconds(&mut cx), None);
+        let reads = told.reads();
+        wait(20, &mut cx);
+        assert_eq!(told.reads(), reads);
+        // Only the bar's figures in sight, then both.
+        cx.simulate_visibility_change(Visible);
+        assert_eq!(seconds(&mut cx), Some(5));
+        there.simulate_visibility_change(Visible);
+        assert_eq!(seconds(&mut cx), Some(2));
+    }
+
     /// S6, S8: off, nothing runs; with the bar every 5 s; with the detail
     /// every 2 s; and nothing again once it is off.
     #[gpui_kit::test]
@@ -739,10 +878,8 @@ mod tests {
                     row("The server", "keeps your sessions", 15),
                 ]
             );
-            assert_eq!(
-                cx.update(|_, cx| says(cx)),
-                "Gentle Shell uses 9% of the CPU and 2.3\u{a0}GB of memory"
-            );
+            let figures = "Gentle Shell uses 9% of the CPU and 2.3\u{a0}GB of memory";
+            cx.update(|_, cx| assert_eq!(says(cx), on_this_system(figures, cx)));
 
             assert_eq!(started.get(), 0, "measuring starts no agent");
             press("resource-meter", &mut cx);
@@ -751,6 +888,68 @@ mod tests {
             workspace.read_with(&cx, |ws, _| {
                 assert_eq!((ws.current, ws.tab().unwrap().id), (1, 21));
                 assert!(ws.home.is_none());
+            });
+        }
+
+        /// What a command left running after it ended goes to the
+        /// conversation whose file it has, its agent asleep or not, where a
+        /// press goes too; when nobody knows whose it is, to a row of its
+        /// own.
+        #[gpui_kit::test]
+        fn what_was_left_running_goes_to_its_conversation(cx: &mut TestAppContext) {
+            let told = Told::default();
+            let mut left = table();
+            left.retain(|process| process.pid != 22);
+            left.extend([
+                process(31, 99, 0., 600 * MB),
+                process(32, 99, 0., 300 * MB),
+                process(33, 32, 0., MB),
+                process(34, 99, 0., 40 * MB),
+                process(35, 99, 0., 9000 * MB),
+            ]);
+            told.say(left);
+            told.ours(31, &["/talks/surface.jsonl"]);
+            told.ours(32, &["/talks/pending.jsonl"]);
+            told.ours(34, &[]);
+            cx.update(|cx| watch(None, &told, cx));
+            let (workspace, mut cx, _) = launched(cx);
+            let inside = std::env::temp_dir().to_string_lossy().into_owned();
+            let talk = |id: &str, pid: Option<u32>| SessionInfo {
+                session_file: Some(format!("/talks/{id}.jsonl")),
+                hibernated: pid.is_none(),
+                ..runs(id, pid, &inside)
+            };
+            let sessions = vec![talk("surface", Some(21)), talk("pending", None)];
+            let _served = serve(sessions, vec![], &mut cx);
+            act(&workspace, &mut cx, |ws, _, _| {
+                change_saved(ws, 21, |pane| {
+                    pane.served = Some("pending".into());
+                    pane.title = Some("Pending changes".into());
+                });
+            });
+            cx.simulate_resize(size(px(1400.), px(900.)));
+            turn(on(), &mut cx);
+            let rows: Vec<_> = (names(&mut cx).into_iter())
+                .map(|(name, _, mb)| (name, mb))
+                .collect();
+            let expected = [
+                ("surface", 2648),
+                ("Pending changes", 301),
+                ("The app", 99),
+                ("Left running", 40),
+                ("The server", 15),
+            ];
+            assert_eq!(rows, expected.map(|(name, mb)| (name.to_owned(), mb)));
+            assert_eq!(names(&mut cx)[3].1, "by commands that ended");
+            let total: u64 = expected.iter().map(|(_, mb)| mb).sum();
+            let total = format!("{:.1}\u{a0}GB", total as f32 / 1024.);
+            let says = cx.update(|_, cx| says(cx));
+            assert!(says.contains(&total), "{says}: {total}");
+
+            press("resource-meter", &mut cx);
+            press("resource-meter-row-1", &mut cx);
+            workspace.read_with(&cx, |ws, _| {
+                assert_eq!((ws.current, ws.tab().unwrap().id), (1, 21));
             });
         }
 
@@ -769,13 +968,7 @@ mod tests {
             });
             cx.simulate_resize(size(px(1400.), px(900.)));
             turn(on(), &mut cx);
-            press("resource-meter", &mut cx);
-            press("resource-meter-window", &mut cx);
-            let own = cx.update(|_, cx| {
-                let mut own = cx.windows().into_iter();
-                own.find(|own| crate::shared::ui::is_side_window(own.window_id(), cx))
-                    .expect("its window")
-            });
+            let own = own_window(&mut cx);
             let mut there = VisualTestContext::from_window(own, &cx);
             draw(&mut there);
             press("resource-meter-row-0", &mut there);
@@ -848,15 +1041,19 @@ mod tests {
             };
             assert_eq!(terminal.title, "Terminal");
             assert_eq!(terminal.about, ["api", "claude"]);
-            let shell = terminal.pid;
+            let shell = terminal.known.pid.unwrap();
+            let mark = terminal.known.mark.clone().unwrap();
             told.say(vec![
                 process(APP, 1, 0., 99 * MB),
                 process(shell, APP, 0., 2 * MB),
                 // No real process, such as the next shell's, has this pid.
                 process(u32::MAX, shell, 5., 116 * MB),
+                // Left by a command that ended.
+                process(u32::MAX - 1, 99, 0., 30 * MB),
             ]);
+            told.ours(u32::MAX - 1, &[&mark]);
             turn(on(), &mut cx);
-            assert_eq!(names(&mut cx)[0], row("Terminal", "api · claude", 118));
+            assert_eq!(names(&mut cx)[0], row("Terminal", "api · claude", 148));
 
             // Another tab on screen; the press comes back to it.
             let pane = workspace.read_with(&cx, |ws, _| ws.focused_pane());

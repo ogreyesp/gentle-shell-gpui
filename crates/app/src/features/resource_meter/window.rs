@@ -70,13 +70,23 @@ pub(super) fn open(meter: &Entity<ResourceMeter>, main: &Window, cx: &mut App) {
                 });
             })
             .detach();
+            // It may be the only one in sight, or the one that isn't.
+            let seen = cx.observe_window_visibility(window, |own: &mut MeterWindow, now, _, cx| {
+                own.meter.update(cx, |meter, cx| {
+                    meter.window_seen = now.is_visible();
+                    meter.follow(cx);
+                });
+            });
             MeterWindow {
+                meter: meter.clone(),
                 detail: cx.new(|cx| Detail::new(&meter, cx)),
                 focus,
+                _seen: seen,
             }
         });
         meter.update(cx, |meter, cx| {
             meter.window = Some(handle);
+            meter.window_seen = window.is_visible();
             meter.follow(cx);
             cx.notify();
         });
@@ -91,8 +101,10 @@ pub(super) fn open(meter: &Entity<ResourceMeter>, main: &Window, cx: &mut App) {
 }
 
 struct MeterWindow {
+    meter: Entity<ResourceMeter>,
     detail: Entity<Detail>,
     focus: FocusHandle,
+    _seen: Subscription,
 }
 
 impl Render for MeterWindow {

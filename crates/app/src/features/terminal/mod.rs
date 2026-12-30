@@ -31,6 +31,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use gentle_core::box_drawing::{self, Corner, Piece};
@@ -59,6 +60,7 @@ use rio_vt::teletypewriter;
 
 use crate::features::files::FileDrag;
 use crate::features::remote::{self, RelayTerminal, TerminalRecord};
+use crate::platform::instance::{STARTED_BY_ENV, TERMINAL_ENV};
 use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
 use crate::shared::ui;
@@ -258,6 +260,8 @@ pub struct TerminalView {
     /// whose folder [`Self::shell_cwd`] reads; `None` for a backend's or
     /// another machine's shell, a PTY that didn't start, and on Windows.
     shell: Option<u32>,
+    /// What names it in the environment of what it runs ([`TERMINAL_ENV`]).
+    mark: String,
     /// Its folder as last read ([`Self::shell_cwd`]).
     shell_folder: Option<PathBuf>,
     /// The PTY's master side (on Linux and macOS), which tells the program
@@ -405,6 +409,29 @@ fn needs_utf8_locale(
         .all(|value| value.is_none_or(std::ffi::OsStr::is_empty))
 }
 
+/// What every terminal of this app has in its environment, its `record` and
+/// the terminal's `mark` too: the title bar's meter tells by them what a
+/// command leaves running.
+fn base_env(record: Option<PathBuf>, mark: &str) -> HashMap<String, String> {
+    let mut env = HashMap::from([
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
+        (TERMINAL_ENV.to_string(), mark.to_string()),
+    ]);
+    if let Some(record) = record.and_then(|record| record.into_os_string().into_string().ok()) {
+        env.insert(STARTED_BY_ENV.into(), record);
+    }
+    env
+}
+
+/// A mark no other terminal has, of this app or of another.
+fn new_mark() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{next}", std::process::id())
+}
+
 /// Starts the PTY and its I/O thread. Also a way to ask whether the shell is
 /// idle, its process (Linux and macOS) and the PTY's master side, for the
 /// local login shell only: a backend's shell (`wsl.exe`, `ssh`) runs its
@@ -423,6 +450,7 @@ fn spawn_pty(
     size: WindowSize,
     backend: Option<Vec<String>>,
     local_shell: LocalShell,
+    mark: &str,
 ) -> anyhow::Result<Spawned> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
@@ -446,11 +474,7 @@ fn spawn_pty(
             (program, args, working_directory, true)
         }
     };
-    let mut env = HashMap::from([
-        ("TERM".to_string(), "xterm-256color".to_string()),
-        ("COLORTERM".to_string(), "truecolor".to_string()),
-        ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
-    ]);
+    let mut env = base_env(crate::platform::instance::record_path(), mark);
     #[cfg(target_os = "macos")]
     if local
         && needs_utf8_locale(
@@ -711,6 +735,7 @@ impl TerminalView {
         // A shell of this computer (the login shell, no backend) gets paths
         // typed into it; a backend's or another machine's doesn't.
         let local_shell = matches!(&launch, Launch::Pty(_, None, _));
+        let mark = new_mark();
         let (cwd, relay, pty, master, shell_idle, error, shell) = match launch {
             Launch::Pty(cwd, backend, local_shell_fn) => match spawn_pty(
                 &cwd,
@@ -719,6 +744,7 @@ impl TerminalView {
                 geometry.window_size(),
                 backend,
                 local_shell_fn,
+                &mark,
             ) {
                 Ok((sender, shell_idle, shell, master)) => (
                     Some(cwd),
@@ -790,6 +816,7 @@ impl TerminalView {
             focus_handle,
             cwd,
             shell,
+            mark,
             shell_folder: None,
             #[cfg(unix)]
             master,
@@ -1158,6 +1185,11 @@ impl TerminalView {
             .as_ref()
             .filter(|_| !self.exited)
             .map(ShellIdle::pid)
+    }
+
+    /// What names it in the environment of what it runs.
+    pub(crate) fn mark(&self) -> &str {
+        &self.mark
     }
 
     /// OSC title if the shell set one, otherwise `user@cwd-leaf`.
@@ -5078,7 +5110,7 @@ mod tests {
             let shell = || ("/bin/sh".to_string(), Vec::new());
             let term = Arc::new(FairMutex::new(term));
             let (sender, idle, pid, master) =
-                super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap();
+                super::spawn_pty(&dir, term, listener, size, backend, shell, "0").unwrap();
             (sender, idle, pid, master)
         };
         let (local, _, pid, _) = spawn(None);
@@ -5147,16 +5179,24 @@ mod tests {
         // An interactive shell gives its jobs a process group of their own.
         // S25 (PR #1310): no startup file of the developer's moves it.
         let term = Arc::new(FairMutex::new(term));
-        let (local, _, pid, master) = super::spawn_pty(&dir, term, listener, size, None, || {
-            (
-                "/bin/bash".to_string(),
-                vec![
-                    "--noprofile".to_string(),
-                    "--norc".to_string(),
-                    "-i".to_string(),
-                ],
-            )
-        })
+        let (local, _, pid, master) = super::spawn_pty(
+            &dir,
+            term,
+            listener,
+            size,
+            None,
+            || {
+                (
+                    "/bin/bash".to_string(),
+                    vec![
+                        "--noprofile".to_string(),
+                        "--norc".to_string(),
+                        "-i".to_string(),
+                    ],
+                )
+            },
+            "0",
+        )
         .unwrap();
         let pid = pid.expect("the local shell's process");
         let master = master.expect("the local PTY's master side");
@@ -5231,6 +5271,7 @@ mod tests {
             },
             Some(backend),
             || ("/bin/sh".to_string(), Vec::new()),
+            "0",
         )
         .unwrap();
 
@@ -6042,6 +6083,20 @@ mod tests {
             "{}",
             version[0]
         );
+    }
+
+    #[test]
+    fn a_terminal_says_which_app_opened_it_and_which_one_it_is() {
+        let said = |record| {
+            let env = super::base_env(record, "7-1");
+            assert_eq!(env["TERM_PROGRAM"], "GentleShell");
+            assert_eq!(env["GENTLE_SHELL_GPUI_TERMINAL"], "7-1");
+            env.get("GENTLE_SHELL_GPUI_STARTED_BY").cloned()
+        };
+        let record = "/data/instance.json";
+        assert_eq!(said(Some(record.into())).as_deref(), Some(record));
+        assert_eq!(said(None), None);
+        assert_ne!(super::new_mark(), super::new_mark());
     }
 
     /// A pasted image whose file is `path`, with a 2 x 2 picture.

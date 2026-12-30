@@ -3,7 +3,7 @@
 //! A press opens the detail, which also goes in a window of its own. Off
 //! until it is turned on (Configuration › Appearance, `resourceMeter` in the
 //! app's `settings.json`); one sampler for every window, off the UI thread,
-//! which exists only while somebody looks. The rules (whose a process is,
+//! which measures only while somebody looks. The rules (whose a process is,
 //! the figures, what fits) are `gentle_core::resource_meter`.
 
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gentle_core::resource_meter::{Fit, History, KEY, Owner, Setting};
+use gentle_core::resource_meter::{Fit, History, KEY, Known, Owner, Setting};
 use gpui_kit::*;
 
 use crate::features::workspace::{SessionKey, Workspace};
@@ -38,7 +38,7 @@ const FIRST: Duration = Duration::from_secs(1);
 /// The detail's popover, among those native web views step aside for.
 const POPOVER: &str = "resource-meter";
 
-/// Something of the app with a process of its own, and where a press on its
+/// Something of the app with processes of its own, and where a press on its
 /// row goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PlaceKey {
@@ -51,13 +51,14 @@ pub(crate) enum PlaceKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
     pub key: PlaceKey,
-    pub pid: u32,
+    /// How its processes are told.
+    pub known: Known,
     pub title: String,
     /// Its workspace, and what tells it from another.
     pub about: Vec<String>,
 }
 
-/// The ones that run now.
+/// All there are now; those with no process take no row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Places {
     pub known: Vec<Place>,
@@ -73,6 +74,7 @@ enum Whose {
     Agents,
     App,
     Server,
+    Left,
 }
 
 struct NamedRow {
@@ -104,10 +106,16 @@ pub(crate) struct ResourceMeter {
     /// What the title bar had room for when last drawn.
     room: Rc<bar::Room>,
     bar: Option<Entity<bar::Bar>>,
+    /// Whether the main window can be seen: not minimized nor, where the
+    /// system tells, covered whole.
+    seen: bool,
     /// The detail is open under the figures.
     open: bool,
-    /// The detail's own window.
+    /// The detail's own window, and whether it can be seen.
     window: Option<AnyWindowHandle>,
+    window_seen: bool,
+    /// It didn't measure for a while, since nobody saw the figures.
+    rested: bool,
     sampler: Option<Arc<Mutex<Sampler>>>,
     sampling: Option<Sampling>,
     now: Option<Now>,
@@ -137,8 +145,11 @@ fn load(store: Option<PathBuf>, cx: &mut App) {
         workspace: WeakEntity::new_invalid(),
         room: Rc::default(),
         bar: None,
+        seen: true,
         open: false,
         window: None,
+        window_seen: true,
+        rested: false,
         sampler: None,
         sampling: None,
         now: None,
@@ -194,30 +205,44 @@ fn set_open(open: bool, window: &mut Window, cx: &mut App) {
 }
 
 impl ResourceMeter {
-    /// How often it has to measure for who looks; never with nobody.
+    /// Whether the title bar has the figures or their icons.
+    fn in_bar(&self) -> bool {
+        self.setting.measures() && self.room.drawn() != Fit::Hidden
+    }
+
+    /// How often it has to measure for who looks; never with nobody, as when
+    /// the windows with its figures are minimized or covered.
     fn every(&self) -> Option<Duration> {
-        if self.open || self.window.is_some() {
+        if self.window.is_some() && self.window_seen || self.open && self.seen {
             Some(WITH_DETAIL)
-        } else if self.setting.measures() && self.room.drawn() != Fit::Hidden {
+        } else if self.in_bar() && self.seen {
             Some(WITH_BAR)
         } else {
             None
         }
     }
 
-    /// Measure as often as who looks needs, at once when that changed; with
-    /// nobody, stop and forget what was measured.
+    /// Measure as often as who looks needs, at once when that changed. With
+    /// its figures nowhere, stop and forget what was measured; with them in
+    /// windows nobody sees, only rest.
     fn follow(&mut self, cx: &mut Context<Self>) {
+        if !(self.in_bar() || self.open || self.window.is_some()) {
+            if self.sampler.take().is_some() {
+                self.sampling = None;
+                self.rested = false;
+                self.now = None;
+                self.history = History::default();
+                cx.notify();
+            }
+            return;
+        }
         let every = self.every();
         if every == self.sampling.as_ref().map(|sampling| sampling.every) {
             return;
         }
         let Some(every) = every else {
             self.sampling = None;
-            self.sampler = None;
-            self.now = None;
-            self.history = History::default();
-            cx.notify();
+            self.rested = true;
             return;
         };
         let source = self.source();
@@ -227,16 +252,21 @@ impl ResourceMeter {
             .clone();
         let task = cx.spawn(async move |this, cx| {
             loop {
-                let Ok(places) = this.update(cx, |this, cx| this.places(cx)) else {
+                let now = this.update(cx, |this, cx| (this.places(cx), this.rested));
+                let Ok((places, rested)) = now else {
                     return;
                 };
                 let sampler = sampler.clone();
-                let known = places.known.iter().map(|place| place.pid).collect();
+                let known = places.known.iter().map(|place| place.known.clone());
+                let known = known.collect();
                 let sample = cx
                     .background_executor()
                     .spawn(async move {
                         // Nothing a reading does leaves it half done.
                         let mut sampler = sampler.lock().unwrap_or_else(|held| held.into_inner());
+                        if rested {
+                            sampler.resume();
+                        }
                         sampler.sample(known, places.unnamed)
                     })
                     .await;
@@ -271,6 +301,11 @@ impl ResourceMeter {
     }
 
     fn measured(&mut self, sample: Sample, known: Vec<Place>, cx: &mut Context<Self>) {
+        self.rested = false;
+        // After a rest, the last figures stay until there is a CPU use.
+        if !sample.cpu_known && self.now.is_some() {
+            return;
+        }
         let Sample {
             reading,
             cpu_known,
@@ -282,6 +317,7 @@ impl ResourceMeter {
                 Owner::Agents => Whose::Agents,
                 Owner::App => Whose::App,
                 Owner::Server => Whose::Server,
+                Owner::Left => Whose::Left,
             },
             cpu: row.cpu,
             memory: row.memory,

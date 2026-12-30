@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::detail::Detail;
-use super::{ResourceMeter, Whose, get, set_open};
+use super::{ResourceMeter, Whose, get, sampler, set_open};
 use crate::features::workspace::Workspace;
 use crate::shared::{language, ui};
 
@@ -141,8 +141,11 @@ pub(crate) fn title_meter(
         return None;
     }
     let bar = meter.read(cx).bar.clone().unwrap_or_else(|| {
-        let bar = cx.new(|cx| Bar::new(&meter, cx));
-        meter.update(cx, |meter, _| meter.bar = Some(bar.clone()));
+        let bar = cx.new(|cx| Bar::new(&meter, window, cx));
+        meter.update(cx, |meter, _| {
+            meter.bar = Some(bar.clone());
+            meter.seen = window.is_visible();
+        });
         bar
     });
     Some(
@@ -308,6 +311,10 @@ impl Figures {
         let says = language::text(cx, key)
             .replace("{cpu}", &text(&cpu))
             .replace("{memory}", &text(&memory));
+        let says = match &memory {
+            Some(_) => with_shared(says, sampler::RESIDENT, cx),
+            None => says,
+        };
         Self {
             cpu: setting.cpu.then(|| cpu.unwrap_or_else(waiting)),
             memory: setting.memory.then(|| memory.unwrap_or_else(waiting)),
@@ -334,6 +341,15 @@ impl Figures {
     }
 }
 
+/// `says`, and why the memory is more than the system's own window tells
+/// where it is the `resident` one.
+pub(super) fn with_shared(says: String, resident: bool, cx: &App) -> String {
+    if !resident {
+        return says;
+    }
+    language::text(cx, "meter.says.shared").replace("{figures}", &says)
+}
+
 /// The colour of a figure that asks for a look; none for the others.
 pub(super) fn tone(level: Level) -> Option<Hsla> {
     match level {
@@ -347,14 +363,22 @@ pub(super) fn tone(level: Level) -> Option<Hsla> {
 pub(super) struct Bar {
     meter: Entity<ResourceMeter>,
     detail: Entity<Detail>,
-    _follow: Subscription,
+    _follow: [Subscription; 2],
 }
 
 impl Bar {
-    fn new(meter: &Entity<ResourceMeter>, cx: &mut Context<Self>) -> Self {
+    fn new(meter: &Entity<ResourceMeter>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             detail: cx.new(|cx| Detail::new(meter, cx)),
-            _follow: cx.observe(meter, |_, _, cx| cx.notify()),
+            _follow: [
+                cx.observe(meter, |_, _, cx| cx.notify()),
+                cx.observe_window_visibility(window, |bar, visibility, _, cx| {
+                    bar.meter.update(cx, |meter, cx| {
+                        meter.seen = visibility.is_visible();
+                        meter.follow(cx);
+                    });
+                }),
+            ],
             meter: meter.clone(),
         }
     }
@@ -498,6 +522,7 @@ impl Whose {
             Self::Agents => (text("meter.agents"), text("meter.agents.what")),
             Self::App => (text("meter.app"), text("meter.app.what")),
             Self::Server => (text("meter.server"), text("meter.server.what")),
+            Self::Left => (text("meter.left"), text("meter.left.what")),
         }
     }
 }
