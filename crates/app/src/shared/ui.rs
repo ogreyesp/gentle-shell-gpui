@@ -647,8 +647,10 @@ pub fn is_side_window(window: gpui_kit::WindowId, cx: &App) -> bool {
 /// click goes there, not to the one that happens to be in front.
 pub fn main_window(cx: &App) -> Option<gpui_kit::AnyWindowHandle> {
     let main = |window: &gpui_kit::AnyWindowHandle| !is_side_window(window.window_id(), cx);
-    let front = cx.active_window().filter(main);
-    front.or_else(|| cx.windows().into_iter().find(main))
+    let open = cx.windows();
+    // The system still names a window that has just closed as the one in front.
+    let front = cx.active_window().filter(|window| open.contains(window));
+    front.filter(main).or_else(|| open.into_iter().find(main))
 }
 
 // ── Building blocks ────────────────────────────────────────────────────────

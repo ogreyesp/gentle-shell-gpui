@@ -766,7 +766,12 @@ fn a_page_in_a_window_with_its_pane_is_home_before_it_goes(cx: &mut TestAppConte
         cx.on_window_closed(move |cx, _| seen.borrow_mut().push(watched.read(cx).window()))
             .detach()
     });
-    for back in ["tool", "here", "the system", "keys", "pane"] {
+    let ways = ["tool", "here", "the system", "keys"];
+    // In front too, as the window a person closes is: the system names it as
+    // that for a moment after it is gone. To a pane last: it stays there.
+    let behind = ways.map(|back| (back, false)).into_iter();
+    let ways = behind.chain(ways.map(|back| (back, true)));
+    for (back, front) in ways.chain([("pane", true)]) {
         t.click(PANE);
         let pane = t.pane();
         t.ws.update_in(&mut t.cx, |ws, window, cx| {
@@ -776,6 +781,10 @@ fn a_page_in_a_window_with_its_pane_is_home_before_it_goes(cx: &mut TestAppConte
         let mut own = t.own_window();
         let id = own.update(|window, _| window.window_handle().window_id());
         assert_eq!(live.at(&mut t), (Some(id), true, 1), "to it, then {back}");
+        if front {
+            own.update(|window, _| window.activate_window());
+            own.run_until_parked();
+        }
         match back {
             "tool" => {
                 let at = own.debug_bounds(BACK).unwrap().center();
@@ -785,8 +794,6 @@ fn a_page_in_a_window_with_its_pane_is_home_before_it_goes(cx: &mut TestAppConte
             "the system" => assert!(!own.simulate_close(), "closed once the page is home"),
             "keys" => own.dispatch_action(ClosePane),
             _ => {
-                own.update(|window, _| window.activate_window());
-                own.run_until_parked();
                 let at = own.debug_bounds(PANE).unwrap().center();
                 own.simulate_click(at, Modifiers::none());
             }
