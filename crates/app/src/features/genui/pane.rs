@@ -214,8 +214,18 @@ impl SurfacePane {
         }
     }
 
-    fn set(&mut self, shown: Shown, cx: &App) -> Shown {
+    fn set(&mut self, shown: Shown, cx: &mut App) -> Shown {
         self.title = self.own_title(cx);
+        // The conversation's page goes on without this pane, whose window can
+        // close next and no longer knows of it: home before that.
+        if self.in_window
+            && let Shown::Live(Surface::Html(page), _) = &self.shown
+        {
+            let page = page.downgrade();
+            cx.defer(move |cx| {
+                let _ = page.update(cx, |page, cx| page.go_home(cx));
+            });
+        }
         std::mem::replace(&mut self.shown, shown)
     }
 

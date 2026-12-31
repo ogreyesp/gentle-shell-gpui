@@ -750,6 +750,59 @@ fn a_page_goes_to_its_window_and_back_as_it_runs(cx: &mut TestAppContext) {
     }
 }
 
+/// Its pane itself can be what is in the window (the library's Open in a
+/// window), and lets go of the page before that window closes: the page is
+/// home by then too, by every way.
+#[gpui::test]
+fn a_page_in_a_window_with_its_pane_is_home_before_it_goes(cx: &mut TestAppContext) {
+    let (mut t, live) = opened(cx);
+    if !WINDOWS {
+        return;
+    }
+    let main = t.main().window_id();
+    let left = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (seen, watched) = (left.clone(), live.0.clone());
+    t.cx.update(|_, cx| {
+        cx.on_window_closed(move |cx, _| seen.borrow_mut().push(watched.read(cx).window()))
+            .detach()
+    });
+    for back in ["tool", "here", "the system", "keys", "pane"] {
+        t.click(PANE);
+        let pane = t.pane();
+        t.ws.update_in(&mut t.cx, |ws, window, cx| {
+            let view = ws.surface_pane(pane).unwrap();
+            ws.surface_to_window(&view, window, cx)
+        });
+        let mut own = t.own_window();
+        let id = own.update(|window, _| window.window_handle().window_id());
+        assert_eq!(live.at(&mut t), (Some(id), true, 1), "to it, then {back}");
+        match back {
+            "tool" => {
+                let at = own.debug_bounds(BACK).unwrap().center();
+                own.simulate_click(at, Modifiers::none());
+            }
+            "here" => t.click(HERE),
+            "the system" => assert!(!own.simulate_close(), "closed once the page is home"),
+            "keys" => own.dispatch_action(ClosePane),
+            _ => {
+                own.update(|window, _| window.activate_window());
+                own.run_until_parked();
+                let at = own.debug_bounds(PANE).unwrap().center();
+                own.simulate_click(at, Modifiers::none());
+            }
+        }
+        assert_eq!(t.windows(), 1, "{back}");
+        assert_eq!(
+            left.borrow_mut().pop(),
+            Some(Some(main)),
+            "home before, by {back}"
+        );
+        assert_eq!(live.at(&mut t), (Some(main), true, 1), "{back}");
+        assert_eq!(t.panes(), if back == "pane" { 2 } else { 1 });
+        assert!(t.drawn(PAGE) && t.never_reloaded(&live), "{back}");
+    }
+}
+
 /// A page that can't be moved is made again where it goes, each way.
 #[gpui::test]
 fn a_page_that_cannot_move_is_made_again(cx: &mut TestAppContext) {
