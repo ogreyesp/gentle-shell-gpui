@@ -186,7 +186,11 @@ impl NativeView {
     /// Take the page to `window` as it runs, hidden until it is placed there:
     /// its popup gets that owner (the web view stays in the popup). A popup is
     /// destroyed with the window that owns it.
-    pub(super) fn move_to(&mut self, window: &Window) -> Result<(), String> {
+    pub(super) fn move_to(
+        &mut self,
+        window: &mut Window,
+        _cx: &mut gpui_kit::App,
+    ) -> Result<(), String> {
         let owner = host(window)?.0;
         // For a top-level window this index is its owner; what comes back is
         // the one it had, never null here.
@@ -373,7 +377,7 @@ impl Drop for NativeView {
 
 /// The page lives in its own native window here, which gives the keyboard
 /// back when the app's window is clicked.
-pub(super) fn reclaim_keyboard(_window: &Window) {}
+pub(super) fn reclaim_keyboard(_window: &mut Window, _cx: &mut gpui_kit::App) {}
 
 /// Everything written to `stream`, from the start.
 fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Result<Vec<u8>, String> {

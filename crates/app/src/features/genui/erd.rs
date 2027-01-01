@@ -404,7 +404,7 @@ impl PanelView {
             // The card keeps its corners: the handles hang outside it, so
             // it can't clip the header.
             .rounded_t(px((look::CARD_RADIUS - 1.) * scale))
-            .bg(tone.opacity(0.14))
+            .bg(tone.opacity(ui::CARD_WASH))
             .cursor(self.grab_cursor())
             .on_mouse_down(
                 MouseButton::Left,
@@ -597,7 +597,11 @@ impl PanelView {
             .items_center()
             .justify_center()
             .rounded(px(5. * scale))
-            .text_color(if found { ui::accent() } else { ui::faint() })
+            .text_color(if found {
+                ui::accent_icon_card()
+            } else {
+                ui::faint()
+            })
             .tooltip({
                 let tip: SharedString = code_ref.text().into();
                 move |window, cx| {

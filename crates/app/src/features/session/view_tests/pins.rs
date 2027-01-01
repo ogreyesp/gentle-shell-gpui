@@ -234,6 +234,33 @@ fn pins_of_another_conversation_are_never_applied(cx: &mut TestAppContext) {
     assert_eq!(kept(&file), Value::Null);
 }
 
+/// Another client moves the session the tab follows to another conversation:
+/// its pins are that one's now, and it is kept with its own.
+#[gpui::test]
+fn a_session_moved_by_another_client_has_the_pins_of_the_new_one(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_session_moved_by_another_client_has_the_pins_of_the_new_one",
+    ) {
+        return;
+    }
+    let (file, other) = (saved("a.jsonl"), saved("b.jsonl"));
+    keep_pinned(&other, &["plan"]);
+    let (view, cx) = tab(cx);
+    answer(&view, Some(&file), cx);
+    assert!(view.read_with(cx, |view, _| view.genui.pins().is_empty()));
+    let moved = json!({
+        "type": SNAPSHOT, "messages": messages(), "questions": [],
+        "state": {"sessionId": "s2", "sessionFile": other},
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(moved)], window, cx);
+        assert_eq!(view.session_file().as_deref(), Some(other.as_path()));
+        assert_eq!(view.genui.pins(), ["plan"]);
+    });
+    assert_eq!(kept(&other), json!(["plan"]));
+    assert_eq!(kept(&file), Value::Null);
+}
+
 /// A conversation with no file restores nothing; what is pinned in it
 /// meanwhile is kept, and saved once it has a file.
 #[gpui::test]

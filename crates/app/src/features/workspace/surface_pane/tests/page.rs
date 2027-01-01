@@ -420,15 +420,6 @@ fn the_page_hides_under_what_covers_its_pane(cx: &mut TestAppContext) {
                 })
             }),
         ),
-        (
-            "a notice",
-            Box::new(|t| {
-                t.cx.update(|window, cx| {
-                    window.push_notification(Notification::warning("Over it").autohide(false), cx)
-                })
-            }),
-            Box::new(|t| t.clear_notes()),
-        ),
         ("a menu", popover(true), popover(false)),
         (
             "the other pane zoomed",
@@ -455,6 +446,15 @@ fn the_page_hides_under_what_covers_its_pane(cx: &mut TestAppContext) {
         assert!(!live.shows(&mut t), "under {what}");
         uncover(&mut t);
         assert!(live.shows(&mut t), "after {what}");
+    }
+    // A notice floats over it. On Windows the page it touches hides.
+    #[cfg(not(windows))]
+    {
+        t.cx.update(|window, cx| {
+            window.push_notification(Notification::warning("Over it").autohide(false), cx)
+        });
+        assert!(live.shows(&mut t), "under a notice");
+        t.clear_notes();
     }
     // Zoomed itself, and in a tab of its own, it goes on.
     let half = t.cx.debug_bounds(PAGE).unwrap().size.width;
@@ -844,7 +844,8 @@ fn the_page_in_its_window(cx: &mut TestAppContext) {
         window.push_notification(Notification::warning("Over it").autohide(false), cx)
     });
     own.run_until_parked();
-    assert!(!live.shows(&mut t));
+    #[cfg(not(windows))]
+    assert!(live.shows(&mut t), "under a notice of its window");
     own.update(|window, cx| window.clear_notifications(cx));
     own.executor().advance_clock(Duration::from_secs(1));
     own.run_until_parked();

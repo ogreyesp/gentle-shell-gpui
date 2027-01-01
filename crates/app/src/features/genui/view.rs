@@ -866,7 +866,11 @@ impl DiagramView {
                         .items_center()
                         .justify_center()
                         .rounded(px(5. * s))
-                        .text_color(if found { ui::accent() } else { ui::faint() })
+                        .text_color(if found {
+                            ui::accent_icon_card()
+                        } else {
+                            ui::faint()
+                        })
                         .child(
                             Icon::new(if found || !opens {
                                 IconName::FileCode
@@ -965,7 +969,7 @@ impl DiagramView {
                         language::text(cx, "genui.diagram.lock")
                     },
                 )
-                .when(self.locked, |b| b.text_color(ui::accent()))
+                .when(self.locked, |b| b.text_color(ui::accent_icon()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_lock(cx)))
             }))
     }

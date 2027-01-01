@@ -100,7 +100,7 @@ macro_rules! in_the_main_window {
                     let _ = main.update(cx, |_, window, cx| {
                         window.activate_window();
                         window.dispatch_action(action, cx);
-                        crate::features::browser::reclaim_keyboard(window);
+                        crate::features::browser::reclaim_keyboard(window, cx);
                     });
                 }
             });

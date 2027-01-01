@@ -221,9 +221,9 @@ impl Render for SurfaceWindow {
             window.set_window_title(&title);
             self.title = title;
         }
-        let covered = !window.notifications(cx).is_empty()
-            || window.has_active_dialog(cx)
-            || window.has_active_sheet(cx);
+        // Not by its notices: a page gives way to those by itself, as in the
+        // main window.
+        let covered = window.has_active_dialog(cx) || window.has_active_sheet(cx);
         if let Some(page) = self.held.page(cx) {
             page.update(cx, |page, cx| page.set_obscured(covered, cx));
         }
@@ -231,8 +231,8 @@ impl Render for SurfaceWindow {
             .size_full()
             .bg(ui::screen_bg())
             // From a page, as in the main window.
-            .capture_any_mouse_down(|_, window, _| {
-                crate::features::browser::reclaim_keyboard(window)
+            .capture_any_mouse_down(|_, window, cx| {
+                crate::features::browser::reclaim_keyboard(window, cx)
             })
             .on_action(|_: &ClosePane, window, cx| close(window.window_handle(), cx))
             .on_action(|_: &CloseTab, window, cx| close(window.window_handle(), cx))

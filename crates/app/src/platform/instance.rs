@@ -34,6 +34,9 @@ pub struct OpenRequest {
     /// `gentle-device`'s arguments, for the device panel.
     #[serde(default)]
     pub device: Option<Vec<String>>,
+    /// An agent asks, not the user.
+    #[serde(default)]
+    pub by_agent: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,9 +92,15 @@ pub enum Role {
 /// record (`instance.json`).
 pub const AGENT_ENV: &str = "GENTLE_SHELL_GPUI_INSTANCE";
 
+/// Whether an agent this app started runs this command.
+pub fn run_by_agent() -> bool {
+    std::env::var_os(AGENT_ENV).is_some_and(|record| !record.is_empty())
+}
+
 /// Set to this app's record too, for its agents, its terminals and its
 /// server, only to tell whose a process is once its parent ended
-/// (`features/resource_meter`). No command follows it, unlike [`AGENT_ENV`].
+/// (`features/resource_meter`). Not [`AGENT_ENV`], which would make what the
+/// user types in a terminal an agent's ([`run_by_agent`]).
 pub const STARTED_BY_ENV: &str = "GENTLE_SHELL_GPUI_STARTED_BY";
 
 /// Set in each terminal to a mark of its own: which of them started a
@@ -624,8 +633,8 @@ mod tests {
         let request = OpenRequest {
             folder: Some("/tmp".into()),
             prompt: Some("hola".into()),
-            url: None,
-            device: None,
+            by_agent: true,
+            ..Default::default()
         };
         assert!(forward(&path, &request), "a live primary accepts");
         match rx.recv_blocking().unwrap() {

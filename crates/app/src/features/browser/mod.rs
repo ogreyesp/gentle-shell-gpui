@@ -13,9 +13,9 @@
 //! ([`CardLayout`]). The canvas reloads itself as artboards change, so the
 //! card shows the design in real time.
 //!
-//! The web view is a native view above everything GPUI draws, so it hides
-//! while a screen covers the window. It stays up while the card is dragged:
-//! AppKit keeps sending the drag to the view the mouse went down in.
+//! The web view is a native view: above everything GPUI draws on Windows and
+//! Linux, under it on macOS. It hides while a screen covers the window, and
+//! stays up while the card is dragged.
 
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
@@ -41,6 +41,8 @@ pub mod cli;
 pub mod external;
 mod surface;
 pub use surface::WebSurface;
+#[cfg(any(test, not(target_os = "macos")))]
+mod toasts;
 
 /// The `browser` tool every agent loads (`gentle-browser.ts`), written into
 /// the app's extensions folder with this executable's path in it.
@@ -263,35 +265,15 @@ fn isolate<'a>(builder: wry::WebViewBuilder<'a>, sandbox: &Sandbox) -> wry::WebV
         .with_devtools(cfg!(debug_assertions))
 }
 
-/// A mouse-down reached GPUI rather than a page: give GPUI the keyboard
-/// back if a page had taken it (see `macos::give_keyboard_to`).
-pub fn reclaim_keyboard(window: &Window) {
-    native::reclaim_keyboard(window);
-}
-
-/// After a shortcut that moved the app's focus (⌘T, ⌘1, a pane's), call
-/// `reclaim`: a page that was clicked still has the keyboard, and what now
-/// looks focused would lose the keys the page keeps, Space among them. Typing,
-/// and focus that moves by itself, leave the keyboard with the page.
-fn keyboard_follows_shortcuts(reclaim: impl Fn(&Window) + 'static, cx: &mut App) {
-    let before = Rc::new(std::cell::RefCell::new(None));
-    let focused = before.clone();
-    cx.intercept_keystrokes(move |_, window, cx| {
-        *focused.borrow_mut() = window.focused(cx).map(|focus| focus.downgrade());
-    })
-    .detach();
-    cx.observe_keystrokes(move |event, window, cx| {
-        let now = window.focused(cx).map(|focus| focus.downgrade());
-        if event.action.is_some() && *before.borrow() != now {
-            reclaim(window);
-        }
-    })
-    .detach();
+/// A mouse-down reached GPUI rather than a page: give the app the keyboard
+/// back if a page had taken it.
+pub fn reclaim_keyboard(window: &mut Window, cx: &mut App) {
+    native::reclaim_keyboard(window, cx);
 }
 
 /// The window's own popovers and menus that are open (the bell, the music
-/// player, the instance tray, title-bar menus), by id. Native web views draw
-/// above everything GPUI draws, so they step aside while any is open.
+/// player, the instance tray, title-bar menus), by id. Native web views step
+/// aside while any is open.
 #[derive(Default)]
 struct OpenPopovers(std::collections::HashSet<&'static str>);
 
@@ -319,7 +301,8 @@ pub fn popovers_open(cx: &App) -> bool {
 // The native web view, one module per system with the same interface:
 // `host` (the window to build in, taken during a frame), `NativeView::{new,
 // place, load_url, reload}`, plus `pump` for a toolkit loop GPUI doesn't run
-// (`NEEDS_PUMP`) and `page_focused` for how often it runs.
+// (`NEEDS_PUMP`) and `page_focused` for how often it runs. On macOS GPUI
+// places the view: it has `attach` and `page` instead of `place`.
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod native;
@@ -344,23 +327,6 @@ fn pump_interval(app_active: bool, page_focused: bool) -> Duration {
         PUMP_EVERY
     } else {
         PUMP_IDLE
-    }
-}
-
-/// `bounds` (window coordinates) as `wry` takes them.
-#[cfg(target_os = "macos")]
-fn logical_rect(bounds: Bounds<Pixels>) -> wry::Rect {
-    wry::Rect {
-        position: wry::dpi::LogicalPosition::new(
-            bounds.origin.x.as_f32() as f64,
-            bounds.origin.y.as_f32() as f64,
-        )
-        .into(),
-        size: wry::dpi::LogicalSize::new(
-            bounds.size.width.as_f32().max(1.) as f64,
-            bounds.size.height.as_f32().max(1.) as f64,
-        )
-        .into(),
     }
 }
 
@@ -574,7 +540,8 @@ impl Global for NamedProfiles {}
 /// the app open.
 pub fn init(cx: &mut App) {
     external::init(cx);
-    keyboard_follows_shortcuts(reclaim_keyboard, cx);
+    #[cfg(any(test, not(target_os = "macos")))]
+    toasts::init(cx);
     let layout = crate::shared::themes::store_path()
         .and_then(|path| crate::shared::themes::read_key(&path, LAYOUT_KEY))
         .map(|value| CardLayout::from_json(&value))
@@ -1016,7 +983,7 @@ impl BrowserPanel {
     }
 
     /// Dock the card or float it; later cards open the same way.
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.responsive_floating = false;
         self.responsive_suspended = false;
@@ -1091,11 +1058,9 @@ impl BrowserPanel {
             state.set_value(url, window, cx);
             state
         });
-        // After the click that asked for it, which focuses the card; the
-        // page's native view holds the keyboard until it is taken back.
+        // After the click that asked for it, which focuses the card.
         let field = input.clone();
         window.defer(cx, move |window, cx| {
-            reclaim_keyboard(window);
             field.update(cx, |state, cx| {
                 state.focus(window, cx);
                 state.select_all(window, cx);
@@ -1441,7 +1406,7 @@ impl BrowserPanel {
                             .child(
                                 Icon::new(IconName::GripVertical)
                                     .small()
-                                    .text_color(ui::petal()),
+                                    .text_color(ui::accent_icon()),
                             )
                             .map(|grip| {
                                 self.tipped(grip, language::text(cx, "browser.dock_grip_tip"))
@@ -1449,7 +1414,7 @@ impl BrowserPanel {
                     )
             })
             .when(!docked || zoomed, |header| {
-                header.child(Icon::new(icon).small().text_color(ui::petal()))
+                header.child(Icon::new(icon).small().text_color(ui::accent_icon()))
             })
             .child(
                 // In a narrow card the title gives way before the buttons.
@@ -1529,7 +1494,7 @@ impl BrowserPanel {
                             ActionButton::new("browser-take-over")
                                 .secondary()
                                 .xsmall()
-                                .icon(Icon::new(IconName::Bot).text_color(ui::accent()))
+                                .icon(Icon::new(IconName::Bot).text_color(ui::accent_icon()))
                                 .label(language::text(cx, "browser.take_over"))
                                 .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
                                 .map(|button| {
@@ -1729,6 +1694,14 @@ impl BrowserPanel {
     }
 
     fn body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let docked = self.pane.is_some() || (self.mode() == Mode::Docked && !self.card.maximized());
+        let card = if docked {
+            ui::panel()
+        } else {
+            ui::popover_bg()
+        };
+        self.surface
+            .update(cx, |surface, _| surface.set_card(vec![card]));
         div()
             .flex_1()
             .min_h_0()
@@ -1975,55 +1948,6 @@ mod tests {
         design_slug, host_label, pump_interval,
     };
 
-    /// A page that was clicked has the keyboard while the app's focus stays
-    /// where it was: only a shortcut that moves that focus takes it back, or
-    /// the composer it lands on loses its spaces. Letters the page passes on,
-    /// a shortcut that moves nothing and a focus that moves by itself don't.
-    #[gpui::test]
-    fn the_keyboard_follows_a_shortcut_that_moves_the_focus(cx: &mut TestAppContext) {
-        use gpui_kit::{
-            Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-            Window, div,
-        };
-        gpui_kit::actions!(keyboard_test, [Move, Stay]);
-        struct Two(FocusHandle, FocusHandle);
-        impl Render for Two {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let to = self.1.clone();
-                div()
-                    .on_action(move |_: &Move, window, cx| to.focus(window, cx))
-                    .on_action(|_: &Stay, _, _| {})
-                    .child(div().track_focus(&self.0))
-                    .child(div().track_focus(&self.1))
-            }
-        }
-        let reclaimed = Rc::new(Cell::new(0));
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.bind_keys([
-                KeyBinding::new("cmd-t", Move, None),
-                KeyBinding::new("cmd-c", Stay, None),
-            ]);
-            let reclaimed = reclaimed.clone();
-            super::keyboard_follows_shortcuts(move |_| reclaimed.set(reclaimed.get() + 1), cx);
-        });
-        let (two, cx) = cx.add_window_view(|_, cx| Two(cx.focus_handle(), cx.focus_handle()));
-        two.update_in(cx, |two, window, cx| two.0.focus(window, cx));
-        cx.run_until_parked();
-        cx.simulate_keystrokes("a space cmd-c");
-        assert_eq!(
-            reclaimed.get(),
-            0,
-            "typing, or a shortcut that moves nothing"
-        );
-        two.update_in(cx, |two, window, cx| two.1.focus(window, cx));
-        two.update_in(cx, |two, window, cx| two.0.focus(window, cx));
-        cx.simulate_keystrokes("b");
-        assert_eq!(reclaimed.get(), 0, "a focus that moved by itself");
-        cx.simulate_keystrokes("cmd-t");
-        assert_eq!(reclaimed.get(), 1, "a shortcut moved it");
-    }
-
     /// A page holding the keyboard keeps the pump at a display frame even
     /// though GPUI reports no active window; only an app in the background
     /// (no active window, no focused page) idles.
@@ -2198,6 +2122,122 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
+    }
+
+    /// Issue #632: why a page can't show wraps inside its room instead of
+    /// running past both edges, with a way to open the page elsewhere. A page
+    /// the app scripts (a device's viewer) works nowhere else: only the text.
+    #[gpui::test]
+    fn why_a_page_cant_show_wraps_and_offers_the_browser(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, px, size};
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let url = "http://127.0.0.1:4000/tower";
+        for script in [None, Some("viewer()".to_string())] {
+            let scripted = script.is_some();
+            let (_, cx) = cx.add_window_view(|_, _| super::WebSurface::new(url.into(), script));
+            cx.simulate_resize(size(px(320.), px(400.)));
+            cx.run_until_parked();
+            let text = cx.debug_bounds("page-failure").expect("the text");
+            assert!(text.left() >= px(0.) && text.right() <= px(320.));
+            assert!(text.size.height > px(40.), "several lines: {text:?}");
+            assert!(text.top() >= px(0.) && text.bottom() <= px(400.));
+            let open = cx.debug_bounds("page-failure-open");
+            assert_eq!(open.is_none(), scripted);
+            if let Some(open) = open {
+                cx.simulate_click(open.center(), Modifiers::none());
+                assert_eq!(cx.opened_url().as_deref(), Some(url));
+            }
+        }
+    }
+
+    /// The reason a page can't show follows the interface language, though
+    /// the page failed before it changed.
+    #[gpui::test]
+    fn why_a_page_cant_show_follows_the_language(cx: &mut TestAppContext) {
+        use crate::shared::language;
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let (surface, cx) =
+            cx.add_window_view(|_, _| super::WebSurface::new("http://localhost/".into(), None));
+        cx.run_until_parked();
+        let note = |cx: &mut gpui_kit::VisualTestContext| {
+            surface
+                .read_with(cx, |surface, cx| surface.failure_note(cx))
+                .expect("the page failed")
+        };
+        let english = note(cx);
+        cx.update(|_, cx| language::use_for_test("es", cx));
+        let spanish = cx.update(|_, cx| language::text(cx, "browser.needs_x11"));
+        assert_ne!(english, spanish);
+        assert_eq!(note(cx), spanish);
+    }
+
+    /// A page drawn in another window goes there as it runs, and the app has
+    /// the keyboard back in the window it leaves.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_page_that_changes_windows_leaves_the_keyboard_behind(cx: &mut TestAppContext) {
+        use super::WebSurface;
+        use gpui_kit::{
+            AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+            ParentElement as _, Render, Styled as _, Window, div,
+        };
+        struct Host(FocusHandle, Option<Entity<WebSurface>>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .track_focus(&self.0)
+                    .children(self.1.clone())
+            }
+        }
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+        });
+        let surface = cx.new(|_| WebSurface::new("about:blank".into(), None));
+        surface.update(cx, |surface, _| surface.stand_in());
+        let open = |shown: Option<Entity<WebSurface>>, cx: &mut TestAppContext| {
+            let window = cx.add_window(|window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                Host(focus, shown)
+            });
+            cx.run_until_parked();
+            window
+        };
+        let left = open(Some(surface.clone()), cx);
+        let page = left
+            .update(cx, |_, window, cx| {
+                let page = surface.update(cx, |surface, cx| surface.host_test_page(window, cx));
+                window.focus(&page, cx);
+                page
+            })
+            .unwrap();
+        cx.run_until_parked();
+        left.update(cx, |_, window, _| assert!(page.is_focused(window)))
+            .unwrap();
+
+        let new = open(None, cx);
+        left.update(cx, |host, _, cx| {
+            host.1 = None;
+            cx.notify();
+        })
+        .unwrap();
+        new.update(cx, |host, _, cx| {
+            host.1 = Some(surface.clone());
+            cx.notify();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (shown_in, made) = surface.read_with(cx, |s, _| (s.window(), s.stand_in.0));
+        assert_eq!((shown_in, made), (Some(new.window_id()), 1));
+        left.update(cx, |host, window, _| {
+            assert!(host.0.is_focused(window), "the keyboard went with it")
+        })
+        .unwrap();
     }
 
     /// A link the page opens in a new window loads in the card, and the

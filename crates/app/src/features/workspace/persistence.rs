@@ -289,6 +289,7 @@ impl Workspace {
                 served: None,
                 surface: Some(view.id().to_string()),
                 had_messages: false,
+                agent: None,
             });
         }
         // A browser stage lives only here; a relay shell is the relay's
@@ -335,6 +336,10 @@ impl Workspace {
                 .and_then(|session| session.read(cx).served().map(str::to_string)),
             surface: None,
             had_messages: agent.map_or(canvas && pane.had_messages, |agent| agent.had_messages()),
+            agent: pane
+                .session
+                .as_ref()
+                .and_then(|session| session.read(cx).agent()),
         })
     }
 
@@ -529,6 +534,7 @@ mod tests {
             served: None,
             surface: None,
             had_messages: false,
+            agent: None,
         }
     }
 

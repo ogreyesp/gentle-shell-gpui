@@ -18,6 +18,7 @@ fn sample() -> SavedState {
         served: None,
         surface: None,
         had_messages: false,
+        agent: None,
     };
     let terminal = SavedPane {
         kind: PaneKind::Terminal,
@@ -28,6 +29,7 @@ fn sample() -> SavedState {
         served: None,
         surface: None,
         had_messages: false,
+        agent: None,
     };
     let file = SavedPane {
         kind: PaneKind::File,
@@ -38,6 +40,7 @@ fn sample() -> SavedState {
         served: None,
         surface: None,
         had_messages: false,
+        agent: None,
     };
     SavedState {
         version: VERSION,
@@ -648,6 +651,7 @@ fn a_surface_pane_is_saved_with_its_conversation() {
         served: None,
         surface: Some("plan".into()),
         had_messages: false,
+        agent: None,
     };
     let leaf = PaneTree::Leaf(surface.clone());
     assert_eq!(
@@ -722,4 +726,38 @@ fn a_damaged_command_center_message_keeps_the_rest() {
         let kept = again.get("command_center").unwrap_or(&Value::Null);
         assert_eq!(*kept, read, "{saved}");
     }
+}
+
+/// S7: a tab says its agent only when it isn't Gentle Shell, so the file is
+/// the one there was; an older app reads past it. One this app doesn't know
+/// takes only its own pane away: it never comes back as Gentle Shell.
+#[test]
+fn a_tab_says_its_agent_only_when_it_is_not_gentle_shell() {
+    use pi_rpc::remote::relay::Agent;
+    let leaf = |state: &SavedState| {
+        let json = serde_json::to_value(state).unwrap();
+        json["workspaces"][0]["tabs"][0]["layout"]["leaf"].clone()
+    };
+    let mut state = sample();
+    assert!(leaf(&state).get("agent").is_none());
+    for (agent, name) in [
+        (Agent::Claude, "claude"),
+        (Agent::Antigravity, "antigravity"),
+    ] {
+        let PaneTree::Leaf(pane) = &mut state.workspaces[0].tabs[0].layout else {
+            panic!("the sample's first tab is one pane");
+        };
+        pane.agent = Some(agent);
+        assert_eq!(leaf(&state)["agent"], name);
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<SavedState>(&json).unwrap(), state);
+    }
+    let dir = crate::TestDir::new();
+    let path = dir.0.join("workspaces.json");
+    let mut json = serde_json::to_value(&state).unwrap();
+    json["workspaces"][0]["tabs"][0]["layout"]["leaf"]["agent"] = "from_a_newer_build".into();
+    std::fs::write(&path, json.to_string()).unwrap();
+    let read = load_from(&path).expect("the file still loads");
+    assert_eq!(read.workspaces.len(), state.workspaces.len());
+    assert!(read.workspaces[0].tabs.is_empty());
 }

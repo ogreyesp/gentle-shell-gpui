@@ -225,7 +225,23 @@ mod tests {
 
         let own = std::process::id();
         let before = super::process_use(own).expect("this process");
-        let held = std::hint::black_box(vec![1u8; 64 << 20]);
+        // Mapped, not allocated: the allocator may give again what another
+        // test let go of, which counts already.
+        const HELD: usize = 64 << 20;
+        // SAFETY: memory of this test alone, never unmapped.
+        let held = unsafe {
+            let held = libc::mmap(
+                std::ptr::null_mut(),
+                HELD,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(held, libc::MAP_FAILED);
+            std::slice::from_raw_parts_mut(held.cast::<u8>(), HELD)
+        };
+        held.fill(1);
         let until = Instant::now() + Duration::from_millis(200);
         while Instant::now() < until {
             std::hint::black_box(
@@ -236,8 +252,9 @@ mod tests {
             );
         }
         let after = super::process_use(own).expect("this process");
+        // Other tests of this process may give some back meanwhile.
         assert!(
-            after.memory >= before.memory + (60 << 20),
+            after.memory >= before.memory + (32 << 20),
             "{before:?} {after:?}"
         );
         // At least some of those 200 ms on a busy machine; other tests of

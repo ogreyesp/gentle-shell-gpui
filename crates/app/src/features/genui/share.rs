@@ -277,7 +277,11 @@ pub fn pin<V: EventEmitter<DiagramEvent>>(env: &Env, cx: &mut Context<V>) -> Any
         false => IconName::Pin,
     };
     let button = bare("genui-pin", icon)
-        .text_color(if pinned { ui::accent() } else { ui::muted() })
+        .text_color(if pinned {
+            ui::accent_icon()
+        } else {
+            ui::muted()
+        })
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(DiagramEvent::Pin(!pinned))));
     named(env, button, tip, |button| button)
 }

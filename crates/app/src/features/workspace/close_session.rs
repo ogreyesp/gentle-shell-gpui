@@ -207,6 +207,7 @@ impl Workspace {
                     served: Some(at.session),
                     surface: None,
                     had_messages: false,
+                    agent: None,
                 }),
                 false => Slot::Remote(at),
             };

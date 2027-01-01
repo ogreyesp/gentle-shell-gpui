@@ -390,6 +390,7 @@ impl Render for Bar {
         let (open, full) = (meter.open, meter.room.drawn() == Fit::Full);
         let widths = Widths::new(window);
         let trigger = Trigger {
+            meter: self.meter.clone(),
             figures: Figures::new(meter, cx),
             widths: full.then_some((widths.cpu, widths.memory)),
             open,
@@ -424,6 +425,7 @@ impl Render for Bar {
 
 #[derive(IntoElement)]
 struct Trigger {
+    meter: Entity<ResourceMeter>,
     figures: Figures,
     /// How wide each figure's place is; without them only the icons show.
     widths: Option<(Pixels, Pixels)>,
@@ -444,8 +446,7 @@ impl Selectable for Trigger {
 impl RenderOnce for Trigger {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let Figures { cpu, memory, says } = self.figures;
-        let tip = says.clone();
-        let widths = self.widths;
+        let (meter, widths) = (self.meter, self.widths);
         div()
             .id("resource-meter-button")
             .role(Role::Button)
@@ -466,7 +467,10 @@ impl RenderOnce for Trigger {
             .when(self.open, |d| d.bg(ui::surface_hover()))
             // The open detail sits right under it.
             .when(!self.open, |d| {
-                d.tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+                d.tooltip(move |window, cx| {
+                    let meter = meter.clone();
+                    ui::live_tooltip(move |_, cx| tooltip_text(&meter, cx)).build(window, cx)
+                })
             })
             .children(cpu.map(|cpu| {
                 figure(
@@ -482,6 +486,14 @@ impl RenderOnce for Trigger {
             }))
             .test_support()
     }
+}
+
+/// Read each time it is drawn: open, the tooltip follows the bar.
+fn tooltip_text(meter: &Entity<ResourceMeter>, cx: &App) -> impl IntoElement + use<> {
+    let Figures { says, .. } = Figures::new(meter.read(cx), cx);
+    div()
+        .debug_selector(|| format!("resource-meter-tooltip: {says}"))
+        .child(says)
 }
 
 fn figure(
