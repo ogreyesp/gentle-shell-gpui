@@ -15,12 +15,15 @@ use gentle_core::browser::{PARKED_PAGE_IDLE, Profile};
 
 #[cfg(target_os = "macos")]
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Sandbox, native, page_background, pump_interval};
+use super::{Sandbox, external, native, page_background, pump_interval};
+use crate::shared::button::ActionButton;
 #[cfg(target_os = "macos")]
 use crate::shared::floating;
+use crate::shared::language;
 use crate::shared::ui;
 
 thread_local! {
@@ -91,6 +94,10 @@ pub struct WebSurface {
     failed: Option<String>,
     /// This view's share of the GTK pump while a native view exists (Linux).
     _pump: Option<Rc<Task<()>>>,
+    /// Paints behind each page the native view loads; see
+    /// [`Self::paint_behind`].
+    #[cfg(not(target_os = "macos"))]
+    _painting: Option<Task<()>>,
     /// Ends the native view of a driven page out of sight once no operation
     /// reached it for [`PARKED_PAGE_IDLE`] (see [`Self::park`]).
     _parking: Option<Task<()>>,
@@ -120,6 +127,30 @@ fn loadable(url: &str) -> Option<String> {
 }
 
 impl WebSurface {
+    pub(super) fn cursor_rect(&self) -> Option<[f64; 4]> {
+        if self.hidden || self.covered {
+            return None;
+        }
+        self.view.as_ref()?.screen_rect()
+    }
+
+    pub(crate) fn cursor_point(
+        &self,
+        window: &Window,
+        captured: [f64; 4],
+        viewport: [f64; 4],
+    ) -> Option<(f64, f64)> {
+        let point = gentle_core::browser::cursor_point(captured, self.cursor_rect()?, viewport)?;
+        #[cfg(any(target_os = "macos", windows))]
+        let view = self.view.as_ref()?;
+        let active = window.is_window_active();
+        #[cfg(target_os = "macos")]
+        let active = active || view.visible_at(point.0, point.1);
+        #[cfg(windows)]
+        let active = active || view.popup_focused();
+        (active || native::page_focused()).then_some(point)
+    }
+
     pub fn new(url: String, script: Option<String>) -> Self {
         Self {
             url,
@@ -142,6 +173,8 @@ impl WebSurface {
             creating: false,
             failed: None,
             _pump: None,
+            #[cfg(not(target_os = "macos"))]
+            _painting: None,
             _parking: None,
             _window_moves: None,
             popups: None,
@@ -257,6 +290,17 @@ impl WebSurface {
     /// Why the page can't run, if it can't.
     pub fn failure(&self) -> Option<&str> {
         self.failed.as_deref()
+    }
+
+    /// What the page's room says when it can't run. On Wayland that is
+    /// always why, read while drawing so it follows the interface language.
+    pub(super) fn failure_note(&self, cx: &App) -> Option<String> {
+        let error = self.failed.as_ref()?;
+        Some(if external::window_on_wayland(cx) {
+            language::text(cx, "browser.needs_x11")
+        } else {
+            error.clone()
+        })
     }
 
     /// Run `script`; `done` gets its value as JSON. False when no view runs.
@@ -493,6 +537,44 @@ impl WebSurface {
         self.build(bounds, true, window, cx);
     }
 
+    /// Put behind each page that loads what its color scheme asks for (see
+    /// [`super::loaded_background`]): until then the card's color shows, so
+    /// opening one doesn't flash white. Returns where the native view says
+    /// that a page loaded.
+    #[cfg(not(target_os = "macos"))]
+    fn paint_behind(&mut self, cx: &mut Context<Self>) -> async_channel::Sender<super::Paint> {
+        let (paint, paints) = async_channel::unbounded();
+        let answers = paint.clone();
+        self._painting = Some(cx.spawn(async move |this, cx| {
+            // An answer that a page gave late isn't for the next one.
+            let mut page = 0;
+            while let Ok(step) = paints.recv().await {
+                let answers = answers.clone();
+                if matches!(step, super::Paint::Started) {
+                    page += 1;
+                }
+                let painted = this.update(cx, |surface, _| {
+                    let Some(view) = &surface.view else { return };
+                    match step {
+                        super::Paint::Started => view.set_background(page_background()),
+                        super::Paint::Loaded => {
+                            view.evaluate_with(super::SCHEME_SCRIPT, move |scheme| {
+                                let _ = answers.try_send(super::Paint::Scheme(page, scheme));
+                            });
+                        }
+                        super::Paint::Scheme(of, scheme) if of == page => view
+                            .set_background(super::loaded_background(&scheme, page_background())),
+                        super::Paint::Scheme(..) => {}
+                    }
+                });
+                if painted.is_err() {
+                    break;
+                }
+            }
+        }));
+        paint
+    }
+
     /// Build the native view in a task, then place it at `bounds` (shown when
     /// `shown`, the next frame places a shown one anyway).
     fn build(
@@ -517,9 +599,15 @@ impl WebSurface {
         let script = self.script.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
+        // WebKit on macOS already puts white behind a page. The app's own
+        // pages (a sandbox's) are made for the card's color.
+        #[cfg(not(target_os = "macos"))]
+        let paint = sandbox.is_none().then(|| self.paint_behind(cx));
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            #[cfg(not(target_os = "macos"))]
+            paint,
         };
         let background = page_background();
         let handle = window.window_handle();
@@ -613,7 +701,10 @@ impl Render for WebSurface {
             native::remember_app_focus(window, cx);
         }
         let this = cx.entity();
-        let note = self.failed.clone();
+        let note = self.failure_note(cx);
+        // A page of its own also works outside the app; one the app serves
+        // or scripts (an HTML panel, a device's viewer) doesn't.
+        let outside = (self.sandbox.is_none() && self.script.is_none()).then(|| self.url.clone());
         let built = self.view.is_some();
         #[cfg(test)]
         let built = built || self.placements.is_some();
@@ -662,16 +753,35 @@ impl Render for WebSurface {
             .children(page)
             .when_some(note, |d, note| {
                 d.child(
-                    div()
+                    v_flex()
                         .absolute()
                         .inset_0()
-                        .flex()
                         .items_center()
                         .justify_center()
+                        .gap_3()
                         .p_4()
                         .text_size(rems(12. / 16.))
                         .text_color(ui::muted())
-                        .child(note),
+                        // As wide as the page at most, so it wraps.
+                        .child(
+                            div()
+                                .debug_selector(|| "page-failure".into())
+                                .w_full()
+                                .max_w(rems(36.))
+                                .text_center()
+                                .child(note),
+                        )
+                        .when_some(outside, |d, url| {
+                            d.child(
+                                div().debug_selector(|| "page-failure-open".into()).child(
+                                    ActionButton::new("page-failure-open")
+                                        .small()
+                                        .outline()
+                                        .label(language::text(cx, "browser.open_external"))
+                                        .on_click(move |_, _, cx| external::open(&url, cx)),
+                                ),
+                            )
+                        }),
                 )
             })
     }

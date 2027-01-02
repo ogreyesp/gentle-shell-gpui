@@ -533,14 +533,16 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The machine (its key) whose session a tab follows: such a tab lists
-    /// under that machine, not under its workspace.
+    /// The other machine (its key) whose session a tab follows: such a tab
+    /// lists under that machine, not under its workspace. One following this
+    /// computer by another of its addresses stays under its workspace.
     pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
         let TabState::Built { focused, .. } = state else {
             return None;
         };
         let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
-        session.remote_session().map(|at| at.machine.clone())
+        let at = session.remote_session()?;
+        (!crate::features::remote::is_this_computer(&at.machine, cx)).then(|| at.machine.clone())
     }
 
     /// Whether open pane `id` shows a run finished unseen.
@@ -646,6 +648,24 @@ impl Workspace {
         tabs
     }
 
+    /// Which of workspace `index`'s tabs (by position) the sidebar draws as
+    /// rows: the rail, those not under another machine; the Accordion,
+    /// also only those the search leaves and Machines doesn't hold.
+    pub(super) fn sidebar_listed(&self, index: usize, cx: &App) -> Vec<bool> {
+        let rows = if self.tab_list.rail_shown.get() {
+            self.sidebar_tabs(index, cx)
+        } else {
+            self.accordion_tabs(index, cx)
+        };
+        let mut listed = vec![false; self.spaces.get(index).map_or(0, |s| s.tabs.len())];
+        for row in rows {
+            if let Some(slot) = listed.get_mut(row.index) {
+                *slot = true;
+            }
+        }
+        listed
+    }
+
     /// A click on a tab of any workspace: switch there first, then show it;
     /// a double-click on one of the shown workspace renames it. Modifier
     /// clicks in the shown workspace update the multi-selection instead.
@@ -719,8 +739,10 @@ impl Workspace {
             id,
             can_rename: tab.kind == PaneKind::Agent && tab.pane.is_some() && space == self.current,
             pinned: tab.pinned,
-            can_up: index > 0 && tabs[index - 1].pinned == tab.pinned,
-            can_down: index + 1 < tabs.len() && tabs[index + 1].pinned == tab.pinned,
+            // Looked up when the menu opens (`drawn_tab_moves`), not for
+            // every row drawn.
+            can_up: false,
+            can_down: false,
             compact: false,
             on_server: self.tab_runs_on_server(&tabs[index], cx),
         };
@@ -730,6 +752,12 @@ impl Workspace {
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
+                let (can_up, can_down) = this.drawn_tab_moves(space, id, cx);
+                let actions = TabMenu {
+                    can_up,
+                    can_down,
+                    ..actions
+                };
                 this.open_tab_menu(actions, event.position, window, cx);
             }),
         );
