@@ -37,10 +37,11 @@ const INPUT = {
 };
 
 /** Runs one operation; its `{ok}` or `{error}` answer. */
-async function run(op: Json, signal?: AbortSignal): Promise<Json> {
+async function run(op: Json, agent: string, signal?: AbortSignal): Promise<Json> {
 	const app = await hostPath(APP, signal);
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
-	execFile(app, ["--screen", "--json", JSON.stringify(op)], { signal, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
+	const env = op.op === "launch" ? process.env : cursorEnv(app, agent);
+	execFile(app, ["--screen", "--json", JSON.stringify(op)], { env, signal, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
@@ -58,9 +59,9 @@ export default function gentleScreen(pi: ExtensionAPI) {
 		label: "Screen",
 		description:
 			"Launch a desktop app, look at its windows and use it, to check what you built. " +
-			"launch {command: [program, ...args], app?, cwd?, wait?} starts it and answers its first window (app names the app when the command hands off, e.g. ['open', '-a', 'Calculator'] with app 'Calculator'). " +
+			"launch {command: [program, ...args], app?, cwd?, wait?} starts it and answers its first window, the pid to quit it by and, on macOS, the window's elements (app names the app when the command hands off, e.g. ['open', '-n', '-a', 'Calculator'] with app 'Calculator'; -n starts a separate copy: a window in one that was already running, maybe the user's, is never taken). " +
 			"windows {app?, pid?} lists windows (frontmost first). screenshot {window | app | pid} shows you a window (or the whole screen with none). " +
-			"elements {window} answers what a window you launched has, as numbered text (macOS only): role, label, value and state, one per line, nested. " +
+			"elements {window} answers what a window you launched has, as numbered text (macOS only; launch already did for the first one): role, label, value and state, one per line, nested. " +
 			"Prefer it to screenshots and coordinates whenever the window has elements: pass element: <number> to click, type, key or scroll instead of x and y (type and key focus it first). " +
 			"An element keeps its number while it's there. Error kind 'stale' means the number's element is gone or can't be told from another, and nothing was sent: ask elements again. " +
 			"After elements, inputs with screenshot: true and plans also answer changes: lines with + (new), - (gone) and ~ (changed), so you needn't ask again. " +
@@ -102,14 +103,18 @@ export default function gentleScreen(pi: ExtensionAPI) {
 		}),
 		// Clicks and keys of one message must not overlap.
 		executionMode: "sequential",
-		async execute(_id, p, signal) {
-			const answer = await run({ ...p }, signal);
+		async execute(_id, p, signal, _onUpdate, ctx) {
+			const agent = ctx?.sessionManager?.getSessionId?.() || String(process.pid);
+			const answer = await run({ ...p }, agent, signal);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			// As plain lines: quoted inside JSON, they'd cost the model more to read.
-			if (p.op === "elements" && typeof ok.elements === "string") {
-				const cut = ok.truncated ? "\n(cut short: the window has more than this)" : "";
-				return { content: [{ type: "text", text: `Elements of window ${ok.window}:\n${ok.elements}${cut}` }], details: undefined };
+			if ((p.op === "elements" || p.op === "launch") && typeof ok.elements === "string") {
+				const { elements, truncated, ...launched } = ok;
+				const cut = truncated ? "\n(cut short: the window has more than this)" : "";
+				const before = p.op === "launch" ? `${JSON.stringify(launched)}\n` : "";
+				const id = p.op === "launch" ? (ok.window as Json).window : ok.window;
+				return { content: [{ type: "text", text: `${before}Elements of window ${id}:\n${elements}${cut}` }], details: undefined };
 			}
 			const { screenshot: _shot, ...rest } = ok;
 			// A screenshot, or an input's (`screenshot: true`) or a plan's beside `done`.
