@@ -654,12 +654,19 @@ mod tests {
     #[test]
     #[expect(clippy::zombie_processes, reason = "`wait4` waits for it")]
     fn the_cpu_of_a_process_that_works_is_what_it_used() {
-        // It ends by itself, should the test end before.
+        // It ends by itself, should the test end before, and says when it has
+        // worked for a while: on Linux, one that had used nothing by the first
+        // reading has no CPU in the second either.
+        let work = "ulimit -t 20; i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; \
+                    echo; while :; do :; done";
+        let born = Instant::now();
         let mut child = pi_rpc::command("/bin/sh")
-            .args(["-c", "ulimit -t 20; while :; do :; done"])
+            .args(["-c", work])
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let born = Instant::now();
+        let mut said = [0];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut said).unwrap();
         let mut sampler = Sampler::new(Source::default());
         let mut read = || {
             let pid = Some(child.id());
